@@ -182,6 +182,24 @@ pub fn loginCancellable(
     return loginWith(gpa, io, home_dir, .{ .cancel_requested = cancel_requested });
 }
 
+/// Invoked once the loopback listeners are bound, before the accept loop starts.
+/// Used to launch the browser only after the callback endpoint is live (#653).
+const OnBound = struct {
+    ctx: ?*anyopaque = null,
+    call: ?*const fn (?*anyopaque) anyerror!void = null,
+};
+
+const OpenBrowserOnBound = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+
+    fn call(ctx: ?*anyopaque) anyerror!void {
+        const self: *const OpenBrowserOnBound = @ptrCast(@alignCast(ctx orelse return error.MissingContext));
+        try openBrowser(self.gpa, self.io, self.url);
+    }
+};
+
 const LoginOptions = struct {
     /// The test seam exists to keep `xdg-open` out of the suite: spawning a
     /// real browser from a unit test is a user-visible side effect, and its
@@ -196,7 +214,14 @@ fn loginWith(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, opts: Log
     if (isCancelled(opts.cancel_requested)) return error.LoginCancelled;
     var flow = try createAuthorizationFlow(gpa, io);
     defer flow.deinit(gpa);
-    if (opts.open_browser) try openBrowser(gpa, io, flow.url);
+    // Bind the loopback listeners BEFORE launching the browser: a fast callback
+    // (session restore, prior tab auto-redirect) must not hit connection-refused
+    // in the window before the listener exists (#653).
+    var browser_ctx = OpenBrowserOnBound{ .gpa = gpa, .io = io, .url = flow.url };
+    const on_bound: OnBound = if (opts.open_browser)
+        .{ .ctx = &browser_ctx, .call = OpenBrowserOnBound.call }
+    else
+        .{};
     if (isCancelled(opts.cancel_requested)) return error.LoginCancelled;
     const code = try waitForAuthorizationCode(
         gpa,
@@ -205,6 +230,7 @@ fn loginWith(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, opts: Log
         opts.callback_timeout_ms,
         flow.state,
         opts.cancel_requested,
+        on_bound,
     );
     defer gpa.free(code);
     if (isCancelled(opts.cancel_requested)) return error.LoginCancelled;
@@ -283,6 +309,12 @@ fn openBrowser(gpa: std.mem.Allocator, io: std.Io, url: []const u8) !void {
     });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
+    // A failed `xdg-open`/`open` (headless box, no handler) must surface now
+    // as BrowserOpenFailed instead of a silent 120-second callback timeout.
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.BrowserOpenFailed,
+        else => return error.BrowserOpenFailed,
+    }
 }
 
 fn openBrowserWindows(gpa: std.mem.Allocator, url: []const u8) !void {
@@ -470,6 +502,7 @@ fn waitForAuthorizationCode(
     timeout_ms: u64,
     state: []const u8,
     cancel_requested: ?*const std.atomic.Value(bool),
+    on_bound: OnBound,
 ) ![]u8 {
     const start_ns: i64 = @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
     const deadline_ns = start_ns + @as(i64, @intCast(timeout_ms)) * std.time.ns_per_ms;
@@ -486,6 +519,10 @@ fn waitForAuthorizationCode(
         break :blk address6.listen(io, .{ .reuse_address = true }) catch null;
     };
     defer if (server6_opt) |*s6| s6.deinit(io);
+
+    // The loopback listeners are now bound and will queue any early callback;
+    // it is safe to launch the browser (#653).
+    if (on_bound.call) |call| try call(on_bound.ctx);
 
     var watchdog = AcceptWatchdog.arm(port, cancel_requested);
     var watchdog_thread = try std.Thread.spawn(.{}, AcceptWatchdog.watch, .{ &watchdog, io, timeout_ms });
@@ -649,13 +686,15 @@ fn tokenRequest(gpa: std.mem.Allocator, io: std.Io, body: []const u8) !Credentia
     req.transfer_encoding = .{ .content_length = body.len };
     var buffer: [http.body_buffer_bytes]u8 = undefined;
     var body_writer = try req.sendBodyUnflushed(&buffer);
+    // Post-connect stall bound: the connection exists once `sendBodyUnflushed`
+    // returned, so arm the socket timeout BEFORE the send/flush phase — a
+    // server that accepts TCP and never reads must not block us indefinitely.
+    // Windows skips the setsockopt inside `setSocketTimeout`; see
+    // token_timeout_seconds.
+    if (req.connection) |conn| http.setSocketTimeout(conn, token_timeout_seconds);
     try body_writer.writer.writeAll(body);
     try body_writer.end();
     try req.connection.?.flush();
-    // Post-connect stall bound (head + body reads): the connection exists
-    // once `flush` succeeded. Windows skips the setsockopt inside
-    // `setSocketTimeout`; see token_timeout_seconds.
-    if (req.connection) |conn| http.setSocketTimeout(conn, token_timeout_seconds);
     var redirect_buffer: [http.redirect_buffer_bytes]u8 = undefined;
     var response = try req.receiveHead(&redirect_buffer);
     const status: u16 = @intFromEnum(response.head.status);
@@ -1089,7 +1128,7 @@ test "watchdog_forcesAcceptToReturn_withTimeout_whenNoClientConnects" {
     // A port nothing will ever connect to during this test.
     try std.testing.expectError(
         error.Timeout,
-        waitForAuthorizationCode(gpa, io, 14550, 200, "no_client_will_come", null),
+        waitForAuthorizationCode(gpa, io, 14550, 200, "no_client_will_come", null, .{}),
     );
 }
 
@@ -1103,7 +1142,7 @@ test "waitForAuthorizationCode accepts valid callback and returns authorization 
     const thread = try std.Thread.spawn(.{}, MockCallbackClient.run, .{client});
     defer thread.join();
 
-    const code = try waitForAuthorizationCode(gpa, io, auth_port, 10_000, expected_state, null);
+    const code = try waitForAuthorizationCode(gpa, io, auth_port, 10_000, expected_state, null, .{});
     defer gpa.free(code);
     try std.testing.expectEqualStrings("test_code_xyz", code);
 }
@@ -1118,7 +1157,7 @@ test "waitForAuthorizationCode rejects state mismatch and invalid path" {
         const thread = try std.Thread.spawn(.{}, MockCallbackClient.run, .{client});
         defer thread.join();
 
-        try std.testing.expectError(error.StateMismatch, waitForAuthorizationCode(gpa, io, auth_port, 10_000, "expected_state", null));
+        try std.testing.expectError(error.StateMismatch, waitForAuthorizationCode(gpa, io, auth_port, 10_000, "expected_state", null, .{}));
     }
 
     // Stray browser request (/favicon.ico) followed by valid callback succeeds.
@@ -1136,7 +1175,7 @@ test "waitForAuthorizationCode rejects state mismatch and invalid path" {
         const thread = try std.Thread.spawn(.{}, StrayThenValidClient.run, .{StrayThenValidClient{ .io = io }});
         defer thread.join();
 
-        const code = try waitForAuthorizationCode(gpa, io, auth_port, 10_000, "expected_state", null);
+        const code = try waitForAuthorizationCode(gpa, io, auth_port, 10_000, "expected_state", null, .{});
         defer gpa.free(code);
         try std.testing.expectEqualStrings("after_stray", code);
     }
@@ -1164,7 +1203,7 @@ test "waitForAuthorizationCode rejects state mismatch and invalid path" {
             thread.join();
         }
 
-        try std.testing.expectError(error.Timeout, waitForAuthorizationCode(gpa, io, auth_port, 250, "expected_state", null));
+        try std.testing.expectError(error.Timeout, waitForAuthorizationCode(gpa, io, auth_port, 250, "expected_state", null, .{}));
     }
 }
 
