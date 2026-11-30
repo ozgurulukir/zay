@@ -426,6 +426,7 @@ pub const Client = struct {
         errdefer allocator.free(response.body);
 
         if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        if (response.status == 429) return error.HttpRateLimited;
         if (!http.isSuccess(response.status)) {
             // Head-cut the body: warn lines route into the toast bus when the
             // TUI is up, and a misconfigured host can return a huge HTML page.

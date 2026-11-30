@@ -137,11 +137,20 @@ pub const Client = struct {
         defer rows_list.deinit(self.allocator);
 
         if (rows_val.array.items.len > 0) {
-            const first_row = rows_val.array.items[0];
-            if (first_row != .object) return error.InvalidResponse;
-            for (first_row.object.keys()) |key| {
-                try columns_list.append(self.allocator, try aa.dupe(u8, key));
-                try types_list.append(self.allocator, .null);
+            // Union of keys across ALL rows, in first-seen order. D1 omits
+            // object keys for NULL cells, so a column absent from the first
+            // row but present in a later row must still be returned (#657).
+            var seen: std.StringHashMap(void) = .init(aa);
+            defer seen.deinit();
+            for (rows_val.array.items) |row_val| {
+                if (row_val != .object) return error.InvalidResponse;
+                for (row_val.object.keys()) |key| {
+                    if (seen.contains(key)) continue;
+                    const owned_key = try aa.dupe(u8, key);
+                    try seen.put(owned_key, {});
+                    try columns_list.append(self.allocator, owned_key);
+                    try types_list.append(self.allocator, .null);
+                }
             }
 
             for (rows_val.array.items) |row_val| {
@@ -314,6 +323,7 @@ pub const Client = struct {
         errdefer allocator.free(response.body);
 
         if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        if (response.status == 429) return error.HttpRateLimited;
         if (!http.isSuccess(response.status)) {
             log.warn("d1 HTTP {d} error response: {s}", .{ response.status, http.logBytesHead(response.body) });
             return error.HttpError;
@@ -381,30 +391,7 @@ fn inferColumnType(val: db.Value) ColumnType {
 }
 
 fn parseD1JsonValue(allocator: std.mem.Allocator, val: std.json.Value) !db.Value {
-    return switch (val) {
-        .null => .null,
-        .bool => |b| .{ .int = if (b) 1 else 0 },
-        .integer => |i| .{ .int = i },
-        .float => |f| .{ .float = f },
-        .number_string => |ns| {
-            if (std.fmt.parseInt(i64, ns, 10)) |i| {
-                return .{ .int = i };
-            } else |_| {
-                if (std.fmt.parseFloat(f64, ns)) |f| {
-                    return .{ .float = f };
-                } else |_| {
-                    return .{ .text = try allocator.dupe(u8, ns) };
-                }
-            }
-        },
-        .string => |s| .{ .text = try allocator.dupe(u8, s) },
-        .array, .object => {
-            var str_buf: std.Io.Writer.Allocating = .init(allocator);
-            defer str_buf.deinit();
-            try std.json.Stringify.value(val, .{}, &str_buf.writer);
-            return .{ .text = try str_buf.toOwnedSlice() };
-        },
-    };
+    return db.valueFromJson(allocator, val);
 }
 
 pub fn serializeD1Value(writer: anytype, allocator: std.mem.Allocator, val: db.Value) !void {
@@ -756,4 +743,36 @@ test "D1 schema query fetches tables and columns in a single roundtrip" {
     try std.testing.expectEqualStrings("id", res.tables[1].columns[0].name);
     try std.testing.expectEqualStrings("title", res.tables[1].columns[1].name);
     try std.testing.expectEqual(true, res.tables[1].columns[1].nullable);
+}
+
+test "D1 query unions columns across rows when the first row omits a key" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // D1 omits object keys for NULL cells: "extra" is absent from row 0 but
+    // present in row 1. It must still be returned as a column (#657).
+    const body =
+        \\{"success":true,"result":[{"success":true,"results":[
+        \\  {"id":1},
+        \\  {"id":2,"extra":"x"}
+        \\]}]}
+    ;
+    const responses = [_]mock_http_server.Response{.{ .status = .ok, .body = body }};
+    var server = try mock_http_server.MockHttpServer.init(io, &responses);
+    defer server.deinit();
+    const thread = try std.Thread.spawn(.{}, mock_http_server.MockHttpServer.serve, .{&server});
+    defer thread.join();
+
+    const endpoint = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/query", .{server.port()});
+    defer gpa.free(endpoint);
+    const client = Client.init(gpa, endpoint, null);
+
+    var res = try client.query(io, "SELECT 1", &.{});
+    defer res.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), res.columns.len);
+    try std.testing.expectEqualStrings("id", res.columns[0]);
+    try std.testing.expectEqualStrings("extra", res.columns[1]);
+    try std.testing.expect(res.rows[0][1] == .null);
+    try std.testing.expectEqualStrings("x", res.rows[1][1].text);
 }

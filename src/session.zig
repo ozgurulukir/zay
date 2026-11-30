@@ -1006,14 +1006,11 @@ pub const Session = struct {
         fillHex(self.manager.io, id_out);
         const payload = try serialize.titleToJson(self.manager.gpa, title);
         defer self.manager.gpa.free(payload);
-        try self.insertEntry(id_out, "session_info", null, payload);
-
-        const sql = "update sessions set title = ?, updated_at_ms = ? where id = ?";
-        try self.manager.backend.exec(self.manager.io, sql, &.{
-            .{ .text = title },
-            .{ .int = nowMs(self.manager.io) },
-            .{ .text = self.id.slice() },
-        });
+        const parent: ?[]const u8 = if (self.leaf_entry_id) |*leaf_id| leaf_id.slice() else null;
+        // Insert the session_info entry and the title update as ONE unit so a
+        // failure between them cannot leave a duplicate session_info entry on
+        // retry after restart (#649).
+        try self.insertEntryWithParentAndTitle(id_out, parent, "session_info", null, payload, title);
     }
 
     pub fn branch(self: *Session, entry_id: []const u8, branch_summary: ?[]const u8, id_out: ?*[entry_id_len]u8) Error!void {
@@ -1029,8 +1026,10 @@ pub const Session = struct {
         } else {
             var buffer: [entry_id_len]u8 = undefined;
             @memcpy(buffer[0..], entry_id);
-            self.leaf_entry_id = .{ .bytes = buffer };
+            // Advance the in-memory leaf only after the persisted write commits
+            // so a failure cannot leave memory and the DB diverged (#649).
             try self.updateLeaf(entry_id);
+            self.leaf_entry_id = .{ .bytes = buffer };
         }
     }
 

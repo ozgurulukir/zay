@@ -20,6 +20,7 @@ pub const Error = error{
     InvalidResponse,
     ServerTimeout,
     ConnectionRefused,
+    HttpRateLimited,
     QueryFailed,
     OutOfMemory,
     UriMissingHost,
@@ -253,14 +254,10 @@ pub const Client = struct {
             if (row_item.array.items.len != columns.len) return error.InvalidResponse;
             var row_cells = try aa.alloc(db.Value, row_item.array.items.len);
             for (row_item.array.items, 0..) |cell, c| {
-                row_cells[c] = switch (cell) {
-                    .null => .null,
-                    .bool => |b| .{ .int = if (b) 1 else 0 },
-                    .integer => |iv| .{ .int = iv },
-                    .float => |fv| .{ .float = fv },
-                    .string => |sv| .{ .text = try aa.dupe(u8, sv) },
-                    else => .null,
-                };
+                // Mirror the D1 client: stringify arrays/objects and parse
+                // number_string cells instead of silently coercing them to
+                // NULL (silent read-side data loss, #657).
+                row_cells[c] = try db.valueFromJson(aa, cell);
             }
             rows[r] = row_cells;
         }
@@ -399,6 +396,7 @@ pub const Client = struct {
         errdefer allocator.free(response.body);
 
         if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        if (response.status == 429) return error.HttpRateLimited;
         if (!http.isSuccess(response.status)) return error.HttpError;
 
         return response.body;
