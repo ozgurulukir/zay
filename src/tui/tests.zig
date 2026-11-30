@@ -1735,7 +1735,7 @@ test "begin submit shows notice when queued message queue is full" {
 
     var queued_count: usize = 0;
     while (queued_count < agent.message_queue_storage.len) : (queued_count += 1) {
-        try queue_ops.enqueueUser(&agent, "queued");
+        _ = try queue_ops.enqueueUser(&agent, "queued");
     }
 
     try app.inputs.input.insertSliceAtCursor("later");

@@ -60,6 +60,10 @@ pub fn run(gpa: std.mem.Allocator, reader: *std.Io.Reader, observer: anytype, en
     defer state.deinit(gpa);
     errdefer state.deinitBlocks(gpa);
     var call_seq = env.id_seq.*;
+    // Write the advanced sequence back on EVERY exit, including a mid-stream
+    // error: a retry that re-read a stale id_seq would mint synthetic call_ids
+    // that collide with the ones already emitted before the failure (#659).
+    errdefer env.id_seq.* = call_seq;
     var source: stream_part.Source = .{ .reader = reader };
     defer source.deinit(gpa);
     while (try source.next(gpa)) |data| {
@@ -566,13 +570,24 @@ fn onTextDelta(gpa: std.mem.Allocator, value: std.json.Value, blocks: *std.Array
     if (textRoute(routes, index)) |route| {
         const part = try textPart(gpa, route, optionalU32(value, "content_index") orelse 0);
         part.text = try appendOwned(gpa, part.text, delta);
-        var combined: std.ArrayList(u8) = .empty;
-        defer combined.deinit(gpa);
-        for (route.text_parts.items) |fragment| try combined.appendSlice(gpa, fragment.text);
-        const replacement = try combined.toOwnedSlice(gpa);
         const text_block = try textBlockAt(blocks, index);
-        gpa.free(text_block.text);
-        text_block.text = replacement;
+        // Sequential deltas extend the highest content part, whose fragment is
+        // already the tail of the concatenation — append the delta to the block
+        // text directly instead of rebuilding it from every fragment (the old
+        // rebuild copied the whole turn per delta, O(n²) over a turn) (#659).
+        const is_tail = route.text_parts.items.len > 0 and
+            route.text_parts.items[route.text_parts.items.len - 1].content_index == part.content_index;
+        if (is_tail) {
+            text_block.text = try appendOwned(gpa, text_block.text, delta);
+        } else {
+            // Out-of-order content part: re-concatenate in content_index order.
+            var combined: std.ArrayList(u8) = .empty;
+            defer combined.deinit(gpa);
+            for (route.text_parts.items) |fragment| try combined.appendSlice(gpa, fragment.text);
+            const replacement = try combined.toOwnedSlice(gpa);
+            gpa.free(text_block.text);
+            text_block.text = replacement;
+        }
     } else {
         const text_block = try textBlockAt(blocks, index);
         text_block.text = try appendOwned(gpa, text_block.text, delta);
@@ -1587,6 +1602,25 @@ test "processEvent mints synthetic call_id when omitted from tool call" {
     try std.testing.expectEqualStrings("call_42", turn.assistant.assistant.content[0].tool_call.call_id.slice());
     try std.testing.expectEqualStrings("bash", turn.assistant.assistant.content[0].tool_call.name);
     try std.testing.expectEqual(@as(u64, 43), call_seq);
+}
+
+test "run advances id_seq even when the stream fails after minting a call_id" {
+    const gpa = std.testing.allocator;
+    // First chunk mints a synthetic call_id (42 → 43); the second is malformed
+    // and is dropped, leaving no terminal event, so `run` exits with
+    // ResponseIncomplete. The advanced sequence must still be written back, or
+    // a retry would re-mint call_42 and collide with the emitted id (#659).
+    var reader: std.Io.Reader = .fixed(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n" ++
+            "data: {not valid json\n",
+    );
+    var seq: u64 = 42;
+    if (run(gpa, &reader, ai.streamNoop(), .{ .id_seq = &seq })) |turn| {
+        var t = turn;
+        t.deinit(gpa);
+        return error.ExpectedStreamError;
+    } else |_| {}
+    try std.testing.expectEqual(@as(u64, 43), seq);
 }
 
 test "finish returns ResponseIncomplete error when stream ends before completed event" {

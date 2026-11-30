@@ -291,7 +291,7 @@ pub fn run(self: *Agent, listener: anytype) !void {
             },
             .retry_exhausted_stop => {
                 log.warn("tool_call arguments truncated by provider on retry — ending turn", .{});
-                try l.emit(.{ .length_cut = .stopped });
+                try l.emit(.{ .length_cut = .truncation_stopped });
                 return;
             },
             .length_cut_pending => {
@@ -362,9 +362,14 @@ pub fn softStopOnBudget(self: *Agent, listener: anytype, tool_calls_executed: u3
 /// still fires so the TUI renders a resumable notice instead of the cut
 /// passing as a complete answer.
 pub fn handleLengthCut(self: *Agent, listener: anytype, already_continued: bool) !bool {
-    if (!self.turn_budget.auto_continue_on_length_cut or already_continued) {
-        log.warn("turn ended on finish_reason=length with no tool calls — output token cap severed the response; not auto-continuing", .{});
+    if (!self.turn_budget.auto_continue_on_length_cut) {
+        log.warn("turn ended on finish_reason=length with no tool calls — output token cap severed the response; auto-continue knob off", .{});
         try listener.emit(.{ .length_cut = .stopped });
+        return false;
+    }
+    if (already_continued) {
+        log.warn("turn ended on finish_reason=length again after the one-shot continuation — output token cap severed the response twice", .{});
+        try listener.emit(.{ .length_cut = .truncation_stopped });
         return false;
     }
     log.warn("response cut by the output token cap (finish_reason=length, no tool calls) — auto-continuing once", .{});

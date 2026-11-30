@@ -335,8 +335,11 @@ pub const Agent = struct {
         /// The provider severed the response at the output token cap
         /// (`finish_reason=length`) with no tool calls. `.auto_continued`:
         /// a continuation hint was appended and the model re-requested
-        /// (one-shot per run). `.stopped`: the turn ended cut short (knob
-        /// off, or the one-shot was already used) — user action is expected.
+        /// (one-shot per run). `.stopped`: the turn ended cut short because
+        /// the knob is off — user action is expected. `.truncation_stopped`:
+        /// the turn ended cut short because the one-shot continuation was
+        /// already spent this run — a distinct reason so the renderer does
+        /// not present a second cap as a fresh, resumable cut.
         /// Bare enum payload: allocation-free, renderer owns the text.
         length_cut: LengthCut,
 
@@ -352,6 +355,7 @@ pub const Agent = struct {
         pub const LengthCut = enum {
             auto_continued,
             stopped,
+            truncation_stopped,
         };
 
         /// Emitted after the agent replaces summarized history with a compaction
@@ -749,7 +753,7 @@ test "queued user messages wait for completed assistant turn" {
     defer agent.deinit();
 
     try agent.addUser("first");
-    try queue_ops.enqueueUser(&agent, "queued");
+    _ = try queue_ops.enqueueUser(&agent, "queued");
 
     try std.testing.expectEqual(@as(u32, 1), try queue_ops.drainQueuedUserMessage(&agent, false));
     try std.testing.expectEqual(@as(usize, 2), agent.messages().len);
@@ -993,8 +997,8 @@ test "softStopOnBudget drains queue, appends hint, emits events" {
     defer agent.deinit();
     agent.turn_budget.tool_call_limit_per_turn = 7;
 
-    try queue_ops.enqueueUser(&agent, "first");
-    try queue_ops.enqueueUser(&agent, "second");
+    _ = try queue_ops.enqueueUser(&agent, "first");
+    _ = try queue_ops.enqueueUser(&agent, "second");
 
     var seen: BudgetSeen = .{};
     defer seen.deinit(gpa);
@@ -1056,10 +1060,10 @@ test "handleLengthCut auto-continues once then stops" {
     try std.testing.expect(std.mem.startsWith(u8, agent.messages()[0].text(), "[zay] Your previous response was cut off"));
 
     // Second cut in the same run: the one-shot is exhausted — the turn ends
-    // with the stopped event and no extra hint message.
+    // with the distinct truncation_stopped event and no extra hint message.
     try std.testing.expect(!try run_loop.handleLengthCut(&agent, listener, true));
     try std.testing.expectEqual(@as(usize, 2), seen.events.items.len);
-    try std.testing.expectEqual(Agent.Event.LengthCut.stopped, seen.events.items[1].length_cut);
+    try std.testing.expectEqual(Agent.Event.LengthCut.truncation_stopped, seen.events.items[1].length_cut);
     try std.testing.expectEqual(@as(usize, 1), agent.messages().len);
 }
 
@@ -1483,9 +1487,9 @@ test "tool-call budget caps parallel batches by individual calls" {
 
 test "run ends the turn when tool-call arguments truncate on the retry too" {
     // The stop arm of the truncation guard: the one-shot is spent, so a
-    // second severed response must END the turn (`.length_cut = .stopped`)
-    // instead of billing an unbounded retry loop. Socket-free via the
-    // scripted adapter.
+    // second severed response must END the turn
+    // (`.length_cut = .truncation_stopped`) instead of billing an unbounded
+    // retry loop. Socket-free via the scripted adapter.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1509,7 +1513,7 @@ test "run ends the turn when tool-call arguments truncate on the retry too" {
     try std.testing.expectEqual(@as(u32, 2), client.prompts_answered);
     var stopped: usize = 0;
     for (seen.events.items) |event| {
-        if (event == .length_cut and event.length_cut == .stopped) stopped += 1;
+        if (event == .length_cut and event.length_cut == .truncation_stopped) stopped += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), stopped);
 }
@@ -1572,7 +1576,7 @@ test "run drains a queued user message before spending the truncation retry" {
     var agent = Agent.init(gpa, io, ".", .{ .scripted = &client });
     defer agent.deinit();
     try agent.addUser("list the directory");
-    try queue_ops.enqueueUser(&agent, "queued while busy");
+    _ = try queue_ops.enqueueUser(&agent, "queued while busy");
 
     var seen: BudgetSeen = .{};
     defer seen.deinit(gpa);

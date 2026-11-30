@@ -164,6 +164,10 @@ pub const QueuedMessage = struct {
     text: []const u8,
     steer: bool = false,
     raw: bool = false,
+    /// The agent queue's stable sequence id for this entry, so a steer can
+    /// target the exact entry even if the worker drained the queue in between
+    /// (#658). 0 for manually-built test mirrors.
+    seq: u64 = 0,
 };
 
 pub const ReviewRun = struct {

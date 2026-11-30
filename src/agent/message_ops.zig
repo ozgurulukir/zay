@@ -18,6 +18,12 @@ const skill_ops = @import("skill_context_ops.zig");
 const Agent = agent_mod.Agent;
 
 pub fn takeMessage(self: *Agent, message: ai.ChatMessage) !void {
+    // `takeMessage` takes ownership of `message`; free its blocks on every
+    // error path (before `appendUnpersisted` adopts it) so an OOM in the
+    // history rebuild or append cannot leak them (#658). `deinit` needs a
+    // mutable receiver, so keep a shallow mutable copy for the errdefer.
+    var owned = message;
+    errdefer owned.deinit(self.gpa);
     const mark = self.skill_context.entries.items.len;
     errdefer self.skill_context.rollbackTo(self.gpa, mark);
     const history = try self.gpa.alloc(ai.ChatMessage, self.messages().len + 1);
