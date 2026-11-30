@@ -76,6 +76,10 @@ try {
         $ExpectedHash = $SidecarContent.Split(" ")[0].Trim()
         $ActualHash = (Get-FileHash -Path $TempArtifactPath -Algorithm SHA256).Hash.ToLower()
 
+        # The .sha256 sidecar is fetched from the same release origin as the
+        # binary, so this is an INTEGRITY check (corruption/truncation), not
+        # authenticity: a compromised origin could serve a matching pair.
+        # Transport authenticity is HTTPS-to-GitHub.
         if ((-not $ExpectedHash) -or ($ExpectedHash.ToLower() -ne $ActualHash)) {
             Write-Error "Checksum mismatch! Expected: $ExpectedHash, Actual: $ActualHash"
             exit 1
@@ -84,8 +88,35 @@ try {
     }
 
     $TargetBinary = Join-Path $InstallDir $BinName
-    # Replace if exists
-    Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
+    # Windows locks the image file of a running process, so Copy-Item -Force
+    # over a running zay.exe fails under $ErrorActionPreference = 'Stop'. Move
+    # the existing binary aside first, then copy the new one into place.
+    if (Test-Path $TargetBinary) {
+        $OldBinary = "$TargetBinary.old"
+        # A stale .old may still be locked by an older process; cleanup is
+        # best-effort and falls back to a unique name so the update proceeds.
+        if (Test-Path $OldBinary) {
+            try { Remove-Item $OldBinary -Force -ErrorAction Stop } catch { }
+        }
+        if (Test-Path $OldBinary) {
+            $OldBinary = "$TargetBinary.$([guid]::NewGuid().ToString('N')).old"
+        }
+        Move-Item -Path $TargetBinary -Destination $OldBinary -Force
+        try {
+            Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
+        } catch {
+            # Never leave the install dir without a binary: put the old one back.
+            Move-Item -Path $OldBinary -Destination $TargetBinary -Force
+            throw
+        }
+    } else {
+        Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
+    }
+    # Best-effort: the old binary may still be locked while the running
+    # process holds it; it is removed on the next update.
+    Get-ChildItem -Path "$TargetBinary*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
+    }
     Write-Host "==> Zay Agent installed successfully to $TargetBinary!" -ForegroundColor Green
 
     # Ensure target directory is in user PATH

@@ -50,9 +50,38 @@ jobs:
           fi
           echo "CHANGELOG.md contains a ${version} entry"
 
+  test:
+    name: zig build test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Zig 0.16.0
+        shell: bash
+        run: bash scripts/install-zig.sh linux-x86_64
+
+      - name: Fetch dependencies
+        shell: bash
+        run: zig build --fetch
+
+      # A tag must not publish binaries from an untested commit: run the same
+      # gate as ci.yml on the tagged tree before the build job (#661).
+      - name: zig build
+        shell: bash
+        run: zig build
+
+      - name: zig build test
+        shell: bash
+        run: zig build test
+
+      - name: zig build test-plugin
+        shell: bash
+        run: zig build test-plugin
+
   build:
     name: build-${{ matrix.os }}
-    needs: version-check
+    needs: [version-check, test]
     strategy:
       fail-fast: false
       matrix:
@@ -61,18 +90,12 @@ jobs:
             artifact: zay-linux-x86_64
             bin: zay
             target_arg: -Dtarget=x86_64-linux-musl
-            zig_url: https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
-            zig_sha256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
-            zig_ext: .tar.xz
-            zig_dir: zig-x86_64-linux-0.16.0
+            zig_platform: linux-x86_64
           - os: windows-latest
             artifact: zay-windows-x86_64.exe
             bin: zay.exe
             target_arg: -Dtarget=x86_64-windows
-            zig_url: https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip
-            zig_sha256: 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
-            zig_ext: .zip
-            zig_dir: zig-x86_64-windows-0.16.0
+            zig_platform: windows-x86_64
           # No -Dtarget: the runner IS aarch64-macos, and an explicit target
           # flag makes Zig treat the build as a cross-compile and skip native
           # SDK detection ("unable to find framework 'Security'").
@@ -80,10 +103,7 @@ jobs:
             artifact: zay-macos-aarch64
             bin: zay
             target_arg: ""
-            zig_url: https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz
-            zig_sha256: b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
-            zig_ext: .tar.xz
-            zig_dir: zig-aarch64-macos-0.16.0
+            zig_platform: macos-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -93,25 +113,7 @@ jobs:
 
       - name: Install Zig
         shell: bash
-        run: |
-          curl -fsSL "${{ matrix.zig_url }}" -o "zig${{ matrix.zig_ext }}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n' "${{ matrix.zig_sha256 }}" "zig${{ matrix.zig_ext }}" | sha256sum -c -
-          else
-            printf '%s  %s\n' "${{ matrix.zig_sha256 }}" "zig${{ matrix.zig_ext }}" | shasum -a 256 -c -
-          fi
-          if [ "${{ matrix.zig_ext }}" = ".zip" ]; then
-            7z x -y "zig${{ matrix.zig_ext }}"
-          else
-            tar -xJf "zig${{ matrix.zig_ext }}"
-          fi
-          ZIG_DIR="$PWD/${{ matrix.zig_dir }}"
-          # Git Bash on Windows reports MSYS paths (/c/...); convert to a
-          # Windows path (C:\...) so the PATH entry is usable by the runner.
-          if command -v cygpath >/dev/null 2>&1; then
-            ZIG_DIR="$(cygpath -w "$ZIG_DIR")"
-          fi
-          printf '%s\n' "$ZIG_DIR" >> "$GITHUB_PATH"
+        run: bash scripts/install-zig.sh "${{ matrix.zig_platform }}"
 
       - name: Fetch dependencies
         shell: bash

@@ -78,6 +78,11 @@ curl -fL --progress-bar "$DOWNLOAD_URL" -o "$TEMP_DIR/$ARTIFACT"
 
 echo -e "${BLUE}==>${RESET} Verifying SHA256 checksum..."
 
+# The .sha256 sidecar is fetched from the same release origin as the binary, so
+# it is an INTEGRITY check (detects corruption/truncation), not authenticity: a
+# compromised origin could serve a matching binary+checksum pair. Transport
+# authenticity is HTTPS-to-GitHub. ZAY_SKIP_CHECKSUM=1 is the explicit opt-out.
+
 # Resolve the checksum tool up front. The old chain silently skipped the
 # check when neither tool existed and still printed "Checksum verified." (#451).
 # ZAY_SKIP_CHECKSUM=1 is the explicit opt-out for the two "verification is

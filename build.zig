@@ -81,21 +81,27 @@ pub fn build(b: *std.Build) void {
     translate_c.addIncludePath(b.path("vendor/fzy/src"));
     const c_mod = translate_c.createModule();
 
+    // Shared import list for the `zay` module and its test-only twin. The twin
+    // (mod_test) adds the mock-server options so `zig build test` can compile
+    // the test-only `@import("mcp_mock_server")` uses, while the release exe
+    // (built from `mod`) never depends on the mock executable (#661).
+    const zay_imports = [_]std.Build.Module.Import{
+        .{ .name = "bounded_queue", .module = bounded_queue_mod },
+        .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
+        .{ .name = "zigimg", .module = zigimg_dep.module("zigimg") },
+        .{ .name = "websocket", .module = websocket_mod },
+        .{ .name = "logger", .module = logger_mod },
+        .{ .name = "terminal_markdown", .module = terminal_markdown_mod },
+        .{ .name = "counting_allocator", .module = counting_allocator_mod },
+        .{ .name = "c", .module = c_mod },
+        .{ .name = "platform", .module = platform_mod },
+    };
+
     const mod = b.addModule("zay", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "bounded_queue", .module = bounded_queue_mod },
-            .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
-            .{ .name = "zigimg", .module = zigimg_dep.module("zigimg") },
-            .{ .name = "websocket", .module = websocket_mod },
-            .{ .name = "logger", .module = logger_mod },
-            .{ .name = "terminal_markdown", .module = terminal_markdown_mod },
-            .{ .name = "counting_allocator", .module = counting_allocator_mod },
-            .{ .name = "c", .module = c_mod },
-            .{ .name = "platform", .module = platform_mod },
-        },
+        .imports = &zay_imports,
     });
 
     const mcp_mock_server = b.addExecutable(.{
@@ -106,9 +112,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    // Test-only: attached to mod_test below, never to the release `mod`, so
+    // release builds do not compile the mock executable (#661).
     const mcp_mock_options = b.addOptions();
     mcp_mock_options.addOptionPath("path", mcp_mock_server.getEmittedBin());
-    mod.addOptions("mcp_mock_server", mcp_mock_options);
 
     // Version string embedded into the binary, surfaced by `zay --version` and
     // the settings panel. SSOT is the git tag: CI passes `-Dversion` explicitly on
@@ -124,178 +131,7 @@ pub fn build(b: *std.Build) void {
     version_options.addOption([]const u8, "version", version);
     mod.addOptions("build", version_options);
 
-    mod.link_libc = true;
-    // C UB sanitizer for Debug builds: traps at the exact instruction on
-    // undefined behavior in sqlite3.c / lua, giving a precise crash site
-    // for gdb without needing the UBSan runtime library.
-    if (optimize == .Debug) mod.sanitize_c = .trap;
-    mod.addIncludePath(b.path("vendor/lua"));
-    mod.addIncludePath(b.path("vendor/fzy"));
-    mod.addIncludePath(b.path("vendor/fzy/src"));
-    // Native keychain backends (src/keyring.zig): Windows Credential Manager
-    // lives in advapi32; Windows browser URL dispatch uses shell32 + ole32;
-    // macOS Keychain Services needs Security (+ CoreFoundation for CFRelease).
-    // Other targets use the plaintext file fallback.
-    switch (target.result.os.tag) {
-        .windows => {
-            mod.linkSystemLibrary("advapi32", .{});
-            mod.linkSystemLibrary("ole32", .{});
-            mod.linkSystemLibrary("shell32", .{});
-        },
-        .macos => {
-            mod.linkFramework("Security", .{});
-            mod.linkFramework("CoreFoundation", .{});
-        },
-        else => {},
-    }
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/sqlite/sqlite3.c"),
-        .flags = &.{
-            "-DSQLITE_THREADSAFE=2",
-            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
-            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-            "-DSQLITE_OMIT_DEPRECATED",
-            "-DSQLITE_OMIT_LOAD_EXTENSION",
-            "-DSQLITE_DQS=0",
-            "-DSQLITE_USE_URI=1",
-            "-DSQLITE_ENABLE_JSON1",
-            "-DSQLITE_ENABLE_FTS5",
-            "-Wno-implicit-function-declaration",
-            "-Wno-unused-but-set-variable",
-        },
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lapi.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lauxlib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lbaselib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lcode.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lcorolib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lctype.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ldblib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ldebug.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ldo.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ldump.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lfunc.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lgc.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/linit.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/liolib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/llex.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lmathlib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lmem.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/loadlib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lobject.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lopcodes.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/loslib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lparser.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lstate.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lstring.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lstrlib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ltable.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ltablib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/ltm.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lundump.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lutf8lib.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lvm.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/lua/lzio.c"),
-        .flags = &.{"-std=c99"},
-    });
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/fzy/src/match.c"),
-        .flags = &.{"-std=c99"},
-    });
+    addModuleCSources(b, mod, target, optimize);
 
     // If neither case applies to you, feel free to delete the declaration you
     // don't need and to put everything under a single module.
@@ -390,8 +226,25 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
     const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
 
+    // Test-only twin of `mod`: same sources plus the mock-server options, so
+    // the test-only `@import("mcp_mock_server")` uses compile without making
+    // the release exe depend on the mock executable (#661).
+    const test_imports = zay_imports ++ [_]std.Build.Module.Import{
+        .{ .name = "mcp_mock_server", .module = mcp_mock_options.createModule() },
+    };
+    const mod_test = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &test_imports,
+    });
+    // Mirror the `build` (version) options `mod` exposes, so the test twin
+    // resolves `@import("build")` the same way the release module does.
+    mod_test.addOptions("build", version_options);
+    addModuleCSources(b, mod_test, target, optimize);
+
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = mod_test,
         .use_llvm = zay_use_llvm,
         .filters = test_filters,
     });
@@ -505,4 +358,182 @@ fn addTestRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run
     run.addArtifactArg(tests);
     run.expectExitCode(0);
     return run;
+}
+
+/// Wire the C sources (sqlite, lua, fzy), libc, include paths and platform
+/// system libraries onto a module. Shared by `mod` and its test-only twin
+/// `mod_test` so both link identically (#661).
+fn addModuleCSources(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    m.link_libc = true;
+    // C UB sanitizer for Debug builds: traps at the exact instruction on
+    // undefined behavior in sqlite3.c / lua, giving a precise crash site
+    // for gdb without needing the UBSan runtime library.
+    if (optimize == .Debug) m.sanitize_c = .trap;
+    m.addIncludePath(b.path("vendor/lua"));
+    m.addIncludePath(b.path("vendor/fzy"));
+    m.addIncludePath(b.path("vendor/fzy/src"));
+    // Native keychain backends (src/keyring.zig): Windows Credential Manager
+    // lives in advapi32; Windows browser URL dispatch uses shell32 + ole32;
+    // macOS Keychain Services needs Security (+ CoreFoundation for CFRelease).
+    // Other targets use the plaintext file fallback.
+    switch (target.result.os.tag) {
+        .windows => {
+            m.linkSystemLibrary("advapi32", .{});
+            m.linkSystemLibrary("ole32", .{});
+            m.linkSystemLibrary("shell32", .{});
+        },
+        .macos => {
+            m.linkFramework("Security", .{});
+            m.linkFramework("CoreFoundation", .{});
+        },
+        else => {},
+    }
+    m.addCSourceFile(.{
+        .file = b.path("vendor/sqlite/sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_THREADSAFE=2",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+            "-DSQLITE_OMIT_DEPRECATED",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_USE_URI=1",
+            "-DSQLITE_ENABLE_JSON1",
+            "-DSQLITE_ENABLE_FTS5",
+            "-Wno-implicit-function-declaration",
+            "-Wno-unused-but-set-variable",
+        },
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lapi.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lauxlib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lbaselib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lcode.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lcorolib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lctype.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ldblib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ldebug.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ldo.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ldump.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lfunc.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lgc.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/linit.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/liolib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/llex.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lmathlib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lmem.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/loadlib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lobject.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lopcodes.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/loslib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lparser.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lstate.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lstring.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lstrlib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ltable.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ltablib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/ltm.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lundump.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lutf8lib.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lvm.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/lua/lzio.c"),
+        .flags = &.{"-std=c99"},
+    });
+    m.addCSourceFile(.{
+        .file = b.path("vendor/fzy/src/match.c"),
+        .flags = &.{"-std=c99"},
+    });
 }
