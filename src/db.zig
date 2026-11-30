@@ -265,6 +265,37 @@ pub const Value = union(enum) {
 
 pub const ValueRef = Value;
 
+/// Convert a decoded JSON value from a remote backend into a `Value`. Non-scalar
+/// cells (arrays, objects) are stringified rather than silently dropped, and
+/// `number_string` cells are parsed back to int/float when possible. Shared by
+/// the D1 and companion-service clients so both read paths agree (#657).
+pub fn valueFromJson(allocator: std.mem.Allocator, val: std.json.Value) !Value {
+    return switch (val) {
+        .null => .null,
+        .bool => |b| .{ .int = if (b) 1 else 0 },
+        .integer => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        .number_string => |ns| blk: {
+            if (std.fmt.parseInt(i64, ns, 10)) |i| {
+                break :blk .{ .int = i };
+            } else |_| {
+                if (std.fmt.parseFloat(f64, ns)) |f| {
+                    break :blk .{ .float = f };
+                } else |_| {
+                    break :blk .{ .text = try allocator.dupe(u8, ns) };
+                }
+            }
+        },
+        .string => |s| .{ .text = try allocator.dupe(u8, s) },
+        .array, .object => blk: {
+            var str_buf: std.Io.Writer.Allocating = .init(allocator);
+            defer str_buf.deinit();
+            try std.json.Stringify.value(val, .{}, &str_buf.writer);
+            break :blk .{ .text = try str_buf.toOwnedSlice() };
+        },
+    };
+}
+
 pub const ColumnType = enum {
     int,
     float,
@@ -303,6 +334,29 @@ test "parseTypeString maps standard types" {
     try std.testing.expectEqual(ColumnType.null, parseTypeString("null"));
     try std.testing.expectEqual(ColumnType.text, parseTypeString("VARCHAR(255)"));
     try std.testing.expectEqual(ColumnType.text, parseTypeString("TEXT"));
+}
+
+test "valueFromJson stringifies non-scalar cells and parses number_string" {
+    const gpa = std.testing.allocator;
+
+    // Arrays/objects are stringified, never silently dropped to NULL (#657).
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, "[]", .{});
+    defer parsed.deinit();
+    const arr = try valueFromJson(gpa, parsed.value);
+    defer gpa.free(arr.text);
+    try std.testing.expectEqualStrings("[]", arr.text);
+
+    const parsed_obj = try std.json.parseFromSlice(std.json.Value, gpa, "{}", .{});
+    defer parsed_obj.deinit();
+    const obj = try valueFromJson(gpa, parsed_obj.value);
+    defer gpa.free(obj.text);
+    try std.testing.expectEqualStrings("{}", obj.text);
+
+    // number_string is parsed back to int/float when it fits.
+    const ns_int = try valueFromJson(gpa, .{ .number_string = "42" });
+    try std.testing.expectEqual(@as(i64, 42), ns_int.int);
+    const ns_float = try valueFromJson(gpa, .{ .number_string = "3.5" });
+    try std.testing.expectEqual(@as(f64, 3.5), ns_float.float);
 }
 
 /// SQLITE_TRANSIENT ((sqlite3_destructor_type)-1): SQLite copies the bound
