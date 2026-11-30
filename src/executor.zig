@@ -286,7 +286,12 @@ pub const ExecutorService = struct {
             .cwd = options.cwd,
             .contained = options.contained,
             .tool_registry = options.tool_registry,
-            .result_cache = options.result_cache,
+            // A contained (lane-worker) executor never consults the result
+            // cache — the contained shell path returns before the cache branch
+            // and contained non-shell tools run through the registry without
+            // it. Drop the borrowed cache here so the contained path carries no
+            // dead cache machinery whose clear() calls would be no-ops (#660).
+            .result_cache = if (options.contained) null else options.result_cache,
             .session_writer = options.session_writer,
             .tool_output_cap_bytes = options.tool_output_cap_bytes,
             .ctx = .{

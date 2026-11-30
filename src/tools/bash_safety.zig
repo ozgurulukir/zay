@@ -370,12 +370,17 @@ fn matchesBashForkBombCall(command: []const u8) bool {
     return std.mem.indexOf(u8, command, ":()") != null;
 }
 
-/// True when `command` escalates privileges (`sudo`/`doas`/`runas`).
+/// True when `command` escalates privileges (`sudo`/`doas`/`runas`/`pkexec`,
+/// or `su -c`). These spellings surface the interactive approval gate; bare
+/// `su` is deliberately safe because it needs an interactive terminal (#645).
 fn isPrivilegedPmEscalator(command: []const u8) bool {
-    const escalators = [_][]const u8{ "sudo", "doas", "runas" };
+    const escalators = [_][]const u8{ "sudo", "doas", "runas", "pkexec" };
     for (escalators) |esc| {
         if (tokenContains(command, esc)) return true;
     }
+    // `su -c '...'` runs a one-shot privileged command; match the two tokens
+    // consecutively so a stray `-c` elsewhere does not trip it.
+    if (phraseAtBoundary(command, "su -c")) return true;
     return false;
 }
 
@@ -692,11 +697,66 @@ fn isRootTargetDelimiter(c: u8) bool {
         c == ')' or c == '`' or c == '"' or c == '\'' or c == '.';
 }
 
-/// Check for `rm -rf /`, `rm -rf /*`, `rm -rf --no-preserve-root /`, and the
-/// same inside command substitution (`$(rm -rf /)`), backticks, quotes, or
-/// after an unspaced separator (`&&rm`). Every occurrence of an `rm` command
-/// word is examined — a word merely embedding `rm` (`alarm`) does not stop a
-/// later standalone `rm` from being checked.
+/// Slice of `rest` belonging to the same simple command as its leading `rm`,
+/// stopping at the first unquoted separator (`;`, `|`, `&`, backtick). Newline
+/// is deliberately not a boundary: the classifier treats `rm -rf\n/` as a root
+/// delete, matching the tab form. Without this, `rm -r build && cd /`
+/// attributes the later `/` to `rm`.
+fn rmCommandSegment(rest: []const u8) []const u8 {
+    var in_single = false;
+    var in_double = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const c = rest[i];
+        if (in_single) {
+            if (c == '\'') in_single = false;
+            continue;
+        }
+        if (in_double) {
+            if (c == '\\' and i + 1 < rest.len) {
+                i += 1;
+            } else if (c == '"') {
+                in_double = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if (i + 1 < rest.len) i += 1;
+            },
+            ';', '|', '&', '`' => return rest[0..i],
+            else => {},
+        }
+    }
+    return rest;
+}
+
+/// True when any argument token after `rm` requests recursion: `--recursive`,
+/// or a short-option cluster containing `r`/`R` (`-r`, `-R`, `-rf`, `-vrf`,
+/// ...). Recursion is detected independently of force so `rm -r /` and
+/// `rm --recursive /` are not missed (#645).
+fn hasRecursiveRmFlag(rest: []const u8) bool {
+    var pos: usize = 0;
+    while (nextNormalizedToken(rest, &pos)) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, "--recursive")) return true;
+        // Single-dash cluster (not `--`): any r/R means recursion.
+        if (tok.len > 1 and tok[0] == '-' and tok[1] != '-') {
+            for (tok[1..]) |c| {
+                if (c == 'r' or c == 'R') return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Check for `rm -rf /`, `rm -r /`, `rm -R /*`, `rm --recursive /`,
+/// `rm --recursive --force /`, `rm -rf --no-preserve-root /`, and the same
+/// inside command substitution (`$(rm -rf /)`), backticks, quotes, or after an
+/// unspaced separator (`&&rm`). Every occurrence of an `rm` command word is
+/// examined — a word merely embedding `rm` (`alarm`) does not stop a later
+/// standalone `rm` from being checked.
 fn isDangerousRm(command: []const u8) bool {
     var search_from: usize = 0;
     while (std.mem.indexOfPos(u8, command, search_from, "rm")) |rm_idx| {
@@ -704,18 +764,15 @@ fn isDangerousRm(command: []const u8) bool {
         // Word boundary before rm: command position, not inside `alarm`.
         if (rm_idx > 0 and !isCommandWordBoundary(command[rm_idx - 1])) continue;
 
-        const rest = command[rm_idx + 2 ..];
-        // Look for `-rf`, `-fr`, `-r -f`, `-f -r` (including uppercase `-R`
-        // synonym for recursive, #419).
-        const has_recursive = std.ascii.indexOfIgnoreCase(rest, "-rf") != null or
-            std.ascii.indexOfIgnoreCase(rest, "-fr") != null or
-            std.ascii.indexOfIgnoreCase(rest, "-r -f") != null or
-            std.ascii.indexOfIgnoreCase(rest, "-f -r") != null;
-        if (!has_recursive) continue;
+        const segment = rmCommandSegment(command[rm_idx + 2 ..]);
+        // Recursion alone is enough — force is not required, so the
+        // long-form and uppercase spellings that bypass `--preserve-root`
+        // (`rm -R /*`) are caught before the root-target check (#645).
+        if (!hasRecursiveRmFlag(segment)) continue;
 
         // Target being root (`/`, `/*`, `"/"`) — not just any absolute path.
-        if (hasRootTarget(rest)) return true;
-        if (std.mem.indexOf(u8, rest, "--no-preserve-root") != null) return true;
+        if (hasRootTarget(segment)) return true;
+        if (std.mem.indexOf(u8, segment, "--no-preserve-root") != null) return true;
     }
     return false;
 }
@@ -1218,6 +1275,45 @@ test "local classifier allows rm -rf /tmp/x" {
 
 test "local classifier allows rm -rf ./build" {
     try std.testing.expectEqual(Verdict.safe, localClassify("rm -rf ./build"));
+}
+
+test "local classifier flags rm -r / (recursion without force)" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("rm -r /"));
+}
+
+test "local classifier flags rm -R /* (uppercase recursion bypasses preserve-root)" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("rm -R /*"));
+}
+
+test "local classifier flags rm --recursive /" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("rm --recursive /"));
+}
+
+test "local classifier flags rm --recursive --force /" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("rm --recursive --force /"));
+}
+
+test "local classifier allows rm -r /tmp/x (recursion, non-root target)" {
+    try std.testing.expectEqual(Verdict.safe, localClassify("rm -r /tmp/x"));
+}
+
+test "local classifier does not attach a later command's root target to rm" {
+    try std.testing.expectEqual(Verdict.safe, localClassify("rm -r build && cd /"));
+    try std.testing.expectEqual(Verdict.safe, localClassify("rm -R out; cd /"));
+    // A root target inside the same simple command is still caught.
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("rm -rf / && echo done"));
+}
+
+test "local classifier flags pkexec as a privileged escalator" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("pkexec rm /tmp/x"));
+}
+
+test "local classifier flags su -c as a privileged escalator" {
+    try std.testing.expectEqual(Verdict.unsafe, localClassify("su -c 'rm /tmp/x'"));
+}
+
+test "local classifier allows a bare su (interactive, not one-shot)" {
+    try std.testing.expectEqual(Verdict.safe, localClassify("su"));
 }
 
 test "local classifier flags fork bomb" {

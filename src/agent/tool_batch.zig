@@ -343,7 +343,10 @@ test "toolExecutor projected fields match the hand-built InitOptions wiring" {
     // the lane generation as owner_generation) — not just the null branch.
     try std.testing.expectEqual(agent.background_manager.?, options.ctx.background_manager.?);
     try std.testing.expectEqual(agent.lane_generation, options.ctx.owner_generation);
-    try std.testing.expectEqual(&agent.result_cache, options.result_cache.?);
+    // A contained executor carries no result cache — the contained path never
+    // consults it, so init() drops the borrowed cache rather than leaving dead
+    // machinery whose clear() calls are no-ops (#660).
+    try std.testing.expect(options.result_cache == null);
 
     // Direct mirrors: an explicit list. expectEqual enforces both value and
     // type parity — an InitOptions field type change breaks this test's

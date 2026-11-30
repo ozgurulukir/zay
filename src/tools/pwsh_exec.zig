@@ -197,7 +197,61 @@ const color_disable =
     \\if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
     \\
 ;
+/// True when `command` ends in a construct that would swallow or break an
+/// appended statement: an open pipeline (`|`), an open brace (`{`), a
+/// here-string opener (`@'`/`@"`), or an unterminated quote. Heuristic — a
+/// false positive only skips the exit check, it never fails a valid command
+/// (#660).
+fn endsWithOpenConstruct(command: []const u8) bool {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const last = trimmed[trimmed.len - 1];
+    if (last == '|' or last == '{') return true;
+    // Here-string opener at the very end: `@'` or `@"`.
+    if (trimmed.len >= 2 and trimmed[trimmed.len - 2] == '@' and (last == '\'' or last == '"')) return true;
+    // Scan for an unterminated string. PowerShell escapes with a backtick, not
+    // a backslash (a trailing `\` is a literal path separator, not an escape),
+    // and a single-quoted string escapes `'` by doubling it.
+    var in_single = false;
+    var in_double = false;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (in_single) {
+            if (c == '\'') {
+                if (i + 1 < trimmed.len and trimmed[i + 1] == '\'') {
+                    i += 1; // doubled quote stays inside the string
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if (in_double) {
+            if (c == '`' and i + 1 < trimmed.len) {
+                i += 1; // backtick escapes the next character
+            } else if (c == '"') {
+                in_double = false;
+            }
+            continue;
+        }
+        if (c == '\'') {
+            in_single = true;
+        } else if (c == '"') {
+            in_double = true;
+        } else if (c == '`' and i + 1 < trimmed.len) {
+            i += 1; // backtick escapes the next character outside strings
+        }
+    }
+    return in_single or in_double;
+}
 fn exitCheckedScript(gpa: std.mem.Allocator, command: []const u8) ![]u8 {
+    // An open-ended command would turn the appended check into a parse error
+    // or swallow it into the construct; skip the check so the command's own
+    // failure surfaces cleanly instead (#660).
+    if (endsWithOpenConstruct(command)) {
+        return std.fmt.allocPrint(gpa, "{s}{s}", .{ color_disable, command });
+    }
     return std.fmt.allocPrint(gpa, "{s}{s}\nif (-not $?) {{ exit 1 }} else {{ exit $LASTEXITCODE }}", .{ color_disable, command });
 }
 
@@ -478,6 +532,34 @@ test "exitCheckedScript wraps command and normalizes exit" {
     try std.testing.expect(preamble_pos < command_pos);
     // No `& {` block wrapper (see comment above).
     try std.testing.expect(std.mem.indexOf(u8, script, "& {") == null);
+}
+
+test "exitCheckedScript skips the check for open-ended commands" {
+    const gpa = std.testing.allocator;
+    // A trailing pipeline, open brace, here-string opener, or unterminated
+    // quote would swallow or break the appended check — it is omitted so the
+    // command's own failure surfaces instead of a parse error (#660).
+    const open_ended = [_][]const u8{ "Get-ChildItem |", "if ($x) {", "Get-Content @'", "Write-Output \"hi" };
+    for (open_ended) |command| {
+        const script = try exitCheckedScript(gpa, command);
+        defer gpa.free(script);
+        try std.testing.expect(std.mem.indexOf(u8, script, "if (-not $?)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, script, command) != null);
+    }
+    // A well-formed command still gets the check. Backslash is a literal path
+    // separator in PowerShell (not an escape), so a trailing `\` before the
+    // closing quote must not be mistaken for an unterminated string.
+    const closed = [_][]const u8{
+        "Write-Output hi",
+        "Get-Item \"C:\\missing\\\"",
+        "Write-Output 'it''s fine'",
+        "Write-Output \"escaped `\" quote\"",
+    };
+    for (closed) |command| {
+        const script = try exitCheckedScript(gpa, command);
+        defer gpa.free(script);
+        try std.testing.expect(std.mem.indexOf(u8, script, "if (-not $?)") != null);
+    }
 }
 
 test "runUnderPwsh rejects command with null byte" {
