@@ -76,6 +76,10 @@ try {
         $ExpectedHash = $SidecarContent.Split(" ")[0].Trim()
         $ActualHash = (Get-FileHash -Path $TempArtifactPath -Algorithm SHA256).Hash.ToLower()
 
+        # The .sha256 sidecar is fetched from the same release origin as the
+        # binary, so this is an INTEGRITY check (corruption/truncation), not
+        # authenticity: a compromised origin could serve a matching pair.
+        # Transport authenticity is HTTPS-to-GitHub.
         if ((-not $ExpectedHash) -or ($ExpectedHash.ToLower() -ne $ActualHash)) {
             Write-Error "Checksum mismatch! Expected: $ExpectedHash, Actual: $ActualHash"
             exit 1
@@ -84,8 +88,20 @@ try {
     }
 
     $TargetBinary = Join-Path $InstallDir $BinName
-    # Replace if exists
+    # Windows locks the image file of a running process, so Copy-Item -Force
+    # over a running zay.exe fails under $ErrorActionPreference = 'Stop'. Move
+    # the existing binary aside first, then copy the new one into place.
+    if (Test-Path $TargetBinary) {
+        $OldBinary = "$TargetBinary.old"
+        if (Test-Path $OldBinary) { Remove-Item $OldBinary -Force }
+        Move-Item -Path $TargetBinary -Destination $OldBinary -Force
+    }
     Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
+    # Best-effort: the old binary may still be locked while the running
+    # process holds it; it is removed on the next update.
+    if (Test-Path "$TargetBinary.old") {
+        try { Remove-Item "$TargetBinary.old" -Force } catch { }
+    }
     Write-Host "==> Zay Agent installed successfully to $TargetBinary!" -ForegroundColor Green
 
     # Ensure target directory is in user PATH
