@@ -108,11 +108,18 @@ pub fn closeActiveLane(app: *App) !void {
     // lane that was being closed.
     if (lanes_util.workingLaneOf(lane)) |w| lane_recovery.syncLaneParked(app, w.path);
     branch_naming.cancelLaneNaming(app, lane);
+    // Mirror `abandonLane`'s post-removal repairs so every removal path leaves
+    // the same state: never keep a dangling git-label pointer, keep the dual
+    // worker focus in range, and collapse to tab mode when only the driver
+    // remains.
+    if (app.git_label_thread == lane) app.git_label_thread = null;
     app.thread = app.threads.slice()[index - 1];
     merge_flow.discardUndeliveredCompletion(app, lane);
     _ = app.threads.orderedRemove(index);
     lane.deinit(app.gpa);
     app.gpa.destroy(lane);
+    app.focused_worker_index = @max(@min(app.focused_worker_index, app.threads.len() - 1), 1);
+    if (app.threads.len() < 2) app.split_mode = .tab;
 
     app.clearBlockNav();
     app.clearInput();

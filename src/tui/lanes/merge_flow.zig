@@ -187,7 +187,7 @@ pub fn abandonLane(app: *App, index: u32) !void {
     std.debug.assert(index < app.threads.len());
     std.debug.assert(app.threads.len() <= max_threads);
     const lane = app.threads.slice()[index];
-    if (lane.cancel_job != null) return error.InFlightTurn;
+    if (lane.turn.isActive() or lane.cancel_job != null) return error.InFlightTurn;
     var branch: ?[]u8 = null;
     var dir: ?[]u8 = null;
     if (lanes_util.workingLaneOf(lane)) |w| {
@@ -255,6 +255,15 @@ pub fn mergeLane(app: *App, source: lanes_util.MergeSource, dest: *Thread) !void
 
     if (try vcs.workingTreeDirty(app.gpa, app.io, source.path)) {
         return error.DirtySourceLane;
+    }
+    // A dirty (or unverifiable) destination is misread by `vcs.merge` as a
+    // content conflict, and its unconditional `git merge --abort` can discard
+    // the user's pre-merge uncommitted changes. Refuse before merging — the
+    // same gate the model-facing `mergeLaneOp` applies.
+    switch (lanes_util.workingTreeState(app.gpa, app.io, dest_dir)) {
+        .clean => {},
+        .dirty => return error.DirtyDestinationLane,
+        .unverifiable => return error.DestinationUnverifiable,
     }
 
     switch (try vcs.merge(app.gpa, app.io, dest_dir, source.branch)) {

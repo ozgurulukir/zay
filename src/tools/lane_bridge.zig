@@ -128,6 +128,19 @@ pub const LaneBridge = struct {
         return false;
     }
 
+    /// Whether `req` is still in the in-flight list. The caller MUST hold
+    /// `mutex`: the UI services requests with the lock held, and the async
+    /// worktree poll runs inside that same service pass, so re-locking here
+    /// would deadlock.
+    pub fn containsPendingLocked(self: *const LaneBridge, req: ?*const anyopaque) bool {
+        var cur = self.pending;
+        while (cur) |c| {
+            if (@as(*const anyopaque, c) == req) return true;
+            cur = c.next;
+        }
+        return false;
+    }
+
     /// UI-side: resolve every request whose handler answers; leave the rest
     /// in flight (e.g. `await` polling a running lane) for the next tick.
     /// `handler` runs with the bridge lock held. Wakes all waiters after any

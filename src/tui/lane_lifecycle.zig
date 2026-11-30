@@ -492,9 +492,10 @@ fn createLaneWorktree(app: *App, repo: []const u8, home: []const u8) !struct { b
 pub fn cancelAsyncWorktreeJob(app: *App) void {
     if (app.async_worktree_job) |job| {
         job.join();
-        if (job.err == null) {
-            rollbackLaneWorktree(app, job.repo, job.dest, job.branch);
-        }
+        // Roll back unconditionally: a failed `git worktree add` can leave a
+        // partial checkout dir and a `zay/<id>` branch behind. The helper is
+        // best-effort and harmless when nothing was created.
+        rollbackLaneWorktree(app, job.repo, job.dest, job.branch);
         job.deinit();
         app.async_worktree_job = null;
     }
@@ -508,25 +509,40 @@ const WorktreePollResult = union(enum) {
 
 fn pollOrStartWorktree(app: *App, repo: []const u8, req: *const lane_bridge.Request) WorktreePollResult {
     if (app.async_worktree_job) |job| {
-        if (job.owner_req != @as(*const anyopaque, req)) return .pending;
-        if (!job.done.load(.acquire)) return .pending;
-        defer {
-            job.deinit();
-            app.async_worktree_job = null;
+        if (job.owner_req != @as(*const anyopaque, req)) {
+            // A different request owns the in-flight job. If that owner has
+            // vanished (its turn was cancelled mid-provisioning) the job would
+            // wedge every later spawn/create forever — roll it back and clear
+            // it, then fall through to start a fresh job for this request.
+            const owner_pending = if (app.lane_bridge) |bridge|
+                bridge.containsPendingLocked(job.owner_req)
+            else
+                false;
+            if (owner_pending) return .pending;
+            cancelAsyncWorktreeJob(app);
+        } else {
+            if (!job.done.load(.acquire)) return .pending;
+            defer {
+                job.deinit();
+                app.async_worktree_job = null;
+            }
+            if (job.err) |err| {
+                // A failed `git worktree add` may have left a partial checkout
+                // dir and branch behind; roll back before disposing.
+                rollbackLaneWorktree(app, repo, job.dest, job.branch);
+                return .{ .failed = failResp(app.gpa, "lane: worktree create failed: {s}\n", .{@errorName(err)}) };
+            }
+            const wt_dest = app.gpa.dupe(u8, job.dest) catch {
+                rollbackLaneWorktree(app, repo, job.dest, job.branch);
+                return .{ .failed = failResp(app.gpa, "lane: out of memory\n", .{}) };
+            };
+            const wt_branch = app.gpa.dupe(u8, job.branch) catch {
+                rollbackLaneWorktree(app, repo, wt_dest, job.branch);
+                app.gpa.free(wt_dest);
+                return .{ .failed = failResp(app.gpa, "lane: out of memory\n", .{}) };
+            };
+            return .{ .ready = .{ .dest = wt_dest, .branch = wt_branch } };
         }
-        if (job.err) |err| {
-            return .{ .failed = failResp(app.gpa, "lane: worktree create failed: {s}\n", .{@errorName(err)}) };
-        }
-        const wt_dest = app.gpa.dupe(u8, job.dest) catch {
-            rollbackLaneWorktree(app, repo, job.dest, job.branch);
-            return .{ .failed = failResp(app.gpa, "lane: out of memory\n", .{}) };
-        };
-        const wt_branch = app.gpa.dupe(u8, job.branch) catch {
-            rollbackLaneWorktree(app, repo, wt_dest, job.branch);
-            app.gpa.free(wt_dest);
-            return .{ .failed = failResp(app.gpa, "lane: out of memory\n", .{}) };
-        };
-        return .{ .ready = .{ .dest = wt_dest, .branch = wt_branch } };
     }
 
     const home = (app.templateRuntime() orelse {
@@ -799,15 +815,10 @@ fn leaveLane(app: *App) ?Resp {
     return resp(app.gpa, "Left the lane: working root is back to {s} (repo root).\n", .{root}, null, null);
 }
 
-/// Cleanliness of a working tree as a merge precondition. `unverifiable` is
-/// deliberately distinct from `clean`: a failed `git status` must never
-/// authorize a destructive merge.
-const DirtyState = enum { clean, dirty, unverifiable };
-
-fn workingTreeState(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) DirtyState {
-    const dirty = vcs.workingTreeDirty(gpa, io, dir) catch return .unverifiable;
-    return if (dirty) .dirty else .clean;
-}
+/// Cleanliness of a working tree as a merge precondition. Shared with the
+/// user-facing merge flow (`merge_flow.zig`) so both gates use one definition.
+const DirtyState = lanes_util.DirtyState;
+const workingTreeState = lanes_util.workingTreeState;
 
 /// `lane merge {lane}`: fold a finished lane's branch into the primary tree
 /// and remove the lane. Distinct from the user-driven `mergeLane` (which must
@@ -3696,6 +3707,42 @@ test "WorktreeJob start and completion lifecycle" {
     try std.testing.expect(!anyAsyncWorktreeActive(&app));
     job.deinit();
     app.async_worktree_job = null;
+}
+
+test "pollOrStartWorktree clears a job whose owner request was cancelled mid-provisioning" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!vcs.isAvailable(gpa, io)) return error.SkipZigTest;
+    var fx = try GitFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const app = &fx.app;
+    // App.init already owns a heap-allocated LaneBridge; use it as-is.
+
+    // Simulate a request that was cancelled while provisioning: it is no
+    // longer linked in the bridge's in-flight list.
+    var owner_req = lane_bridge.Request{ .op = .spawn, .requester = undefined };
+    defer owner_req.deinit(gpa);
+
+    const dest = try std.fs.path.join(gpa, &.{ fx.home_dir, "wt-orphan" });
+    defer gpa.free(dest);
+    const branch = try gpa.dupe(u8, "zay/orphan-test");
+    defer gpa.free(branch);
+
+    const job = try WorktreeJob.start(gpa, io, fx.repo, dest, branch, &owner_req);
+    app.async_worktree_job = job;
+    while (!job.done.load(.acquire)) std.Thread.yield() catch {};
+
+    // A different request polls. The orphaned job must be rolled back and
+    // cleared, not returned as `.pending` forever (the pre-fix wedge).
+    var req2 = lane_bridge.Request{ .op = .spawn, .requester = undefined };
+    defer req2.deinit(gpa);
+    _ = pollOrStartWorktree(app, fx.repo, &req2);
+
+    try std.testing.expect(app.async_worktree_job != null);
+    try std.testing.expect(app.async_worktree_job.? != job);
+    try std.testing.expect(app.async_worktree_job.?.owner_req == @as(*const anyopaque, &req2));
+
+    cancelAsyncWorktreeJob(app);
 }
 
 test "listLanes formats primary driver lane and worker lanes correctly" {
