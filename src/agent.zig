@@ -1487,9 +1487,9 @@ test "tool-call budget caps parallel batches by individual calls" {
 
 test "run ends the turn when tool-call arguments truncate on the retry too" {
     // The stop arm of the truncation guard: the one-shot is spent, so a
-    // second severed response must END the turn (`.length_cut = .stopped`)
-    // instead of billing an unbounded retry loop. Socket-free via the
-    // scripted adapter.
+    // second severed response must END the turn
+    // (`.length_cut = .truncation_stopped`) instead of billing an unbounded
+    // retry loop. Socket-free via the scripted adapter.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

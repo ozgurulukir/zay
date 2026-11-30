@@ -1607,8 +1607,9 @@ test "processEvent mints synthetic call_id when omitted from tool call" {
 test "run advances id_seq even when the stream fails after minting a call_id" {
     const gpa = std.testing.allocator;
     // First chunk mints a synthetic call_id (42 → 43); the second is malformed
-    // and aborts the stream. The advanced sequence must still be written back,
-    // or a retry would re-mint call_42 and collide with the emitted id (#659).
+    // and is dropped, leaving no terminal event, so `run` exits with
+    // ResponseIncomplete. The advanced sequence must still be written back, or
+    // a retry would re-mint call_42 and collide with the emitted id (#659).
     var reader: std.Io.Reader = .fixed(
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n" ++
             "data: {not valid json\n",
