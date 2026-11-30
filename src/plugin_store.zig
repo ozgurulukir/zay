@@ -984,36 +984,52 @@ fn storeUrlsPath(gpa: std.mem.Allocator, home_dir: []const u8) ![]u8 {
     return std.fs.path.join(gpa, &.{ base, "plugin-stores.json" });
 }
 
+fn uriComponentRaw(component: std.Uri.Component) []const u8 {
+    return switch (component) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+}
+
 /// Resolve a redirect `location` against `base_url` into an absolute URL string.
-/// Supports absolute (`https://...`) and absolute-path (`/...`) locations;
-/// scheme-relative and relative-path locations are refused (they cannot be
-/// validated without a full URI resolver, and refusing is the safe choice).
+/// Absolute (`https://...`) and absolute-path (`/...`) locations pass through or
+/// resolve directly; relative paths are resolved with the RFC 3986 algorithm so
+/// a `Location: catalog.json` hop keeps working. Scheme-relative (`//host/...`)
+/// locations are refused: there is no scheme to validate before use.
 fn resolveRedirect(gpa: std.mem.Allocator, base_url: []const u8, location: []const u8) ![]u8 {
     if (location.len == 0) return error.HttpRedirectLocationMissing;
-    // Scheme-relative (`//host/...`) is refused: it cannot be validated without
-    // a full URI resolver, and refusing is the safe choice.
     if (std.mem.startsWith(u8, location, "//")) return error.InvalidStoreUrl;
     if (std.mem.startsWith(u8, location, "https://") or std.mem.startsWith(u8, location, "http://")) {
         return gpa.dupe(u8, location);
     }
-    if (location[0] != '/') return error.InvalidStoreUrl;
-    const base = try std.Uri.parse(base_url);
-    const host = base.host orelse return error.InvalidStoreUrl;
-    const raw_host = switch (host) {
-        .raw => |s| s,
-        .percent_encoded => |s| s,
-    };
+    const base = std.Uri.parse(base_url) catch return error.InvalidStoreUrl;
+    _ = base.host orelse return error.InvalidStoreUrl;
+    // `resolveInPlace` mutates the copied location and needs the buffer tail as
+    // scratch space for RFC 3986 path merging.
+    const scratch_len = location.len * 2 + base_url.len + 2;
+    const buf = try gpa.alloc(u8, scratch_len);
+    defer gpa.free(buf);
+    @memcpy(buf[0..location.len], location);
+    // The contract expects the new location at the *start* of aux_buf.
+    var aux: []u8 = buf;
+    const resolved = std.Uri.resolveInPlace(base, location.len, &aux) catch return error.InvalidStoreUrl;
+    const host = resolved.host orelse return error.InvalidStoreUrl;
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, base.scheme);
+    try out.appendSlice(gpa, resolved.scheme);
     try out.appendSlice(gpa, "://");
-    try out.appendSlice(gpa, raw_host);
-    if (base.port) |port| {
+    try out.appendSlice(gpa, uriComponentRaw(host));
+    if (resolved.port) |port| {
         var port_buf: [8]u8 = undefined;
         const port_str = try std.fmt.bufPrint(&port_buf, ":{d}", .{port});
         try out.appendSlice(gpa, port_str);
     }
-    try out.appendSlice(gpa, location);
+    try out.appendSlice(gpa, uriComponentRaw(resolved.path));
+    if (resolved.query) |query| {
+        try out.append(gpa, '?');
+        try out.appendSlice(gpa, uriComponentRaw(query));
+    }
     return out.toOwnedSlice(gpa);
 }
 
@@ -1070,6 +1086,15 @@ fn fetchHttp(gpa: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usi
         if (redirects > max_store_redirects) return error.TooManyHttpRedirects;
         const location = response.head.location orelse return error.HttpRedirectLocationMissing;
         const next = try resolveRedirect(gpa, current_url, location);
+        // Re-validation alone would allow an https store to downgrade to
+        // http://127.0.0.1 (loopback is a valid store host); refuse any TLS
+        // downgrade so a compromised store cannot SSRF local services.
+        if (std.ascii.startsWithIgnoreCase(current_url, "https://") and
+            std.ascii.startsWithIgnoreCase(next, "http://"))
+        {
+            gpa.free(next);
+            return error.InvalidStoreUrl;
+        }
         if (current_owned) |owned| gpa.free(owned);
         current_owned = next;
         current_url = next;
@@ -1144,8 +1169,14 @@ test "resolveRedirect builds absolute and absolute-path targets" {
     const with_port = try resolveRedirect(gpa, "http://127.0.0.1:8080/a", "/b");
     defer gpa.free(with_port);
     try std.testing.expectEqualStrings("http://127.0.0.1:8080/b", with_port);
-    // Relative-path and scheme-relative locations are refused.
-    try std.testing.expectError(error.InvalidStoreUrl, resolveRedirect(gpa, "https://x/y", "z"));
+    // Relative-path locations resolve against the request path (RFC 3986).
+    const rel = try resolveRedirect(gpa, "https://store.example.com/a/b.json", "catalog.json");
+    defer gpa.free(rel);
+    try std.testing.expectEqualStrings("https://store.example.com/a/catalog.json", rel);
+    const parent = try resolveRedirect(gpa, "https://store.example.com/a/b.json", "../x.json");
+    defer gpa.free(parent);
+    try std.testing.expectEqualStrings("https://store.example.com/x.json", parent);
+    // Scheme-relative locations are refused.
     try std.testing.expectError(error.InvalidStoreUrl, resolveRedirect(gpa, "https://x/y", "//evil/z"));
 }
 
