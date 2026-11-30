@@ -40,9 +40,13 @@ pub fn truncateEnd(alloc: std.mem.Allocator, text: []const u8, max_width: u16) !
 /// `…/<tail>` where the tail is the longest suffix that fits.
 pub fn truncateMiddle(alloc: std.mem.Allocator, text: []const u8, max_width: u16) !Truncation {
     if (measure(text) <= max_width) return .{ .text = text, .truncated = false };
+    const ellipsis = "…/";
+    // The `…/` marker is 2 cells wide; below that there is no room for both the
+    // marker and a tail, so fall back to plain end-truncation (which degrades to
+    // a bare `…` at width 1) instead of returning a string wider than the slot.
+    if (max_width < measure(ellipsis)) return truncateEnd(alloc, text, max_width);
     const separator_index = lastPathSeparator(text) orelse return truncateEnd(alloc, text, max_width);
     const tail = text[separator_index + 1 ..];
-    const ellipsis = "…/";
     const budget = max_width -| measure(ellipsis);
     var keep: usize = 0;
     var used: u16 = 0;
@@ -259,6 +263,20 @@ test "truncateMiddle keeps the final path component visible" {
     const plain = try truncateMiddle(a, "averylongidentifierwithoutseparator", 8);
     try std.testing.expect(plain.truncated);
     try std.testing.expect(std.mem.endsWith(u8, plain.text, "…"));
+}
+
+test "truncateMiddle never exceeds max_width at tiny widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The "…/" marker is 2 cells; at widths 1-2 the result must still fit.
+    for ([_]u16{ 1, 2 }) |w| {
+        const cut = try truncateMiddle(a, "src/tui/widgets/message.zig", w);
+        try std.testing.expect(cut.truncated);
+        try std.testing.expect(measure(cut.text) <= w);
+    }
+    try std.testing.expectEqualStrings("…", (try truncateMiddle(a, "a/b", 1)).text);
 }
 
 test "padTo pads with spaces to the exact width" {

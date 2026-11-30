@@ -108,7 +108,7 @@ pub fn rootLayout(max_height: u16, input_text_rows: u16, loading_visible: bool, 
     const desired: u16 = root_chrome_rows + input_text_rows + @intFromBool(queued_visible);
     // Cap input box at 40% of terminal height on taller terminals (with input_height_floor,
     // clamped to max_height -| root_chrome_rows) so large text pastes cannot starve the transcript pane.
-    const cap_40_pct: u16 = (max_height * 40) / 100;
+    const cap_40_pct: u16 = @intCast((@as(u32, max_height) * 40) / 100);
     const max_allowed: u16 = if (max_height >= 15)
         @max(input_height_floor, cap_40_pct)
     else

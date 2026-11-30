@@ -69,7 +69,10 @@ pub fn messageContentRows(message: *transcript_mod.Message, width: u16, pres: Pr
                 @memcpy(stack_buf[2 .. 2 + m.body.len], m.body);
                 break :blk textRows(stack_buf[0 .. 2 + m.body.len], width -| 2);
             }
-            break :blk textRows(m.body, width -| (if (has_marker) @as(u16, 2) else @as(u16, 4)));
+            // The renderer (`drawBodyText` with indent 2) wraps the body at
+            // `width - 2` whether or not the marker is already present, so the
+            // fallback count must use the same width to avoid overcounting rows.
+            break :blk textRows(m.body, width -| 2);
         },
         .success => |m| blk: {
             const has_marker = std.mem.startsWith(u8, m.body, "✓ ");
@@ -79,7 +82,7 @@ pub fn messageContentRows(message: *transcript_mod.Message, width: u16, pres: Pr
                 @memcpy(stack_buf[4 .. 4 + m.body.len], m.body);
                 break :blk textRows(stack_buf[0 .. 4 + m.body.len], width -| 2);
             }
-            break :blk textRows(m.body, width -| (if (has_marker) @as(u16, 2) else @as(u16, 4)));
+            break :blk textRows(m.body, width -| 2);
         },
         .agent => |m| agentContentRows(message, m, width),
         .skill => |m| textRows(m.title, width -| 2) + if (m.expanded and m.body.len > 0) textRows(m.body, width) else 0,
@@ -243,6 +246,23 @@ fn toolCommandTitle(title: []const u8) []const u8 {
     const prefix = "🛠  ";
     if (std.mem.startsWith(u8, title, prefix)) return title[prefix.len..];
     return title;
+}
+
+test "notice and success long bodies count rows at the renderer's width" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+
+    // A body over the 256-byte stack-buffer threshold takes the fallback path;
+    // it must wrap at `width - 2` (the renderer's indent), not `width - 4`.
+    const long_body = "word " ** 120; // > 256 bytes, many words
+    const width: u16 = 40;
+
+    const notice_index = try transcript.append(gpa, .notice, "n", long_body);
+    try std.testing.expectEqual(textRows(long_body, width -| 2), messageContentRows(&transcript.messages.items[notice_index], width, .{}));
+
+    const success_index = try transcript.append(gpa, .success, "s", long_body);
+    try std.testing.expectEqual(textRows(long_body, width -| 2), messageContentRows(&transcript.messages.items[success_index], width, .{}));
 }
 
 test "textRows wraps at word boundaries" {
