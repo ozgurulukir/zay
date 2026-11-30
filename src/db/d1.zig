@@ -140,13 +140,16 @@ pub const Client = struct {
             // Union of keys across ALL rows, in first-seen order. D1 omits
             // object keys for NULL cells, so a column absent from the first
             // row but present in a later row must still be returned (#657).
+            var seen: std.StringHashMap(void) = .init(aa);
+            defer seen.deinit();
             for (rows_val.array.items) |row_val| {
                 if (row_val != .object) return error.InvalidResponse;
                 for (row_val.object.keys()) |key| {
-                    if (!containsKey(columns_list.items, key)) {
-                        try columns_list.append(self.allocator, try aa.dupe(u8, key));
-                        try types_list.append(self.allocator, .null);
-                    }
+                    if (seen.contains(key)) continue;
+                    const owned_key = try aa.dupe(u8, key);
+                    try seen.put(owned_key, {});
+                    try columns_list.append(self.allocator, owned_key);
+                    try types_list.append(self.allocator, .null);
                 }
             }
 
@@ -320,6 +323,7 @@ pub const Client = struct {
         errdefer allocator.free(response.body);
 
         if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        if (response.status == 429) return error.HttpRateLimited;
         if (!http.isSuccess(response.status)) {
             log.warn("d1 HTTP {d} error response: {s}", .{ response.status, http.logBytesHead(response.body) });
             return error.HttpError;
@@ -388,13 +392,6 @@ fn inferColumnType(val: db.Value) ColumnType {
 
 fn parseD1JsonValue(allocator: std.mem.Allocator, val: std.json.Value) !db.Value {
     return db.valueFromJson(allocator, val);
-}
-
-fn containsKey(list: []const []const u8, key: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, key)) return true;
-    }
-    return false;
 }
 
 pub fn serializeD1Value(writer: anytype, allocator: std.mem.Allocator, val: db.Value) !void {

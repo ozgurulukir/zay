@@ -210,11 +210,11 @@ fn fetchUnbounded(
         else => {
             if (err == error.ReadFailed) {
                 if (request.connection) |connection| {
-                    if (connection.stream_reader.err) |reason| return mapError(reason);
+                    if (connection.stream_reader.err) |reason| return mapTransferError(reason);
                 }
-                if (http_response.bodyErr()) |reason| return mapError(reason);
+                if (http_response.bodyErr()) |reason| return mapTransferError(reason);
             }
-            return mapError(err);
+            return mapTransferError(err);
         },
     };
 
@@ -227,13 +227,15 @@ fn fetchUnbounded(
 fn mapRequestError(request: *const std.http.Client.Request, err: anyerror) anyerror {
     if (err == error.ReadFailed or err == error.WriteFailed) {
         if (request.connection) |connection| {
-            if (connection.stream_reader.err) |reason| return mapError(reason);
-            if (connection.stream_writer.err) |reason| return mapError(reason);
+            if (connection.stream_reader.err) |reason| return mapTransferError(reason);
+            if (connection.stream_writer.err) |reason| return mapTransferError(reason);
         }
     }
-    return mapError(err);
+    return mapTransferError(err);
 }
 
+/// Connect-phase errors. `ConnectionRefused` here proves the request never
+/// reached the server, so callers may safely retry it.
 fn mapError(err: anyerror) anyerror {
     return switch (err) {
         error.ConnectionRefused,
@@ -242,6 +244,23 @@ fn mapError(err: anyerror) anyerror {
         error.BrokenPipe,
         error.ConnectionFailed,
         => error.ConnectionRefused,
+        error.Timeout => error.ServerTimeout,
+        else => err,
+    };
+}
+
+/// Post-connect errors. A reset/broken pipe after the request was sent is an
+/// UNCERTAIN commit: the server may have committed before the connection
+/// dropped, so this is distinct from a pre-commit `ConnectionRefused` and must
+/// not be blindly retried (#649).
+fn mapTransferError(err: anyerror) anyerror {
+    return switch (err) {
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.ConnectionTimedOut,
+        error.BrokenPipe,
+        error.ConnectionFailed,
+        => error.ConnectionLost,
         error.Timeout => error.ServerTimeout,
         else => err,
     };
@@ -258,10 +277,20 @@ test "returnsMappedError_whenNetworkOrTimeoutErrorOccurs" {
     try std.testing.expectEqual(error.InvalidEndpoint, mapError(error.InvalidEndpoint));
 }
 
-test "delegatesToMapError_whenNoStreamErrorPresent" {
+test "maps post-connect transfer failures as uncertain" {
+    try std.testing.expectEqual(error.ConnectionLost, mapTransferError(error.ConnectionRefused));
+    try std.testing.expectEqual(error.ConnectionLost, mapTransferError(error.ConnectionResetByPeer));
+    try std.testing.expectEqual(error.ConnectionLost, mapTransferError(error.ConnectionTimedOut));
+    try std.testing.expectEqual(error.ConnectionLost, mapTransferError(error.BrokenPipe));
+    try std.testing.expectEqual(error.ConnectionLost, mapTransferError(error.ConnectionFailed));
+    try std.testing.expectEqual(error.ServerTimeout, mapTransferError(error.Timeout));
+    try std.testing.expectEqual(error.OutOfMemory, mapTransferError(error.OutOfMemory));
+}
+
+test "delegatesToMapTransferError_whenNoStreamErrorPresent" {
     var req: std.http.Client.Request = undefined;
     req.connection = null;
-    try std.testing.expectEqual(error.ConnectionRefused, mapRequestError(&req, error.ConnectionTimedOut));
+    try std.testing.expectEqual(error.ConnectionLost, mapRequestError(&req, error.ConnectionTimedOut));
     try std.testing.expectEqual(error.OutOfMemory, mapRequestError(&req, error.OutOfMemory));
 }
 

@@ -14,6 +14,7 @@ pub const D1 = d1.Client;
 pub const Error = error{
     Misuse,
     Sqlite,
+    SqliteBusy,
     OutOfMemory,
 };
 
@@ -58,6 +59,7 @@ pub const Connection = struct {
         const rc = c.sqlite3_open_v2(path_buffer[0..path.len :0].ptr, &handle, flags.bits(), null);
         if (rc != c.SQLITE_OK) {
             if (handle) |h| _ = c.sqlite3_close(h);
+            if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
             return error.Sqlite;
         }
         return .{ .handle = handle orelse return error.Sqlite };
@@ -90,6 +92,7 @@ pub const Connection = struct {
 
         var handle: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v3(self.handle, sql_buffer[0..sql.len :0].ptr, @intCast(sql.len), 0, &handle, null);
+        if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
         if (rc != c.SQLITE_OK) return error.Sqlite;
         return .{ .connection = self.handle, .handle = handle orelse return error.Sqlite };
     }
@@ -128,6 +131,7 @@ pub const Statement = struct {
         const rc = c.sqlite3_step(self.handle);
         if (rc == c.SQLITE_ROW) return Row{ .handle = self.handle };
         if (rc == c.SQLITE_DONE) return null;
+        if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
         return error.Sqlite;
     }
 
@@ -190,6 +194,7 @@ pub const Statement = struct {
     fn check(self: *Statement, rc: c_int) Error!void {
         _ = self;
         if (rc == c.SQLITE_OK) return;
+        if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
         return error.Sqlite;
     }
 };

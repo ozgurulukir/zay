@@ -20,6 +20,7 @@ pub const Error = error{
     InvalidResponse,
     ServerTimeout,
     ConnectionRefused,
+    HttpRateLimited,
     QueryFailed,
     OutOfMemory,
     UriMissingHost,
@@ -395,6 +396,7 @@ pub const Client = struct {
         errdefer allocator.free(response.body);
 
         if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        if (response.status == 429) return error.HttpRateLimited;
         if (!http.isSuccess(response.status)) return error.HttpError;
 
         return response.body;

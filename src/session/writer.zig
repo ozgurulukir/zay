@@ -376,15 +376,16 @@ pub const SessionWriter = struct {
     /// in-flight assistant turn isn't lost.
     /// Only failures proven to be PRE-COMMIT are safe to auto-retry: the local
     /// write lock was never acquired (`SqliteBusy`), the TCP connection never
-    /// opened (`ConnectionFailed`), or the server rejected the request before
-    /// committing (`HttpRateLimited`). Timeouts, 5xx, and unavailable-backend
-    /// errors are UNCERTAIN — the commit may have landed server-side — so they
-    /// are terminal and must NOT be blindly retried, which would re-insert the
-    /// entry under a fresh random id and duplicate the row (#649).
+    /// opened (`ConnectionRefused`), or the server rejected the request before
+    /// committing (`HttpRateLimited`). Timeouts, 5xx, and post-send resets
+    /// (`ConnectionLost`, `ServerTimeout`, `HttpError`) are UNCERTAIN — the
+    /// commit may have landed server-side — so they are terminal and must NOT
+    /// be blindly retried, which would re-insert the entry under a fresh random
+    /// id and duplicate the row (#649).
     fn isRecoverableFailure(err: anyerror) bool {
         return switch (err) {
             error.SqliteBusy,
-            error.ConnectionFailed,
+            error.ConnectionRefused,
             error.HttpRateLimited,
             => true,
             else => false,
@@ -467,10 +468,14 @@ pub const SessionWriter = struct {
         self.thread = std.Thread.spawn(.{}, runWriter, .{self}) catch |err| {
             self.mutex.lockUncancelable(self.io);
             self.write_failure = err;
+            const has_failed_entry = self.failed_entry != null;
             self.mutex.unlock(self.io);
             // No consumer thread exists: drain synchronously so entries
-            // already queued are not silently stranded (#649).
-            self.drainQueueSynchronously() catch {};
+            // already queued are not silently stranded (#649). Skip the drain
+            // when an older entry is still uncommitted — `recordFailure`
+            // asserts on a second failure, and later entries must not overtake
+            // `failed_entry` in the branch.
+            if (!has_failed_entry) self.drainQueueSynchronously() catch {};
             return err;
         };
     }
@@ -591,12 +596,13 @@ test "session writer treats only pre-commit failures as recoverable" {
     // Pre-commit (safe to retry): local lock not acquired, connect never
     // opened, server rejected before commit.
     try std.testing.expect(SessionWriter.isRecoverableFailure(error.SqliteBusy));
-    try std.testing.expect(SessionWriter.isRecoverableFailure(error.ConnectionFailed));
+    try std.testing.expect(SessionWriter.isRecoverableFailure(error.ConnectionRefused));
     try std.testing.expect(SessionWriter.isRecoverableFailure(error.HttpRateLimited));
     // Uncertain (must NOT be retried — the commit may have landed): timeout,
-    // 5xx, unavailable backend.
-    try std.testing.expect(!SessionWriter.isRecoverableFailure(error.Timeout));
-    try std.testing.expect(!SessionWriter.isRecoverableFailure(error.HttpServerError));
+    // post-send reset, 5xx, unavailable backend.
+    try std.testing.expect(!SessionWriter.isRecoverableFailure(error.ServerTimeout));
+    try std.testing.expect(!SessionWriter.isRecoverableFailure(error.ConnectionLost));
+    try std.testing.expect(!SessionWriter.isRecoverableFailure(error.HttpError));
     try std.testing.expect(!SessionWriter.isRecoverableFailure(error.UnavailableBackend));
 }
 
