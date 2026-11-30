@@ -767,6 +767,10 @@ fn writeSkillMd(io: std.Io, gpa: std.mem.Allocator, agents_dir: []const u8, dir_
 }
 
 test "loadProject skips an unreadable subdirectory without dropping valid skills" {
+    // chmod-based failure injection is POSIX-only, and root ignores mode bits.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and std.os.linux.geteuid() == 0) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const root = try std.process.currentPathAlloc(io, gpa);
