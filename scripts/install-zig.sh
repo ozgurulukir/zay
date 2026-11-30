@@ -14,15 +14,18 @@ case "$platform" in
   linux-x86_64)
     url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
     sha="70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
-    ext=".tar.xz" ;;
+    ext=".tar.xz"
+    dir="zig-x86_64-linux-${ZIG_VERSION}" ;;
   windows-x86_64)
     url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-windows-${ZIG_VERSION}.zip"
     sha="68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
-    ext=".zip" ;;
+    ext=".zip"
+    dir="zig-x86_64-windows-${ZIG_VERSION}" ;;
   macos-aarch64)
     url="https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz"
     sha="b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
-    ext=".tar.xz" ;;
+    ext=".tar.xz"
+    dir="zig-aarch64-macos-${ZIG_VERSION}" ;;
   *)
     echo "unknown platform: $platform" >&2
     exit 2 ;;
@@ -42,7 +45,13 @@ else
   tar -xJf "$archive"
 fi
 
-zig_dir="$PWD/zig-${platform}-${ZIG_VERSION}"
+zig_dir="$PWD/$dir"
+# The archive layout differs per platform (e.g. zig-x86_64-linux-0.16.0), so
+# fail loudly instead of appending a nonexistent directory to $GITHUB_PATH.
+if [ ! -x "$zig_dir/zig" ] && [ ! -x "$zig_dir/zig.exe" ]; then
+  echo "install-zig: extracted toolchain not found at $zig_dir" >&2
+  exit 1
+fi
 # Git Bash on Windows reports MSYS paths (/c/...); convert to a Windows path
 # (C:\...) so the PATH entry is usable by the runner.
 if command -v cygpath >/dev/null 2>&1; then

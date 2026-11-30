@@ -93,14 +93,29 @@ try {
     # the existing binary aside first, then copy the new one into place.
     if (Test-Path $TargetBinary) {
         $OldBinary = "$TargetBinary.old"
-        if (Test-Path $OldBinary) { Remove-Item $OldBinary -Force }
+        # A stale .old may still be locked by an older process; cleanup is
+        # best-effort and falls back to a unique name so the update proceeds.
+        if (Test-Path $OldBinary) {
+            try { Remove-Item $OldBinary -Force -ErrorAction Stop } catch { }
+        }
+        if (Test-Path $OldBinary) {
+            $OldBinary = "$TargetBinary.$([guid]::NewGuid().ToString('N')).old"
+        }
         Move-Item -Path $TargetBinary -Destination $OldBinary -Force
+        try {
+            Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
+        } catch {
+            # Never leave the install dir without a binary: put the old one back.
+            Move-Item -Path $OldBinary -Destination $TargetBinary -Force
+            throw
+        }
+    } else {
+        Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
     }
-    Copy-Item -Path $TempArtifactPath -Destination $TargetBinary -Force
     # Best-effort: the old binary may still be locked while the running
     # process holds it; it is removed on the next update.
-    if (Test-Path "$TargetBinary.old") {
-        try { Remove-Item "$TargetBinary.old" -Force } catch { }
+    Get-ChildItem -Path "$TargetBinary*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
     }
     Write-Host "==> Zay Agent installed successfully to $TargetBinary!" -ForegroundColor Green
 
