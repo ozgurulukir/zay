@@ -63,7 +63,7 @@ pub fn moveInputCursorVertical(app: *App, move: input_mod.VerticalMove) !bool {
     };
 
     const row_start = input_mod.visualRowStart(text, target_row, width);
-    var row_end = input_mod.visualRowStart(text, target_row + 1, width);
+    var row_end = input_mod.visualRowStart(text, target_row +| 1, width);
     // A row that ends at a hard break owns the text up to, but not
     // including, the newline.
     if (row_end > row_start and text[row_end - 1] == '\n') row_end -= 1;

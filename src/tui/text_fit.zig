@@ -202,6 +202,65 @@ pub fn textRows(text: []const u8, width: u16) u16 {
     return rows;
 }
 
+/// Number of visual rows `text` occupies when its first line starts at `offset`
+/// columns (a marker prefix). Mirrors drawing `prefix ++ text` at the same width
+/// without allocating the concatenation, so long bodies over a stack-buffer
+/// threshold still count exactly.
+pub fn textRowsWithPrefix(text: []const u8, width: u16, offset: u16) u16 {
+    if (text.len == 0) return 1;
+    const row_width = @max(width, 1);
+    var rows: u16 = 0;
+    var line_start: usize = 0;
+    var first_line = true;
+    while (line_start <= text.len) {
+        const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const line = text[line_start..line_end];
+        if (first_line and offset > 0) {
+            rows +|= firstLineRows(line, row_width, offset);
+            first_line = false;
+        } else {
+            rows +|= wrappedLineRows(line, row_width);
+        }
+        if (line_end == text.len) break;
+        line_start = line_end + 1;
+    }
+    return rows;
+}
+
+fn firstLineRows(line: []const u8, width: u16, offset: u16) u16 {
+    if (line.len == 0) return 1;
+    const first_capacity = width -| offset;
+    if (first_capacity == 0) {
+        // The prefix fills the first row on its own; the body starts below.
+        return 1 +| wrappedLineRows(line, width);
+    }
+    var rows: u16 = 1;
+    var start = skipLinearWhitespace(line, wrappedLineEnd(line, 0, first_capacity));
+    while (start < line.len) {
+        rows +|= 1;
+        start = skipLinearWhitespace(line, wrappedLineEnd(line, start, width));
+    }
+    return rows;
+}
+
+test "textRowsWithPrefix matches wrapping the concatenated marker text" {
+    const cases = [_]struct { body: []const u8, width: u16, prefix: []const u8 }{
+        .{ .body = "hello world", .width = 10, .prefix = "! " },
+        .{ .body = "word " ** 60, .width = 40, .prefix = "! " },
+        .{ .body = "a\nb", .width = 4, .prefix = "✓ " },
+        .{ .body = "abcdefgh", .width = 3, .prefix = "! " },
+        .{ .body = "", .width = 5, .prefix = "! " },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const marked = std.fmt.bufPrint(&buf, "{s}{s}", .{ case.prefix, case.body }) catch continue;
+        try std.testing.expectEqual(
+            textRows(marked, case.width),
+            textRowsWithPrefix(case.body, case.width, measure(case.prefix)),
+        );
+    }
+}
+
 test "measure counts display width, not bytes" {
     try std.testing.expectEqual(@as(u16, 5), measure("hello"));
     try std.testing.expectEqual(@as(u16, 6), measure("日本語")); // 3 wide chars
