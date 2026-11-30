@@ -97,7 +97,6 @@ test "idle-lane notice template bytes are pinned" {
     );
 }
 
-/// Friendly text for the lane-operation errors surfaced by `reportLaneError`.
 /// Cleanliness of a working tree as a merge precondition. `unverifiable` is
 /// deliberately distinct from `clean`: a failed `git status` must never
 /// authorize a destructive merge.
@@ -110,6 +109,7 @@ pub fn workingTreeState(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) Dir
     return if (dirty) .dirty else .clean;
 }
 
+/// Friendly text for the lane-operation errors surfaced by `reportLaneError`.
 pub fn laneErrorText(err: anyerror) []const u8 {
     return switch (err) {
         error.InFlightTurn => "a turn is still running — wait for it to finish",
