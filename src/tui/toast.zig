@@ -289,7 +289,11 @@ pub const Widget = struct {
 fn wrappedRows(text: []const u8, width: u16, ctx: vxfw.DrawContext) u16 {
     _ = ctx;
     if (text.len == 0 or width == 0) return 1;
-    return @min(text_fit.textRows(text, width), max_wrap_rows);
+    var rows = text_fit.textRows(text, width);
+    // `drawWrapped` never paints the empty line a trailing newline produces, so
+    // drop that phantom row to keep the box height equal to the drawn content.
+    if (text[text.len - 1] == '\n') rows -|= 1;
+    return @min(rows, max_wrap_rows);
 }
 
 /// Draw `text` soft-wrapped at `width` starting at `row`, truncating past
@@ -499,6 +503,22 @@ test "wrappedRows caps at max_wrap_rows" {
     };
     // A long run of words at width 5 would exceed the cap; it clamps.
     try std.testing.expectEqual(max_wrap_rows, wrappedRows("one two three four five six", 5, ctx));
+}
+
+test "wrappedRows drops the phantom trailing-newline row at the cap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 10, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    // "a\nb\nc\n" has 3 content rows plus a trailing blank row that
+    // `drawWrapped` never paints; the box must count only the 3 drawn rows.
+    try std.testing.expectEqual(@as(u16, 3), wrappedRows("a\nb\nc\n", 10, ctx));
+    // Without the trailing newline the count is unchanged.
+    try std.testing.expectEqual(@as(u16, 3), wrappedRows("a\nb\nc", 10, ctx));
 }
 
 test "Widget.draw renders initialized bordered surface" {

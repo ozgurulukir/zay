@@ -126,7 +126,7 @@ pub const TranscriptWidget = struct {
         };
         self.transcript_list.children = .{ .builder = .{ .userdata = &builder, .buildFn = MessageListBuilder.build } };
         defer self.transcript_list.children = .{ .slice = &.{} };
-        self.transcript_list.item_count = @intCast(messages.len);
+        self.transcript_list.item_count = @intCast(@min(messages.len, std.math.maxInt(u16)));
         self.syncCursor(ctx);
 
         var list_padding: vxfw.Padding = .{
@@ -136,7 +136,7 @@ pub const TranscriptWidget = struct {
         var surface = try list_padding.widget().draw(ctx);
 
         // 1. Draw thin scrollbar if transcript overflows viewport
-        const total_items: u16 = @intCast(messages.len);
+        const total_items: u16 = @intCast(@min(messages.len, std.math.maxInt(u16)));
         const view_height = surface.size.height;
         const view_width = surface.size.width;
         const needs_scrollbar = view_height > 0 and view_width > 0 and total_items > 0 and (self.transcript_list.scroll.has_more or self.transcript_list.scroll.top > 0 or self.transcript_list.scroll.offset > 0);

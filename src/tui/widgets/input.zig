@@ -194,7 +194,11 @@ pub const CommandInputText = struct {
 
         const combined = self.props.input_text;
         const cursor_pos = wrappedTextPositionAt(ctx, combined, self.props.input_cursor, width);
-        const total_lines = wrappedTextRows(ctx, combined, width);
+        // Reuse the cursor scan for the row count when the cursor is at the end.
+        const total_lines = if (self.props.input_cursor == combined.len)
+            cursor_pos.row +| 1
+        else
+            wrappedTextRows(ctx, combined, width);
         const first_visible = firstVisibleLine(cursor_pos.row, total_lines, height);
 
         drawInputWrapped(&surface, ctx, combined, .{
@@ -305,6 +309,18 @@ pub const WrappedTextPosition = struct {
     col: u16,
 };
 
+/// Memoized wrap result for one frame. The input buffer is not mutated between
+/// the geometry, layout, and draw passes of a single frame, so all of them can
+/// share one `wrappedPosition` scan instead of re-segmenting the whole buffer
+/// 6-7 times (the multi-hundred-KB paste case from #655).
+const WrapCache = struct {
+    text: []const u8,
+    width: u16,
+    cursor: usize,
+    pos: WrappedTextPosition,
+    rows: u16,
+};
+
 const WrappedInputDraw = struct {
     first_visible: u16,
     height: u16,
@@ -319,7 +335,9 @@ fn gw(s: []const u8) u16 {
 
 pub fn wrappedTextRows(ctx: vxfw.DrawContext, text: []const u8, width: u16) u16 {
     _ = ctx;
-    return wrappedPosition(text, text.len, width).row + 1;
+    // Saturate: `wrappedPosition` clamps `row` at `maxInt(u16)`, so the
+    // non-saturating `+ 1` would panic on buffers that reach the clamp.
+    return wrappedPosition(text, text.len, width).row +| 1;
 }
 
 pub fn wrappedTextPositionAt(ctx: vxfw.DrawContext, text: []const u8, cursor: usize, width: u16) WrappedTextPosition {
@@ -459,12 +477,34 @@ fn wrapSpace(byte: u8) bool {
 
 pub const InputWidget = struct {
     props: InputProps,
+    /// Frame-scoped memo of the wrapped cursor position and row count; keyed on
+    /// the buffer identity, width, and cursor so a mutation invalidates it.
+    wrap_cache: ?WrapCache = null,
 
     pub fn widget(self: *InputWidget) vxfw.Widget {
         return .{
             .userdata = self,
             .drawFn = drawInput,
         };
+    }
+
+    /// Return the wrapped cursor position and total row count for `text`, reusing
+    /// the previous frame's scan when nothing it depends on changed.
+    fn wrapMetrics(self: *InputWidget, text: []const u8, cursor: usize, width: u16) WrapCache {
+        if (self.wrap_cache) |cached| {
+            if (cached.text.ptr == text.ptr and cached.text.len == text.len and
+                cached.width == width and cached.cursor == cursor) return cached;
+        }
+        const pos = wrappedPosition(text, cursor, width);
+        // The row count is cursor-independent; when the cursor already sits at
+        // the end (the common typing case) the same scan yields both.
+        const rows: u16 = if (cursor == text.len)
+            pos.row +| 1
+        else
+            wrappedPosition(text, text.len, width).row +| 1;
+        const result: WrapCache = .{ .text = text, .width = width, .cursor = cursor, .pos = pos, .rows = rows };
+        self.wrap_cache = result;
+        return result;
     }
 
     const InputLayout = struct {
@@ -490,7 +530,7 @@ pub const InputWidget = struct {
         const input_row: u16 = if (queued_visible) 1 else 0;
         const avail: u16 = height -| input_row;
         const input_width = max_width -| 4;
-        const text_rows: u16 = @min(wrappedTextRows(ctx, self.props.input_text, input_width), @max(@as(u16, 1), avail -| 2));
+        const text_rows: u16 = @min(self.wrapMetrics(self.props.input_text, self.props.input_cursor, input_width).rows, @max(@as(u16, 1), avail -| 2));
         const border_height: u16 = text_rows + 2;
         const base_row: u16 = input_row + border_height;
 
@@ -664,10 +704,11 @@ pub const InputWidget = struct {
         }
 
         const input_width = max_width -| 4;
-        const total_lines = wrappedTextRows(ctx, self.props.input_text, input_width);
+        const metrics = self.wrapMetrics(self.props.input_text, self.props.input_cursor, input_width);
+        const total_lines = metrics.rows;
         var overflow_surface: ?vxfw.Surface = null;
         if (total_lines > text_rows and max_width >= 8) {
-            const cursor_pos = wrappedTextPositionAt(ctx, self.props.input_text, self.props.input_cursor, input_width);
+            const cursor_pos = metrics.pos;
             const first_visible = firstVisibleLine(cursor_pos.row, total_lines, text_rows);
             const above = first_visible;
             const below = total_lines -| (first_visible + text_rows);
@@ -1073,4 +1114,22 @@ test "a one-row prompt that exactly fills its row keeps its text and cursor" {
     // The owned path shows the text and rides the cursor to its end.
     try expectGraphemesEqual(&.{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" }, unified);
     try std.testing.expectEqual(@as(vxfw.CursorState, .{ .row = 0, .col = 10 }), unified.cursor);
+}
+
+test "wrappedTextRows saturates instead of panicking on huge pastes" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    // 70k newlines at width 10 exceeds the u16 row clamp (65535); the
+    // non-saturating `row + 1` used to panic here.
+    const text = try arena.allocator().alloc(u8, 70_000);
+    @memset(text, '\n');
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 10, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), wrappedTextRows(ctx, text, 10));
 }

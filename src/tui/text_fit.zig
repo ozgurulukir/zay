@@ -40,9 +40,13 @@ pub fn truncateEnd(alloc: std.mem.Allocator, text: []const u8, max_width: u16) !
 /// `…/<tail>` where the tail is the longest suffix that fits.
 pub fn truncateMiddle(alloc: std.mem.Allocator, text: []const u8, max_width: u16) !Truncation {
     if (measure(text) <= max_width) return .{ .text = text, .truncated = false };
+    const ellipsis = "…/";
+    // The `…/` marker is 2 cells wide; below that there is no room for both the
+    // marker and a tail, so fall back to plain end-truncation (which degrades to
+    // a bare `…` at width 1) instead of returning a string wider than the slot.
+    if (max_width < measure(ellipsis)) return truncateEnd(alloc, text, max_width);
     const separator_index = lastPathSeparator(text) orelse return truncateEnd(alloc, text, max_width);
     const tail = text[separator_index + 1 ..];
-    const ellipsis = "…/";
     const budget = max_width -| measure(ellipsis);
     var keep: usize = 0;
     var used: u16 = 0;
@@ -198,6 +202,65 @@ pub fn textRows(text: []const u8, width: u16) u16 {
     return rows;
 }
 
+/// Number of visual rows `text` occupies when its first line starts at `offset`
+/// columns (a marker prefix). Mirrors drawing `prefix ++ text` at the same width
+/// without allocating the concatenation, so long bodies over a stack-buffer
+/// threshold still count exactly.
+pub fn textRowsWithPrefix(text: []const u8, width: u16, offset: u16) u16 {
+    if (text.len == 0) return 1;
+    const row_width = @max(width, 1);
+    var rows: u16 = 0;
+    var line_start: usize = 0;
+    var first_line = true;
+    while (line_start <= text.len) {
+        const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const line = text[line_start..line_end];
+        if (first_line and offset > 0) {
+            rows +|= firstLineRows(line, row_width, offset);
+            first_line = false;
+        } else {
+            rows +|= wrappedLineRows(line, row_width);
+        }
+        if (line_end == text.len) break;
+        line_start = line_end + 1;
+    }
+    return rows;
+}
+
+fn firstLineRows(line: []const u8, width: u16, offset: u16) u16 {
+    if (line.len == 0) return 1;
+    const first_capacity = width -| offset;
+    if (first_capacity == 0) {
+        // The prefix fills the first row on its own; the body starts below.
+        return 1 +| wrappedLineRows(line, width);
+    }
+    var rows: u16 = 1;
+    var start = skipLinearWhitespace(line, wrappedLineEnd(line, 0, first_capacity));
+    while (start < line.len) {
+        rows +|= 1;
+        start = skipLinearWhitespace(line, wrappedLineEnd(line, start, width));
+    }
+    return rows;
+}
+
+test "textRowsWithPrefix matches wrapping the concatenated marker text" {
+    const cases = [_]struct { body: []const u8, width: u16, prefix: []const u8 }{
+        .{ .body = "hello world", .width = 10, .prefix = "! " },
+        .{ .body = "word " ** 60, .width = 40, .prefix = "! " },
+        .{ .body = "a\nb", .width = 4, .prefix = "✓ " },
+        .{ .body = "abcdefgh", .width = 3, .prefix = "! " },
+        .{ .body = "", .width = 5, .prefix = "! " },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const marked = std.fmt.bufPrint(&buf, "{s}{s}", .{ case.prefix, case.body }) catch continue;
+        try std.testing.expectEqual(
+            textRows(marked, case.width),
+            textRowsWithPrefix(case.body, case.width, measure(case.prefix)),
+        );
+    }
+}
+
 test "measure counts display width, not bytes" {
     try std.testing.expectEqual(@as(u16, 5), measure("hello"));
     try std.testing.expectEqual(@as(u16, 6), measure("日本語")); // 3 wide chars
@@ -259,6 +322,20 @@ test "truncateMiddle keeps the final path component visible" {
     const plain = try truncateMiddle(a, "averylongidentifierwithoutseparator", 8);
     try std.testing.expect(plain.truncated);
     try std.testing.expect(std.mem.endsWith(u8, plain.text, "…"));
+}
+
+test "truncateMiddle never exceeds max_width at tiny widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The "…/" marker is 2 cells; at widths 1-2 the result must still fit.
+    for ([_]u16{ 1, 2 }) |w| {
+        const cut = try truncateMiddle(a, "src/tui/widgets/message.zig", w);
+        try std.testing.expect(cut.truncated);
+        try std.testing.expect(measure(cut.text) <= w);
+    }
+    try std.testing.expectEqualStrings("…", (try truncateMiddle(a, "a/b", 1)).text);
 }
 
 test "padTo pads with spaces to the exact width" {
