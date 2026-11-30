@@ -35,7 +35,7 @@ pub fn enqueueSubmit(app: *App) !bool {
         app.gpa.free(prompt);
         return false;
     }
-    queue_ops.enqueueUser(app.thread.agent.?, prompt) catch |err| switch (err) {
+    const seq = queue_ops.enqueueUser(app.thread.agent.?, prompt) catch |err| switch (err) {
         error.QueueFull => {
             app.gpa.free(prompt);
             try appendMessageQueueFullNotice(app);
@@ -43,7 +43,7 @@ pub fn enqueueSubmit(app: *App) !bool {
         },
         else => return err,
     };
-    try app.thread.queued.append(app.gpa, .{ .text = prompt });
+    try app.thread.queued.append(app.gpa, .{ .text = prompt, .seq = seq });
     app.nav.queued_selection = app.thread.queued.items.len - 1;
     app.clearInput();
     return false;
@@ -65,7 +65,9 @@ pub fn steerSelectedQueued(app: *App) void {
     if (items.len == 0) return;
     const index = @min(app.nav.queued_selection, items.len - 1);
     items[index].steer = true;
-    queue_ops.setQueuedSteer(app.thread.agent.?, @intCast(index));
+    // Target by the stable sequence id, not the mirror index: the worker may
+    // have drained the queue between the mirror update and this call (#658).
+    queue_ops.setQueuedSteerSeq(app.thread.agent.?, items[index].seq);
 }
 
 /// Mirror a machine-generated (raw) message into `lane`'s UI queue so the
@@ -73,9 +75,9 @@ pub fn steerSelectedQueued(app: *App) void {
 /// user row — `flushQueuedUserMessagesToTranscript` drops raw entries — but
 /// its presence keeps `steerSelectedQueued`'s mirror index aligned with the
 /// agent-queue index. Call after a successful `enqueueRaw` on the same lane.
-pub fn mirrorRawEnqueue(app: *App, lane: *Thread, message: []const u8) void {
+pub fn mirrorRawEnqueue(app: *App, lane: *Thread, message: []const u8, seq: u64) void {
     const mirror_copy = app.gpa.dupe(u8, message) catch return;
-    lane.queued.append(app.gpa, .{ .text = mirror_copy, .raw = true }) catch app.gpa.free(mirror_copy);
+    lane.queued.append(app.gpa, .{ .text = mirror_copy, .raw = true, .seq = seq }) catch app.gpa.free(mirror_copy);
 }
 
 /// `enqueueRaw` + its mirror entry as one atomic step: the mirror entry is
@@ -85,8 +87,8 @@ pub fn mirrorRawEnqueue(app: *App, lane: *Thread, message: []const u8) void {
 /// written on either side (QueueFull, or the lane has no agent).
 pub fn enqueueRawMirrored(app: *App, lane: *Thread, message: []const u8) bool {
     const agent = lane.agent orelse return false;
-    queue_ops.enqueueRaw(agent, message) catch return false;
-    mirrorRawEnqueue(app, lane, message);
+    const seq = queue_ops.enqueueRaw(agent, message) catch return false;
+    mirrorRawEnqueue(app, lane, message, seq);
     return true;
 }
 
@@ -129,8 +131,8 @@ test "M2: raw delivery keeps the UI mirror 1:1 with the agent queue" {
     defer app.deinit();
 
     // A raw message enqueued on the agent queue, mirrored into the UI queue.
-    try queue_ops.enqueueRaw(&agent, "lane finished");
-    mirrorRawEnqueue(&app, app.thread, "lane finished");
+    const seq = try queue_ops.enqueueRaw(&agent, "lane finished");
+    mirrorRawEnqueue(&app, app.thread, "lane finished", seq);
 
     // Mirror and agent queue are the same length; the entry is marked raw.
     try std.testing.expectEqual(@as(usize, 1), app.thread.queued.items.len);
@@ -149,12 +151,12 @@ test "M2: steer marks the selected entry despite interleaved raw messages" {
 
     // Mirror [user, raw, user] — the raw entry is a machine-generated message
     // interleaved between two user messages.
-    try queue_ops.enqueueUser(&agent, "first");
-    try app.thread.queued.append(gpa, .{ .text = try gpa.dupe(u8, "first") });
-    try queue_ops.enqueueRaw(&agent, "lane finished");
-    mirrorRawEnqueue(&app, app.thread, "lane finished");
-    try queue_ops.enqueueUser(&agent, "third");
-    try app.thread.queued.append(gpa, .{ .text = try gpa.dupe(u8, "third") });
+    const seq_first = try queue_ops.enqueueUser(&agent, "first");
+    try app.thread.queued.append(gpa, .{ .text = try gpa.dupe(u8, "first"), .seq = seq_first });
+    const seq_raw = try queue_ops.enqueueRaw(&agent, "lane finished");
+    mirrorRawEnqueue(&app, app.thread, "lane finished", seq_raw);
+    const seq_third = try queue_ops.enqueueUser(&agent, "third");
+    try app.thread.queued.append(gpa, .{ .text = try gpa.dupe(u8, "third"), .seq = seq_third });
 
     // Steer the third entry (mirror index 2) — the agent queue's third entry
     // must be flagged, not the raw one at index 1.
@@ -196,7 +198,7 @@ test "M2: enqueueRawMirrored writes nothing on either side when the agent queue 
     defer app.deinit();
 
     // Fill the agent queue to capacity.
-    for (0..agent.message_queue_storage.len) |_| try queue_ops.enqueueRaw(&agent, "filler");
+    for (0..agent.message_queue_storage.len) |_| _ = try queue_ops.enqueueRaw(&agent, "filler");
 
     // The mirrored enqueue must fail atomically: no agent entry, no mirror
     // entry — a mirror ahead of the agent queue shifts every steer index.

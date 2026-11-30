@@ -265,8 +265,10 @@ pub const TurnView = struct {
 
     /// Amber rows for a provider output-token-cap cut. `.auto_continued`
     /// keeps the user informed that the turn is still running (and that one
-    /// extra model request is being spent); `.stopped` needs user action,
-    /// like the budget notice above.
+    /// extra model request is being spent); `.stopped` (knob off) and
+    /// `.truncation_stopped` (one-shot already spent) both need user action,
+    /// with distinct wording so a repeated cap is not passed off as a fresh
+    /// resumable cut.
     fn applyLengthCut(
         self: *TurnView,
         gpa: std.mem.Allocator,
@@ -277,6 +279,7 @@ pub const TurnView = struct {
         const text = switch (cut) {
             .auto_continued => "model output hit the token limit — continuing automatically",
             .stopped => "model output hit the token limit — turn ended early; send a message to continue",
+            .truncation_stopped => "model output hit the token limit again — turn ended early; send a message to continue",
         };
         _ = try transcript.append(gpa, .notice, "output", text);
         return true;

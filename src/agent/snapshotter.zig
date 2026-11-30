@@ -37,8 +37,9 @@ pub const Snapshotter = struct {
     /// content-addressed tree id is compared to the last snapshot's; an
     /// unchanged tree (a read-only batch, or a build that only touched
     /// gitignored files) is skipped, creating no object and no binding.
-    /// Best-effort — any failure latches snapshots off for the session rather
-    /// than failing the turn.
+    /// Best-effort — a missing git/repo (or index-path failure) latches
+    /// snapshots off for the session; other failures (working-tree scan,
+    /// commit, leaf binding) skip only this batch without disabling snapshots.
     pub fn afterBatch(self: *Snapshotter, cwd: []const u8, session_writer: ?*session_mod.SessionWriter) void {
         if (self.disabled) return;
         const writer = session_writer orelse return;
@@ -59,6 +60,10 @@ pub const Snapshotter = struct {
             if (tree.eql(last)) return; // batch changed nothing tracked — no node
         }
         const commit = vcs.commitTree(self.gpa, self.io, cwd, tree) catch return;
+        // Record the tree as soon as its commit object exists. If the leaf
+        // binding below fails, the tree is still the latest content, so the
+        // next batch must not re-commit an identical (orphaned) tree.
+        self.last_tree = tree;
         writer.setLeafSnapshot(commit.slice()) catch return;
         if (writer.leaf()) |leaf_id| vcs.keepRef(self.gpa, self.io, cwd, leaf_id, commit) catch |err| {
             // The leaf binding already succeeded, so the only loss is GC
@@ -66,6 +71,5 @@ pub const Snapshotter = struct {
             // Surface it instead of silently dropping the ref (#554).
             log.warn("snapshot keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id, @errorName(err) });
         };
-        self.last_tree = tree;
     }
 };

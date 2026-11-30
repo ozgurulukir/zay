@@ -1385,13 +1385,13 @@ fn steerLaneOp(app: *App, req: *const lane_bridge.Request) ?Resp {
     const target = resolveLane(app, id) orelse return failUnknownWorkerLane(app, id);
     if (LaneSnapshot.of(target).phase != .running) return laneOperationUnavailable(app, target, id, "steer");
     const agent = target.agent orelse return laneOperationUnavailable(app, target, id, "steer");
-    queue_ops.enqueueSteer(agent, text) catch |err| switch (err) {
+    const seq = queue_ops.enqueueSteer(agent, text) catch |err| switch (err) {
         error.QueueFull => return failResp(app.gpa, "lane: steer queue full\n", .{}),
         else => return failResp(app.gpa, "lane: steer failed: {s}\n", .{@errorName(err)}),
     };
     // UI mirror for the queued-messages-flush render path.
     const owned = app.gpa.dupe(u8, text) catch return failResp(app.gpa, "lane: out of memory\n", .{});
-    target.queued.append(app.gpa, .{ .text = owned, .steer = true }) catch app.gpa.free(owned);
+    target.queued.append(app.gpa, .{ .text = owned, .steer = true, .seq = seq }) catch app.gpa.free(owned);
     return resp(app.gpa, "Steered lane {s}: {s}\n", .{ id, text }, id, null);
 }
 

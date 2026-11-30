@@ -27,7 +27,7 @@ const Agent = agent_mod.Agent;
 const QueuedUserMessage = agent_queue.QueuedUserMessage;
 const assert = std.debug.assert;
 
-pub fn enqueueUser(self: *Agent, content: []const u8) !void {
+pub fn enqueueUser(self: *Agent, content: []const u8) !u64 {
     assert(content.len > 0);
     const owned = try self.gpa.dupe(u8, content);
     errdefer self.gpa.free(owned);
@@ -36,13 +36,14 @@ pub fn enqueueUser(self: *Agent, content: []const u8) !void {
     const seq = self.message_queue_seq;
     if (!self.message_queue.push(&self.message_queue_storage, .{ .prompt = owned, .seq = seq })) return error.QueueFull;
     self.message_queue_seq += 1;
+    return seq;
 }
 
 /// Queue a machine-generated user message delivered verbatim (no `@`-mention
 /// expansion or skill prefixing) at the next turn boundary. Thread-safe — the
 /// `BackgroundManager` callers reach it from the UI thread while the worker
 /// may be draining the same queue. See `QueuedUserMessage.raw`.
-pub fn enqueueRaw(self: *Agent, content: []const u8) !void {
+pub fn enqueueRaw(self: *Agent, content: []const u8) !u64 {
     assert(content.len > 0);
     const owned = try self.gpa.dupe(u8, content);
     errdefer self.gpa.free(owned);
@@ -51,12 +52,13 @@ pub fn enqueueRaw(self: *Agent, content: []const u8) !void {
     const seq = self.message_queue_seq;
     if (!self.message_queue.push(&self.message_queue_storage, .{ .prompt = owned, .raw = true, .seq = seq })) return error.QueueFull;
     self.message_queue_seq += 1;
+    return seq;
 }
 
 /// Queue a user message marked to steer (inject after the next tool batch).
 /// Atomic push + mark under one lock, so the lane-steer path can't
 /// interleave a concurrent drain between `enqueueUser` and `setQueuedSteer`.
-pub fn enqueueSteer(self: *Agent, content: []const u8) !void {
+pub fn enqueueSteer(self: *Agent, content: []const u8) !u64 {
     assert(content.len > 0);
     const owned = try self.gpa.dupe(u8, content);
     errdefer self.gpa.free(owned);
@@ -65,6 +67,7 @@ pub fn enqueueSteer(self: *Agent, content: []const u8) !void {
     const seq = self.message_queue_seq;
     if (!self.message_queue.push(&self.message_queue_storage, .{ .prompt = owned, .steer = true, .seq = seq })) return error.QueueFull;
     self.message_queue_seq += 1;
+    return seq;
 }
 
 /// Whether any user message is waiting in the queue. The UI uses this to
@@ -142,6 +145,25 @@ pub fn setQueuedSteer(self: *Agent, index: u32) void {
     }
 }
 
+/// Mark the queued message whose sequence ID matches `seq` to steer. Matching
+/// on the stable sequence id (not a UI-mirror index that the worker's
+/// asynchronous drain may have shifted) prevents steering the wrong entry
+/// when a steer is pressed in the drain window (#658).
+pub fn setQueuedSteerSeq(self: *Agent, seq: u64) void {
+    if (self.message_queue_mutex.lock(self.io) catch null) |_| {
+        defer self.message_queue_mutex.unlock(self.io);
+        var index: u32 = 0;
+        while (index < self.message_queue.len()) : (index += 1) {
+            if (self.message_queue.at(&self.message_queue_storage, index)) |entry| {
+                if (entry.seq == seq) {
+                    entry.steer = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 // ── Tests ──────────────────────────────────────────────────────────
 
 test "queued user messages drain one at a time" {
@@ -149,8 +171,8 @@ test "queued user messages drain one at a time" {
     var agent = Agent.init(gpa, std.testing.io, ".", .none);
     defer agent.deinit();
 
-    try enqueueUser(&agent, "first");
-    try enqueueUser(&agent, "second");
+    _ = try enqueueUser(&agent, "first");
+    _ = try enqueueUser(&agent, "second");
 
     try std.testing.expectEqual(@as(u32, 1), try drainQueuedUserMessage(&agent, false));
     try std.testing.expectEqual(@as(usize, 1), agent.messages().len);
@@ -163,8 +185,8 @@ test "steer-only drain pops a steered front but leaves default-queued messages" 
     var agent = Agent.init(gpa, std.testing.io, ".", .none);
     defer agent.deinit();
 
-    try enqueueUser(&agent, "steer me");
-    try enqueueUser(&agent, "later");
+    _ = try enqueueUser(&agent, "steer me");
+    _ = try enqueueUser(&agent, "later");
     setQueuedSteer(&agent, 0);
 
     // The steered front injects mid-turn...
@@ -183,9 +205,9 @@ test "drain all queued moves the whole queue to history in FIFO order" {
     var agent = Agent.init(gpa, std.testing.io, ".", .none);
     defer agent.deinit();
 
-    try enqueueUser(&agent, "a");
-    try enqueueUser(&agent, "b");
-    try enqueueUser(&agent, "c");
+    _ = try enqueueUser(&agent, "a");
+    _ = try enqueueUser(&agent, "b");
+    _ = try enqueueUser(&agent, "c");
 
     try std.testing.expectEqual(@as(u32, 3), try drainAllQueuedToHistory(&agent));
     try std.testing.expectEqual(@as(usize, 3), agent.messages().len);
@@ -290,7 +312,7 @@ test "concurrent enqueue and drain never deadlock or lose messages" {
             var spins: u32 = 0;
             while (true) : (spins += 1) {
                 try std.testing.expect(spins < 100_000);
-                enqueueUser(&agent, text) catch |err| switch (err) {
+                _ = enqueueUser(&agent, text) catch |err| switch (err) {
                     error.QueueFull => {
                         io.sleep(.fromMilliseconds(1), .awake) catch {};
                         continue;
@@ -328,7 +350,7 @@ test "raw enqueued messages are delivered verbatim without @-mention expansion" 
     try std.testing.expect(!hasQueuedMessages(&agent));
     // A background completion notice may contain an `@` that must not be treated
     // as a file mention.
-    try enqueueRaw(&agent, "Background command bg_1 (`echo @no/such/file`) finished — exit 0");
+    _ = try enqueueRaw(&agent, "Background command bg_1 (`echo @no/such/file`) finished — exit 0");
     try std.testing.expect(hasQueuedMessages(&agent));
 
     try std.testing.expectEqual(@as(u32, 1), try drainQueuedUserMessage(&agent, false));
@@ -345,8 +367,8 @@ test "clear queue drops messages without delivering them" {
     var agent = Agent.init(gpa, std.testing.io, ".", .none);
     defer agent.deinit();
 
-    try enqueueUser(&agent, "x");
-    try enqueueUser(&agent, "y");
+    _ = try enqueueUser(&agent, "x");
+    _ = try enqueueUser(&agent, "y");
     clearQueue(&agent);
 
     try std.testing.expectEqual(@as(u32, 0), agent.message_queue.len());
@@ -358,12 +380,12 @@ test "takeQueuedUserMessage refuses to pop a newer entry after clearQueue + enqu
     var agent = Agent.init(gpa, std.testing.io, ".", .none);
     defer agent.deinit();
 
-    try enqueueUser(&agent, "first");
+    _ = try enqueueUser(&agent, "first");
     const peeked = (try peekQueuedUserMessage(&agent, false)).?;
     defer gpa.free(peeked.prompt);
 
     clearQueue(&agent);
-    try enqueueUser(&agent, "second");
+    _ = try enqueueUser(&agent, "second");
 
     // Sequence ID mismatch: must not pop the newer "second" message.
     try std.testing.expect(takeQueuedUserMessage(&agent, peeked.seq) == null);
