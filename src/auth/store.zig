@@ -251,6 +251,10 @@ fn writeBlobChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, by
 }
 
 fn writeBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: ?BlobIdentity) !void {
+    // Guard the keychain path too: a file changed since we read it means the
+    // in-memory view is stale, so saving those bytes (and then removing that
+    // file) would clobber the concurrent writer (#652).
+    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     keyring.save(gpa, keyring_service, account, bytes) catch |err| {
@@ -293,15 +297,17 @@ fn deleteBlobChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, e
 }
 
 fn deleteBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, expected: ?BlobIdentity) !void {
+    // Check the file identity BEFORE touching the keychain: otherwise a
+    // concurrent save that replaced the credentials (keychain updated, file
+    // removed) would lose its fresh keychain entry and only then report
+    // AuthChangedOnDisk (#652).
+    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     _ = keyring.delete(gpa, keyring_service, account) catch |err| {
         if (err != error.Unsupported) log.warn("keyring delete failed ({s})", .{@errorName(err)});
     };
-    if (expected) |identity|
-        return deleteBlobFileChecked(gpa, io, home_dir, identity)
-    else
-        return deleteBlobFile(gpa, io, home_dir);
+    return deleteBlobFile(gpa, io, home_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -608,11 +614,15 @@ fn writeBlobFile(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
 /// A mismatch means a concurrent writer changed the blob between our read and
 /// this write; refuse (the caller surfaces `error.AuthChangedOnDisk`) instead
 /// of silently clobbering the other writer's keys/tokens (#652).
-fn writeBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: BlobIdentity) !void {
+fn ensureBlobFileUnchanged(io: std.Io, home_dir: []const u8, expected: BlobIdentity) !void {
     const current = try statBlobFile(io, home_dir);
     if (current.mtime_ns != expected.mtime_ns or current.size != expected.size or current.content_hash != expected.content_hash) {
         return error.AuthChangedOnDisk;
     }
+}
+
+fn writeBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: BlobIdentity) !void {
+    try ensureBlobFileUnchanged(io, home_dir, expected);
     return writeBlobFile(gpa, io, home_dir, bytes);
 }
 
@@ -623,15 +633,6 @@ fn deleteBlobFile(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) !voi
         error.FileNotFound => {},
         else => return err,
     };
-}
-
-/// Compare the current on-disk blob identity against `expected`, then delete.
-fn deleteBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, expected: BlobIdentity) !void {
-    const current = try statBlobFile(io, home_dir);
-    if (current.mtime_ns != expected.mtime_ns or current.size != expected.size or current.content_hash != expected.content_hash) {
-        return error.AuthChangedOnDisk;
-    }
-    return deleteBlobFile(gpa, io, home_dir);
 }
 
 // ---------------------------------------------------------------------------
