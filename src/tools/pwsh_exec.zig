@@ -197,7 +197,43 @@ const color_disable =
     \\if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
     \\
 ;
+/// True when `command` ends in a construct that would swallow or break an
+/// appended statement: an open pipeline (`|`), an open brace (`{`), a
+/// here-string opener (`@'`/`@"`), or an unterminated quote. Heuristic — a
+/// false positive only skips the exit check, it never fails a valid command
+/// (#660).
+fn endsWithOpenConstruct(command: []const u8) bool {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const last = trimmed[trimmed.len - 1];
+    if (last == '|' or last == '{') return true;
+    // Here-string opener at the very end: `@'` or `@"`.
+    if (trimmed.len >= 2 and trimmed[trimmed.len - 2] == '@' and (last == '\'' or last == '"')) return true;
+    // Odd count of unescaped single/double quotes → unterminated string.
+    var single: usize = 0;
+    var double: usize = 0;
+    var escaped = false;
+    for (trimmed) |c| {
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (c == '\'') single += 1;
+        if (c == '"') double += 1;
+    }
+    return single % 2 == 1 or double % 2 == 1;
+}
 fn exitCheckedScript(gpa: std.mem.Allocator, command: []const u8) ![]u8 {
+    // An open-ended command would turn the appended check into a parse error
+    // or swallow it into the construct; skip the check so the command's own
+    // failure surfaces cleanly instead (#660).
+    if (endsWithOpenConstruct(command)) {
+        return std.fmt.allocPrint(gpa, "{s}{s}", .{ color_disable, command });
+    }
     return std.fmt.allocPrint(gpa, "{s}{s}\nif (-not $?) {{ exit 1 }} else {{ exit $LASTEXITCODE }}", .{ color_disable, command });
 }
 
@@ -478,6 +514,24 @@ test "exitCheckedScript wraps command and normalizes exit" {
     try std.testing.expect(preamble_pos < command_pos);
     // No `& {` block wrapper (see comment above).
     try std.testing.expect(std.mem.indexOf(u8, script, "& {") == null);
+}
+
+test "exitCheckedScript skips the check for open-ended commands" {
+    const gpa = std.testing.allocator;
+    // A trailing pipeline, open brace, here-string opener, or unterminated
+    // quote would swallow or break the appended check — it is omitted so the
+    // command's own failure surfaces instead of a parse error (#660).
+    const open_ended = [_][]const u8{ "Get-ChildItem |", "if ($x) {", "Get-Content @'", "Write-Output \"hi" };
+    for (open_ended) |command| {
+        const script = try exitCheckedScript(gpa, command);
+        defer gpa.free(script);
+        try std.testing.expect(std.mem.indexOf(u8, script, "if (-not $?)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, script, command) != null);
+    }
+    // A well-formed command still gets the check.
+    const closed = try exitCheckedScript(gpa, "Write-Output hi");
+    defer gpa.free(closed);
+    try std.testing.expect(std.mem.indexOf(u8, closed, "if (-not $?)") != null);
 }
 
 test "runUnderPwsh rejects command with null byte" {
