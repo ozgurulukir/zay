@@ -434,10 +434,19 @@ pub fn deletePath(L: ?*c.lua_State) callconv(.c) c_int {
     var resolved_cwd = bridge.resolvePluginCwd(io, execution.dispatchCtx(L_ptr).cwd);
     defer if (resolved_cwd) |*r| r.deinit();
     const cwd: []const u8 = if (resolved_cwd) |r| r.path else "";
-    if (cwd.len > 0 and std.mem.eql(u8, clean_path, cwd)) {
-        state.pushNil();
-        state.pushString("cannot delete project root directory");
-        return 2;
+    // `clean_path` is lexically normalized by `sanitizePath` (std.fs.path.resolve),
+    // but `resolved_cwd.path` is the raw dispatch cwd. Normalize the cwd the same
+    // way before comparing, or a cwd with a trailing slash, `.`/`..` segments, or
+    // redundant separators (including the documented `.` fallback) would miss the
+    // guard and let a recursive delete destroy the whole workspace (#650).
+    if (cwd.len > 0) {
+        const norm_cwd = std.fs.path.resolve(std.heap.page_allocator, &.{cwd}) catch null;
+        defer if (norm_cwd) |n| std.heap.page_allocator.free(n);
+        if (std.mem.eql(u8, clean_path, norm_cwd orelse cwd)) {
+            state.pushNil();
+            state.pushString("cannot delete project root directory");
+            return 2;
+        }
     }
 
     var is_dir = false;
@@ -584,6 +593,38 @@ test "bridges.fs: list_dir returns nil + error for a missing directory" {
         \\assert(err ~= nil, "error message present")
         \\return "OK"
     ));
+}
+
+test "bridges.fs: delete_path refuses the project root across cwd normalization" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const sandbox = @import("../sandbox.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    // Degenerate cwd forms that sanitizePath normalizes but a raw string
+    // compare would miss: a `.` segment and a trailing separator (#650).
+    const dot = try std.fmt.allocPrint(gpa, "{s}/.", .{root});
+    defer gpa.free(dot);
+    const dslash = try std.fmt.allocPrint(gpa, "{s}//", .{root});
+    defer gpa.free(dslash);
+    const forms = [_][]const u8{ root, dot, dslash };
+
+    for (forms) |cwd_form| {
+        var L = try sandbox.createSandboxedStateWithIo(.{ .allow_os_remove = true }, io);
+        defer sandbox.destroySandboxedState(&L);
+        execution.setDispatchCtx(L.handle, .{ .cwd = cwd_form });
+        try std.testing.expect(L.doString(
+            \\local ok, err = zay.delete_path(".", { recursive = true })
+            \\assert(ok == nil, "deleting the project root must be refused")
+            \\assert(err ~= nil and string.find(err, "project root") ~= nil, "root error: " .. tostring(err))
+            \\return "OK"
+        ));
+    }
 }
 
 test "bridges.fs: read_file line range reports total_lines and is not a truncation" {
