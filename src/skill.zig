@@ -323,6 +323,14 @@ fn skipSkill(report: ?*ScanReport, path: []const u8, err: anyerror) void {
     if (report) |r| r.record(path, @errorName(err));
 }
 
+/// Errors that must abort the whole scan rather than skip one subtree: an
+/// allocation failure or an in-flight cancellation. Everything else (a
+/// permission-denied or I/O-failing directory) is a per-skill skip so one
+/// unreadable directory cannot disable every skill (#654).
+fn isFatalScanError(err: anyerror) bool {
+    return err == error.OutOfMemory or err == error.Canceled;
+}
+
 fn loadFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, include_root_files: bool, skills: *std.ArrayList(Skill), depth: u32, report: ?*ScanReport) !void {
     if (depth >= max_skill_depth) {
         log.warn("skill directory too deep, skipping: {s}", .{dir_path});
@@ -332,7 +340,13 @@ fn loadFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, include
     var dir = std.Io.Dir.openDir(.cwd(), io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         error.NotDir => return,
-        else => return err,
+        else => {
+            // A permission-denied or I/O-failing directory skips only this
+            // subtree; only OOM/cancellation aborts the whole scan (#654).
+            if (isFatalScanError(err)) return err;
+            skipSkill(report, dir_path, err);
+            return;
+        },
     };
     defer dir.close(io);
 
@@ -347,7 +361,16 @@ fn loadFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, include
     }
 
     var iter = dir.iterate();
-    while (try iter.next(io)) |entry| {
+    while (true) {
+        const entry_opt = iter.next(io) catch |err| {
+            // A mid-readdir I/O error must not abort the whole list — skip the
+            // rest of this directory and keep the skills already collected
+            // (#654).
+            if (isFatalScanError(err)) return err;
+            skipSkill(report, dir_path, err);
+            break;
+        };
+        const entry = entry_opt orelse break;
         if (entry.name.len == 0) continue;
         if (entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, "node_modules")) continue;
@@ -741,6 +764,43 @@ fn writeSkillMd(io: std.Io, gpa: std.mem.Allocator, agents_dir: []const u8, dir_
     var file = try std.Io.Dir.createFile(.cwd(), io, md_path, .{ .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, body);
+}
+
+test "loadProject skips an unreadable subdirectory without dropping valid skills" {
+    // chmod-based failure injection is POSIX-only, and root ignores mode bits.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(root);
+    const full_dir = try std.fs.path.join(gpa, &.{ root, ".zig-cache", "skill-locked-test" });
+    defer gpa.free(full_dir);
+    try resetTestFixture(io, full_dir);
+    const agents_dir = try std.fs.path.join(gpa, &.{ full_dir, ".agents", "skills" });
+    defer gpa.free(agents_dir);
+    try std.Io.Dir.createDirPath(.cwd(), io, agents_dir);
+
+    try writeSkillMd(io, gpa, agents_dir, "good", "---\nname: good\ndescription: a good skill\n---\nbody\n");
+    try writeSkillMd(io, gpa, agents_dir, "locked", "---\nname: locked\ndescription: locked skill\n---\nbody\n");
+
+    // Make the `locked` subtree unreadable so its openDir fails with
+    // AccessDenied — the scan must skip only that subtree (#654).
+    const locked_dir = try std.fs.path.join(gpa, &.{ agents_dir, "locked" });
+    defer gpa.free(locked_dir);
+    const locked_z = try std.posix.toPosixPath(locked_dir);
+    _ = std.c.chmod(&locked_z, 0);
+    defer std.Io.Dir.cwd().deleteTree(io, full_dir) catch {};
+    defer if (std.posix.toPosixPath(locked_dir)) |z| {
+        _ = std.c.chmod(&z, 0o755);
+    } else |_| {};
+
+    const skills = try loadProject(gpa, io, null, full_dir);
+    defer deinitAll(gpa, skills);
+    // The unreadable subtree is skipped, not fatal: the good skill still loads.
+    try std.testing.expectEqual(@as(usize, 1), skills.len);
+    try std.testing.expectEqualStrings("good", skills[0].name);
 }
 
 test "loadProject skips a skill with an oversized description" {
