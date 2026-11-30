@@ -209,23 +209,41 @@ fn endsWithOpenConstruct(command: []const u8) bool {
     if (last == '|' or last == '{') return true;
     // Here-string opener at the very end: `@'` or `@"`.
     if (trimmed.len >= 2 and trimmed[trimmed.len - 2] == '@' and (last == '\'' or last == '"')) return true;
-    // Odd count of unescaped single/double quotes → unterminated string.
-    var single: usize = 0;
-    var double: usize = 0;
-    var escaped = false;
-    for (trimmed) |c| {
-        if (escaped) {
-            escaped = false;
+    // Scan for an unterminated string. PowerShell escapes with a backtick, not
+    // a backslash (a trailing `\` is a literal path separator, not an escape),
+    // and a single-quoted string escapes `'` by doubling it.
+    var in_single = false;
+    var in_double = false;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (in_single) {
+            if (c == '\'') {
+                if (i + 1 < trimmed.len and trimmed[i + 1] == '\'') {
+                    i += 1; // doubled quote stays inside the string
+                } else {
+                    in_single = false;
+                }
+            }
             continue;
         }
-        if (c == '\\') {
-            escaped = true;
+        if (in_double) {
+            if (c == '`' and i + 1 < trimmed.len) {
+                i += 1; // backtick escapes the next character
+            } else if (c == '"') {
+                in_double = false;
+            }
             continue;
         }
-        if (c == '\'') single += 1;
-        if (c == '"') double += 1;
+        if (c == '\'') {
+            in_single = true;
+        } else if (c == '"') {
+            in_double = true;
+        } else if (c == '`' and i + 1 < trimmed.len) {
+            i += 1; // backtick escapes the next character outside strings
+        }
     }
-    return single % 2 == 1 or double % 2 == 1;
+    return in_single or in_double;
 }
 fn exitCheckedScript(gpa: std.mem.Allocator, command: []const u8) ![]u8 {
     // An open-ended command would turn the appended check into a parse error
@@ -528,10 +546,20 @@ test "exitCheckedScript skips the check for open-ended commands" {
         try std.testing.expect(std.mem.indexOf(u8, script, "if (-not $?)") == null);
         try std.testing.expect(std.mem.indexOf(u8, script, command) != null);
     }
-    // A well-formed command still gets the check.
-    const closed = try exitCheckedScript(gpa, "Write-Output hi");
-    defer gpa.free(closed);
-    try std.testing.expect(std.mem.indexOf(u8, closed, "if (-not $?)") != null);
+    // A well-formed command still gets the check. Backslash is a literal path
+    // separator in PowerShell (not an escape), so a trailing `\` before the
+    // closing quote must not be mistaken for an unterminated string.
+    const closed = [_][]const u8{
+        "Write-Output hi",
+        "Get-Item \"C:\\missing\\\"",
+        "Write-Output 'it''s fine'",
+        "Write-Output \"escaped `\" quote\"",
+    };
+    for (closed) |command| {
+        const script = try exitCheckedScript(gpa, command);
+        defer gpa.free(script);
+        try std.testing.expect(std.mem.indexOf(u8, script, "if (-not $?)") != null);
+    }
 }
 
 test "runUnderPwsh rejects command with null byte" {
