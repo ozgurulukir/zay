@@ -98,6 +98,18 @@ test "idle-lane notice template bytes are pinned" {
 }
 
 /// Friendly text for the lane-operation errors surfaced by `reportLaneError`.
+/// Cleanliness of a working tree as a merge precondition. `unverifiable` is
+/// deliberately distinct from `clean`: a failed `git status` must never
+/// authorize a destructive merge.
+pub const DirtyState = enum { clean, dirty, unverifiable };
+
+/// Classify `dir` for the merge destination/source gate. A `git status` failure
+/// is `unverifiable`, never `clean`.
+pub fn workingTreeState(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) DirtyState {
+    const dirty = vcs.workingTreeDirty(gpa, io, dir) catch return .unverifiable;
+    return if (dirty) .dirty else .clean;
+}
+
 pub fn laneErrorText(err: anyerror) []const u8 {
     return switch (err) {
         error.InFlightTurn => "a turn is still running — wait for it to finish",
@@ -106,6 +118,8 @@ pub fn laneErrorText(err: anyerror) []const u8 {
         error.CannotClosePrimaryLane => "can't close the primary lane",
         error.NoMergeDestination => "no other lane to merge into",
         error.DirtySourceLane => "the lane has uncommitted changes — commit them first (via the model or `/save`), then merge",
+        error.DirtyDestinationLane => "the destination lane has uncommitted changes — commit or stash them first, then merge",
+        error.DestinationUnverifiable => "cannot verify the destination lane is clean — `git status` failed; commit or stash your changes and confirm git works, then retry",
         error.TooManyLanes => "too many lanes (max 4 total: driver + 3)",
         else => @errorName(err),
     };

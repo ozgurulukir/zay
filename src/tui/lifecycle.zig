@@ -512,7 +512,7 @@ fn jobFamilyActive(app: *const App, comptime family: JobFamily) bool {
         .codex_login => provider_model.codexLoginActive(app),
         .git_label => gitLabelRefreshActive(app),
         .plugin_store => plugin_store_job.active(app),
-        .worktree_add => app.async_worktree_job != null,
+        .worktree_add => lane_lifecycle.anyAsyncWorktreeActive(app),
     };
 }
 
