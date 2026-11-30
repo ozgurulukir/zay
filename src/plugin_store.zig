@@ -984,42 +984,121 @@ fn storeUrlsPath(gpa: std.mem.Allocator, home_dir: []const u8) ![]u8 {
     return std.fs.path.join(gpa, &.{ base, "plugin-stores.json" });
 }
 
-fn fetchHttp(gpa: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usize) ![]u8 {
-    try validateHttpUrl(url);
-    var client: std.http.Client = .{ .allocator = gpa, .io = http.timeoutAwareIo(io) };
-    defer client.deinit();
-    var request = try client.request(.GET, try std.Uri.parse(url), .{
-        .headers = .{ .user_agent = .{ .override = "zay-plugin-store" } },
-    });
-    defer request.deinit();
-    try request.sendBodiless();
-    var redirect_buffer: [http.redirect_buffer_bytes]u8 = undefined;
-    var response = try request.receiveHead(&redirect_buffer);
-    if (!http.isSuccess(@intFromEnum(response.head.status))) return error.HttpError;
-
-    var empty_decompress_buffer: [0]u8 = .{};
-    var decompress_buffer: []u8 = &empty_decompress_buffer;
-    var decompress_owned = false;
-    switch (response.head.content_encoding) {
-        .identity => {},
-        .zstd => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
-            decompress_owned = true;
-        },
-        .deflate, .gzip => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
-            decompress_owned = true;
-        },
-        .compress => return error.UnsupportedCompressionMethod,
-    }
-    defer if (decompress_owned) gpa.free(decompress_buffer);
-    var transfer_buffer: [http.transfer_buffer_bytes]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => error.ResponseTooLarge,
-        else => |e| e,
+fn uriComponentRaw(component: std.Uri.Component) []const u8 {
+    return switch (component) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
     };
+}
+
+/// Resolve a redirect `location` against `base_url` into an absolute URL string.
+/// Absolute (`https://...`) and absolute-path (`/...`) locations pass through or
+/// resolve directly; relative paths are resolved with the RFC 3986 algorithm so
+/// a `Location: catalog.json` hop keeps working. Scheme-relative (`//host/...`)
+/// locations are refused: there is no scheme to validate before use.
+fn resolveRedirect(gpa: std.mem.Allocator, base_url: []const u8, location: []const u8) ![]u8 {
+    if (location.len == 0) return error.HttpRedirectLocationMissing;
+    if (std.mem.startsWith(u8, location, "//")) return error.InvalidStoreUrl;
+    if (std.mem.startsWith(u8, location, "https://") or std.mem.startsWith(u8, location, "http://")) {
+        return gpa.dupe(u8, location);
+    }
+    const base = std.Uri.parse(base_url) catch return error.InvalidStoreUrl;
+    _ = base.host orelse return error.InvalidStoreUrl;
+    // `resolveInPlace` mutates the copied location and needs the buffer tail as
+    // scratch space for RFC 3986 path merging.
+    const scratch_len = location.len * 2 + base_url.len + 2;
+    const buf = try gpa.alloc(u8, scratch_len);
+    defer gpa.free(buf);
+    @memcpy(buf[0..location.len], location);
+    // The contract expects the new location at the *start* of aux_buf.
+    var aux: []u8 = buf;
+    const resolved = std.Uri.resolveInPlace(base, location.len, &aux) catch return error.InvalidStoreUrl;
+    const host = resolved.host orelse return error.InvalidStoreUrl;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, resolved.scheme);
+    try out.appendSlice(gpa, "://");
+    try out.appendSlice(gpa, uriComponentRaw(host));
+    if (resolved.port) |port| {
+        var port_buf: [8]u8 = undefined;
+        const port_str = try std.fmt.bufPrint(&port_buf, ":{d}", .{port});
+        try out.appendSlice(gpa, port_str);
+    }
+    try out.appendSlice(gpa, uriComponentRaw(resolved.path));
+    if (resolved.query) |query| {
+        try out.append(gpa, '?');
+        try out.appendSlice(gpa, uriComponentRaw(query));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+const max_store_redirects: u8 = 5;
+
+fn fetchHttp(gpa: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usize) ![]u8 {
+    // Manual redirect handling: the stock client would follow up to 3 hops and
+    // accept any scheme on each hop, so an https store URL could 302 to
+    // http://attacker and have its body parsed as a trusted catalog. Follow
+    // redirects ourselves, re-running validateHttpUrl on every hop (#651).
+    var current_url: []const u8 = url;
+    var current_owned: ?[]u8 = null;
+    defer if (current_owned) |owned| gpa.free(owned);
+    var redirects: u8 = 0;
+    while (true) {
+        try validateHttpUrl(current_url);
+        var client: std.http.Client = .{ .allocator = gpa, .io = http.timeoutAwareIo(io) };
+        defer client.deinit();
+        var request = try client.request(.GET, try std.Uri.parse(current_url), .{
+            .headers = .{ .user_agent = .{ .override = "zay-plugin-store" } },
+            .redirect_behavior = .unhandled,
+        });
+        defer request.deinit();
+        try request.sendBodiless();
+        var redirect_buffer: [http.redirect_buffer_bytes]u8 = undefined;
+        var response = try request.receiveHead(&redirect_buffer);
+        if (http.isSuccess(@intFromEnum(response.head.status))) {
+            var empty_decompress_buffer: [0]u8 = .{};
+            var decompress_buffer: []u8 = &empty_decompress_buffer;
+            var decompress_owned = false;
+            switch (response.head.content_encoding) {
+                .identity => {},
+                .zstd => {
+                    decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
+                    decompress_owned = true;
+                },
+                .deflate, .gzip => {
+                    decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
+                    decompress_owned = true;
+                },
+                .compress => return error.UnsupportedCompressionMethod,
+            }
+            defer if (decompress_owned) gpa.free(decompress_buffer);
+            var transfer_buffer: [http.transfer_buffer_bytes]u8 = undefined;
+            var decompress: std.http.Decompress = undefined;
+            const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+            return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+                error.StreamTooLong => error.ResponseTooLarge,
+                else => |e| e,
+            };
+        }
+        if (response.head.status.class() != .redirect) return error.HttpError;
+        redirects += 1;
+        if (redirects > max_store_redirects) return error.TooManyHttpRedirects;
+        const location = response.head.location orelse return error.HttpRedirectLocationMissing;
+        const next = try resolveRedirect(gpa, current_url, location);
+        // Re-validation alone would allow an https store to downgrade to
+        // http://127.0.0.1 (loopback is a valid store host); refuse any TLS
+        // downgrade so a compromised store cannot SSRF local services.
+        if (std.ascii.startsWithIgnoreCase(current_url, "https://") and
+            std.ascii.startsWithIgnoreCase(next, "http://"))
+        {
+            gpa.free(next);
+            return error.InvalidStoreUrl;
+        }
+        if (current_owned) |owned| gpa.free(owned);
+        current_owned = next;
+        current_url = next;
+    }
 }
 
 fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
@@ -1074,6 +1153,40 @@ fn deinitFileList(gpa: std.mem.Allocator, files: *std.ArrayList(File)) void {
 fn deinitStringList(gpa: std.mem.Allocator, values: *std.ArrayList([]u8)) void {
     for (values.items) |value| gpa.free(value);
     values.deinit(gpa);
+}
+
+test "resolveRedirect builds absolute and absolute-path targets" {
+    const gpa = std.testing.allocator;
+    // Absolute target passes through.
+    const abs = try resolveRedirect(gpa, "https://store.example.com/catalog.json", "https://cdn.example.com/x.json");
+    defer gpa.free(abs);
+    try std.testing.expectEqualStrings("https://cdn.example.com/x.json", abs);
+    // Absolute-path target reuses scheme + authority.
+    const path = try resolveRedirect(gpa, "https://store.example.com/a/b.json", "/c/d.json");
+    defer gpa.free(path);
+    try std.testing.expectEqualStrings("https://store.example.com/c/d.json", path);
+    // Port is preserved.
+    const with_port = try resolveRedirect(gpa, "http://127.0.0.1:8080/a", "/b");
+    defer gpa.free(with_port);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/b", with_port);
+    // Relative-path locations resolve against the request path (RFC 3986).
+    const rel = try resolveRedirect(gpa, "https://store.example.com/a/b.json", "catalog.json");
+    defer gpa.free(rel);
+    try std.testing.expectEqualStrings("https://store.example.com/a/catalog.json", rel);
+    const parent = try resolveRedirect(gpa, "https://store.example.com/a/b.json", "../x.json");
+    defer gpa.free(parent);
+    try std.testing.expectEqualStrings("https://store.example.com/x.json", parent);
+    // Scheme-relative locations are refused.
+    try std.testing.expectError(error.InvalidStoreUrl, resolveRedirect(gpa, "https://x/y", "//evil/z"));
+}
+
+test "validateHttpUrl refuses a downgrade target" {
+    // The redirect policy re-runs validateHttpUrl on every hop, so an https
+    // store that 302s to http://attacker is refused before the body is read
+    // (#651).
+    try std.testing.expectError(error.InvalidStoreUrl, validateHttpUrl("http://attacker.example.com/x.json"));
+    try validateHttpUrl("https://store.example.com/x.json");
+    try validateHttpUrl("http://127.0.0.1:9/x.json");
 }
 
 test "parseCatalog validates explicit remote files" {
