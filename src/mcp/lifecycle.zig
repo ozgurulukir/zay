@@ -274,7 +274,8 @@ pub fn startStdio(self: *McpClient, io: std.Io) !void {
 
     self.transport_mutex.lockUncancelable(io);
     defer self.transport_mutex.unlock(io);
-    if (self.lifecycle == .failed) self.gpa.free(self.lifecycle.failed.reason);
+    // `stop` above already freed any `.failed` reason and reset the tag to
+    // `.disabled`, so no stale reason can survive to this point.
     self.lifecycle = .{
         .stdio = .{
             .process = child,
