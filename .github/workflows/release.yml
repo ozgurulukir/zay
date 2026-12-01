@@ -66,11 +66,13 @@ jobs:
       - name: Cache Zig toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: ~/.cache/zig-toolchain
+          path: ${{ runner.temp }}/zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
 
       - name: Install Zig 0.16.0
         shell: bash
+        env:
+          ZIG_INSTALL_DIR: ${{ runner.temp }}/zig-toolchain
         run: bash scripts/install-zig.sh linux-x86_64
 
       - name: Cache Zig package cache
@@ -136,11 +138,13 @@ jobs:
       - name: Cache Zig toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: ~/.cache/zig-toolchain
+          path: ${{ runner.temp }}/zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
 
       - name: Install Zig
         shell: bash
+        env:
+          ZIG_INSTALL_DIR: ${{ runner.temp }}/zig-toolchain
         run: bash scripts/install-zig.sh "${{ matrix.zig_platform }}"
 
       - name: Cache Zig package cache

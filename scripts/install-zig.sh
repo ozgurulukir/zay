@@ -31,7 +31,17 @@ case "$platform" in
     exit 2 ;;
 esac
 
-install_root="${ZIG_INSTALL_DIR:-$HOME/.cache/zig-toolchain}"
+if [ -n "${ZIG_INSTALL_DIR:-}" ]; then
+  install_root="$ZIG_INSTALL_DIR"
+elif [ "$platform" = "windows-x86_64" ] && [ -n "${USERPROFILE:-}" ]; then
+  # Match actions/cache (~ -> os.homedir() -> USERPROFILE) when ZIG_INSTALL_DIR is unset on Windows.
+  install_root="$USERPROFILE/.cache/zig-toolchain"
+else
+  install_root="$HOME/.cache/zig-toolchain"
+fi
+if command -v cygpath >/dev/null 2>&1; then
+  install_root="$(cygpath -u "$install_root")"
+fi
 mkdir -p "$install_root"
 zig_dir="$install_root/$dir"
 
