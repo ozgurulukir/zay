@@ -4,7 +4,8 @@
 //! the logger:
 //!   - `ToastBus` — a thread-safe, allocation-free ring buffer of toast items.
 //!     Any thread (logger, MCP, lane, background jobs, future subsystems) can
-//!     `push` to it; the UI thread drains it each tick.
+//!     `push` to it; the UI thread expires it each tick and snapshots it at
+//!     draw time.
 //!   - `Widget` — renders the bus's current toasts as a top-right overlay.
 //!     Passive: no focus, no key capture.
 //!
@@ -83,6 +84,9 @@ pub const ToastBus = struct {
         self.initialized.store(true, .release);
     }
 
+    /// Before `init`, mutators write fields directly: `push`/`expire`/`snapshot`
+    /// cannot observe the bus until `initialized` is published, so there is no
+    /// concurrent reader to race. After init, all mutations take the mutex.
     fn isInitialized(self: *const ToastBus) bool {
         return self.initialized.load(.acquire);
     }
@@ -167,7 +171,7 @@ pub const ToastBus = struct {
         self.head = 0;
     }
 
-    /// Clear the current toasts (e.g. Esc-to-dismiss).
+    /// Alias for `clear`, kept for the Esc-to-dismiss call site.
     pub fn dismiss(self: *ToastBus) void {
         self.clear();
     }
@@ -434,8 +438,8 @@ fn drawWrapped(surface: *vxfw.Surface, text: []const u8, style: vaxis.Style, ctx
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Test-only equivalent of the old `drain`: expire, then snapshot.
-fn drainForTest(bus: *ToastBus, out: []Item) usize {
+/// Test-only helper matching the UI cadence: expire on tick, snapshot on draw.
+fn expireThenSnapshot(bus: *ToastBus, out: []Item) usize {
     _ = bus.expire();
     return bus.snapshot(out);
 }
@@ -447,7 +451,7 @@ test "push and snapshot round-trip" {
     bus.push(.warn, "world");
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualStrings("hello", out[0].message());
     try std.testing.expectEqualStrings("world", out[1].message());
@@ -460,7 +464,7 @@ test "push truncates oversized message" {
     bus.push(.err, long);
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqual(@as(u16, msg_capacity), out[0].len);
 }
@@ -478,13 +482,13 @@ test "ring overwrites oldest when full" {
     bus.push(.info, "m8");
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, max_items), n);
     try std.testing.expectEqualStrings("m1", out[0].message());
     try std.testing.expectEqualStrings("m8", out[7].message());
 }
 
-test "drain respects max_visible" {
+test "snapshot respects max_visible" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
     bus.setMaxVisible(2);
@@ -495,13 +499,13 @@ test "drain respects max_visible" {
     }
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualStrings("m2", out[0].message());
     try std.testing.expectEqualStrings("m3", out[1].message());
 }
 
-test "drain drops expired items" {
+test "expire drops expired items" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
     // A zero duration makes the deadline equal to the push time, so the very
@@ -510,7 +514,7 @@ test "drain drops expired items" {
     bus.push(.info, "fresh");
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 0), n);
 }
 
@@ -522,7 +526,7 @@ test "dismiss clears toasts" {
     try std.testing.expect(!bus.hasToasts());
 
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 0), n);
 }
 
@@ -536,7 +540,7 @@ test "clear resets the ring for reuse" {
 
     bus.push(.warn, "after clear");
     var out: [max_items]Item = undefined;
-    const n = drainForTest(&bus, &out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqualStrings("after clear", out[0].message());
 }
@@ -549,11 +553,11 @@ test "setEnabled(false) drops pushes and re-enabling resumes them" {
     bus.push(.info, "hello");
 
     var out: [max_items]Item = undefined;
-    try std.testing.expectEqual(@as(usize, 0), drainForTest(&bus, &out));
+    try std.testing.expectEqual(@as(usize, 0), expireThenSnapshot(&bus, &out));
 
     bus.setEnabled(true);
     bus.push(.info, "again");
-    try std.testing.expectEqual(@as(usize, 1), drainForTest(&bus, &out));
+    try std.testing.expectEqual(@as(usize, 1), expireThenSnapshot(&bus, &out));
 }
 
 test "wrappedRows counts soft-wrapped rows" {
