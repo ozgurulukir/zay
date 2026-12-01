@@ -128,7 +128,7 @@ fn syncLaneUpsert(app: *App, lane: *Thread) void {
     const home = laneManifestHome(app) orelse return;
     const repo_key = app.repoRoot() orelse return;
     const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.recordLaneUpdated.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.upsertLane.failed err={s}", .{@errorName(err)});
         return;
     };
     lane_manifest.upsertLane(app.gpa, conn, .{
@@ -139,7 +139,7 @@ fn syncLaneUpsert(app: *App, lane: *Thread) void {
         .state = lane_manifest.state_open,
         .now_ms = nowMs(app.io),
     }) catch |err| {
-        log.warn("lane_manifest.recordLaneUpdated.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.upsertLane.failed err={s}", .{@errorName(err)});
     };
 }
 
@@ -159,11 +159,11 @@ pub fn syncLaneUpdated(app: *App, lane: *Thread) void {
 pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
     const home = laneManifestHome(app) orelse return;
     const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.recordLaneDeleted.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.deleteLane.failed err={s}", .{@errorName(err)});
         return;
     };
     lane_manifest.deleteLane(app.gpa, conn, worktree_path) catch |err| {
-        log.warn("lane_manifest.recordLaneDeleted.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.deleteLane.failed err={s}", .{@errorName(err)});
     };
 }
 
@@ -173,11 +173,11 @@ pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
 pub fn syncLaneParked(app: *App, worktree_path: []const u8) void {
     const home = laneManifestHome(app) orelse return;
     const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.recordLaneParked.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.markLaneState.failed err={s}", .{@errorName(err)});
         return;
     };
     lane_manifest.markLaneState(app.gpa, conn, worktree_path, lane_manifest.state_parked, nowMs(app.io)) catch |err| {
-        log.warn("lane_manifest.recordLaneParked.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.markLaneState.failed err={s}", .{@errorName(err)});
     };
 }
 
@@ -191,11 +191,11 @@ pub fn syncDriverPin(app: *App) void {
     const rt = app.liveRuntime() orelse return;
     const repo_key = app.repoRoot() orelse return;
     const conn = app.localLaneConnection(rt.home_dir) catch |err| {
-        log.warn("lane_manifest.recordDriverPin.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.upsertDriverPin.failed err={s}", .{@errorName(err)});
         return;
     };
     lane_manifest.upsertDriverPin(conn, repo_key, rt.session_writer.session.id.slice(), nowMs(app.io)) catch |err| {
-        log.warn("lane_manifest.recordDriverPin.failed err={s}", .{@errorName(err)});
+        log.warn("lane_manifest.upsertDriverPin.failed err={s}", .{@errorName(err)});
     };
 }
 

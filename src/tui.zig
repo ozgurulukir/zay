@@ -19,6 +19,7 @@ const lua_mod = @import("lua/root.zig");
 const tools_mod = @import("tools.zig");
 const runtime_mod = @import("runtime.zig");
 const db_mod = @import("db.zig");
+const paths_mod = @import("paths.zig");
 const session_mod = @import("session.zig");
 const vcs = @import("vcs.zig");
 pub const agent_worker = @import("tui/agent_worker.zig");
@@ -264,6 +265,10 @@ pub const App = struct {
     /// Monotonic millisecond timestamp when `parked_lanes_cache` was last
     /// refreshed; gates `listLanes` worktree-refresh debouncing (#698).
     parked_lanes_refreshed_at_ms: ?i64 = null,
+    /// Monotonic invalidation epoch so an in-flight `ParkedLanesWorker`
+    /// started before a worktree mutation cannot populate stale cache entries
+    /// or re-arm the debounce cooldown (#698).
+    parked_lanes_epoch: u64 = 0,
     /// Lazily-opened local SQLite handle shared across UI-thread lane/review
     /// DB operations so close/review/manifest updates do not re-open SQLite
     /// and re-run PRAGMAs/migrations on every call (#698).
@@ -552,7 +557,7 @@ pub const App = struct {
     pub fn localLaneConnection(self: *App, home_dir: []const u8) !*db_mod.Connection {
         if (home_dir.len == 0) return error.InvalidPath;
         if (self.local_lane_db) |*cached| {
-            if (std.mem.eql(u8, cached.home_dir, home_dir)) {
+            if (paths_mod.pathsEqual(cached.home_dir, home_dir)) {
                 return &cached.manager.connection;
             }
             cached.deinit(self.gpa);
@@ -567,6 +572,7 @@ pub const App = struct {
 
     pub fn invalidateParkedLanesCache(self: *App) void {
         self.parked_lanes_refreshed_at_ms = null;
+        self.parked_lanes_epoch +%= 1;
     }
 
     pub fn bindInputCallbacks(self: *App) void {

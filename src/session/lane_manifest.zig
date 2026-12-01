@@ -6,10 +6,11 @@
 //! lifecycle state. Two invariants follow:
 //!
 //!  1. Every write is best-effort for its caller. Lane spawn, teardown, and
-//!     the shutdown sweep must never fail because enrichment did, so the
-//!     wrapper functions (`record*`, `parkAllOpenBestEffort`) swallow and
-//!     log every error; a lost row degrades crash recovery, never the
-//!     operation that produced it.
+//!     the shutdown sweep must never fail because enrichment did, so UI-thread
+//!     callers (`tui/lanes/recovery.zig`) use the App-cached connection and
+//!     swallow/log errors, while startup/shutdown wrappers (`recordDriverPin`,
+//!     `parkAllOpenBestEffort`) open a short-lived manager and log failures; a
+//!     lost row degrades crash recovery, never the operation that produced it.
 //!  2. The manifest can lag reality. A worktree deleted by hand keeps its
 //!     stale row until reconciliation, so readers must re-check git before
 //!     acting on what a recovered row claims.
@@ -260,9 +261,9 @@ fn nowMs(io: std.Io) i64 {
 
 // === best-effort wrappers =====================================================
 //
-// The only surface TUI/startup call sites use. Each opens a short-lived
-// default manager and turns every failure into a `warn` — enrichment must
-// never fail its caller, so none of these propagate errors.
+// Startup/shutdown surfaces that lack an App-cached connection. Each opens a
+// short-lived default manager and turns every failure into a `warn` —
+// enrichment must never fail its caller, so none of these propagate errors.
 
 /// Open a short-lived default manager for the wrappers. Null on any failure
 /// (already logged). The empty-home check exists because `initDefault`
@@ -276,44 +277,6 @@ fn openManager(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, comptim
     return session_mod.SessionManager.initDefault(gpa, io, home_dir) catch |err| {
         log.warn("lane_manifest." ++ op_name ++ ".failed err={s}", .{@errorName(err)});
         return null;
-    };
-}
-
-/// Record a freshly spawned lane. Best effort.
-pub fn recordLaneOpened(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, input: LaneInput) void {
-    var manager = openManager(gpa, io, home_dir, "recordLaneOpened") orelse return;
-    defer manager.deinit();
-    upsertLane(gpa, &manager.connection, input) catch |err| {
-        log.warn("lane_manifest.recordLaneOpened.failed err={s}", .{@errorName(err)});
-    };
-}
-
-/// Record a lane mutation (session link, title, state change). Best effort;
-/// same upsert as `recordLaneOpened` — the separate name documents intent at
-/// call sites.
-pub fn recordLaneUpdated(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, input: LaneInput) void {
-    var manager = openManager(gpa, io, home_dir, "recordLaneUpdated") orelse return;
-    defer manager.deinit();
-    upsertLane(gpa, &manager.connection, input) catch |err| {
-        log.warn("lane_manifest.recordLaneUpdated.failed err={s}", .{@errorName(err)});
-    };
-}
-
-/// Forget a lane whose worktree is gone. Best effort; idempotent.
-pub fn recordLaneDeleted(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, worktree_path: []const u8) void {
-    var manager = openManager(gpa, io, home_dir, "recordLaneDeleted") orelse return;
-    defer manager.deinit();
-    deleteLane(gpa, &manager.connection, worktree_path) catch |err| {
-        log.warn("lane_manifest.recordLaneDeleted.failed err={s}", .{@errorName(err)});
-    };
-}
-
-/// Park one lane (worker finished without crashing). Best effort.
-pub fn recordLaneParked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, worktree_path: []const u8) void {
-    var manager = openManager(gpa, io, home_dir, "recordLaneParked") orelse return;
-    defer manager.deinit();
-    markLaneState(gpa, &manager.connection, worktree_path, state_parked, nowMs(io)) catch |err| {
-        log.warn("lane_manifest.recordLaneParked.failed err={s}", .{@errorName(err)});
     };
 }
 
