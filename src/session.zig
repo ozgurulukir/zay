@@ -630,7 +630,7 @@ pub const SessionManager = struct {
         for (qres.rows) |row| {
             try summaries.append(gpa, try readSummaryFromRow(gpa, row));
         }
-        try fillLocalCwds(self, gpa, summaries.items);
+        fillLocalCwds(self, gpa, summaries.items);
         return summaries.toOwnedSlice(gpa);
     }
 
@@ -640,7 +640,7 @@ pub const SessionManager = struct {
     /// stay null. Best-effort: a failed lookup leaves the field null (the
     /// list itself never fails) — but it is logged, because a silent null
     /// makes every bound project render as "project root required".
-    fn fillLocalCwds(self: *SessionManager, gpa: std.mem.Allocator, summaries: []SessionSummary) Error!void {
+    fn fillLocalCwds(self: *SessionManager, gpa: std.mem.Allocator, summaries: []SessionSummary) void {
         var has_key = false;
         for (summaries) |*s| {
             if (s.project_key != null) has_key = true;
@@ -665,14 +665,15 @@ pub const SessionManager = struct {
                 else => continue,
             };
             // Rows are newest-first: keep the first (newest) binding per project.
-            const entry = try map.getOrPut(key);
+            // Best-effort: OOM leaves the remaining bindings unmapped (#682).
+            const entry = map.getOrPut(key) catch continue;
             if (!entry.found_existing) entry.value_ptr.* = cwd;
         }
         for (summaries) |*s| {
             if (s.local_cwd != null) continue;
             const key = s.project_key orelse continue;
             if (map.get(key)) |cwd| {
-                s.local_cwd = try gpa.dupe(u8, cwd);
+                s.local_cwd = gpa.dupe(u8, cwd) catch null;
             }
         }
     }
@@ -914,7 +915,7 @@ pub const SessionManager = struct {
         for (qres.rows) |row| {
             try summaries.append(gpa, try readSummaryFromRow(gpa, row));
         }
-        try fillLocalCwds(self, gpa, summaries.items);
+        fillLocalCwds(self, gpa, summaries.items);
         return summaries.toOwnedSlice(gpa);
     }
 
@@ -1153,7 +1154,7 @@ pub const Session = struct {
             defer loc.deinit();
             if (loc.rows.len > 0) {
                 switch (loc.rows[0][0]) {
-                    .text => |t| out.local_cwd = try gpa.dupe(u8, t),
+                    .text => |t| out.local_cwd = gpa.dupe(u8, t) catch null,
                     else => {},
                 }
             }
@@ -1329,16 +1330,35 @@ pub const Session = struct {
         return null;
     }
 
-    fn insertEntry(self: *Session, id: *const [entry_id_len]u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8) Error!void {
+    const entry_id_collision_retries_max: u8 = 4;
+
+    fn insertEntry(self: *Session, id: *[entry_id_len]u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8) Error!void {
         const parent: ?[]const u8 = if (self.leaf_entry_id) |*leaf_id| leaf_id.slice() else null;
         try self.insertEntryWithParent(id, parent, kind, role, payload_json);
     }
 
-    fn insertEntryWithParent(self: *Session, id: *const [entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8) Error!void {
+    fn insertEntryWithParent(self: *Session, id: *[entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8) Error!void {
         try self.insertEntryWithParentAndTitle(id, parent_id, kind, role, payload_json, null);
     }
 
-    fn insertEntryWithParentAndTitle(self: *Session, id: *const [entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8, title: ?[]const u8) Error!void {
+    /// Insert an entry, retrying with a freshly generated id if a 32-bit
+    /// entry-id primary-key collision occurs (#682). A constraint failure is
+    /// pre-commit (no row was written), so regenerating the id is safe.
+    fn insertEntryWithParentAndTitle(self: *Session, id: *[entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8, title: ?[]const u8) Error!void {
+        var attempt: u8 = 0;
+        while (true) : (attempt += 1) {
+            self.insertEntryOnce(id, parent_id, kind, role, payload_json, title) catch |err| {
+                if (err == error.ConstraintFailed and attempt + 1 < entry_id_collision_retries_max) {
+                    fillHex(self.manager.io, id);
+                    continue;
+                }
+                return err;
+            };
+            return;
+        }
+    }
+
+    fn insertEntryOnce(self: *Session, id: *const [entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8, title: ?[]const u8) Error!void {
         assert(kind.len > 0);
         assert(payload_json.len > 0);
         const timestamp_ms = nowMs(self.manager.io);
@@ -1871,6 +1891,7 @@ fn readSummaryFromRow(gpa: std.mem.Allocator, row: []const backend_mod.Value) Er
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     };
+    errdefer if (title_opt) |t| gpa.free(t);
     const cwd_str = switch (row[2]) {
         .text => |t| t,
         else => return error.CorruptData,
@@ -1895,27 +1916,35 @@ fn readSummaryFromRow(gpa: std.mem.Allocator, row: []const backend_mod.Value) Er
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     };
+    errdefer if (model_provider) |p| gpa.free(p);
     const model_id = switch (row[7]) {
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     };
+    errdefer if (model_id) |m| gpa.free(m);
     const reasoning_effort = switch (row[8]) {
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     };
+    errdefer if (reasoning_effort) |e| gpa.free(e);
     const host_id = if (row.len > 9) switch (row[9]) {
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     } else null;
+    errdefer if (host_id) |h| gpa.free(h);
     const project_key = if (row.len > 10) switch (row[10]) {
         .text => |t| try gpa.dupe(u8, t),
         else => null,
     } else null;
+    errdefer if (project_key) |k| gpa.free(k);
+    const id = try gpa.dupe(u8, id_str);
+    errdefer gpa.free(id);
+    const cwd = try gpa.dupe(u8, cwd_str);
 
     return .{
-        .id = try gpa.dupe(u8, id_str),
+        .id = id,
         .title = title_opt,
-        .cwd = try gpa.dupe(u8, cwd_str),
+        .cwd = cwd,
         .created_at_ms = created_at_ms,
         .updated_at_ms = updated_at_ms,
         .leaf_entry_id = leaf_entry_id,
@@ -3424,6 +3453,70 @@ test "projectKeyForCwd is host-scoped: another host sees no binding" {
         defer if (key) |k| gpa.free(k);
         try std.testing.expect(key == null);
     }
+}
+
+test "insertEntryWithParentAndTitle retries with a fresh id on primary key collision" {
+    const gpa = std.testing.allocator;
+    var manager = try SessionManager.init(gpa, std.testing.io, ":memory:");
+    defer manager.deinit();
+    var session = try manager.create("/tmp/zay", .{});
+
+    var first_id: [entry_id_len]u8 = undefined;
+    try session.appendPayload("message", "user", "{\"text\":\"first\"}", &first_id);
+
+    // Pre-populate the second insert with the exact same id to force a PK
+    // collision on the first attempt.
+    var colliding_id: [entry_id_len]u8 = first_id;
+    try session.insertEntryWithParentAndTitle(&colliding_id, first_id[0..], "message", "assistant", "{\"text\":\"second\"}", null);
+
+    try std.testing.expect(!std.mem.eql(u8, first_id[0..], colliding_id[0..]));
+    try std.testing.expectEqualStrings(colliding_id[0..], session.leaf().?);
+    const records = try session.entries(gpa);
+    defer {
+        for (records) |*r| r.deinit(gpa);
+        gpa.free(records);
+    }
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+}
+
+test "fillLocalCwds and Session.summary degrade gracefully on OOM" {
+    const gpa = std.testing.allocator;
+    var manager = try SessionManager.initWithHost(gpa, std.testing.io, ":memory:", "host-a");
+    defer manager.deinit();
+    var session = try manager.create("/tmp/zay-oom", .{});
+
+    // Build a summary with a project_key and null local_cwd, then invoke
+    // fillLocalCwds with a FailingAllocator that fails immediately on the
+    // first allocation: it must not fail and must leave local_cwd null.
+    var summary = try session.summary(gpa);
+    defer summary.deinit(gpa);
+    if (summary.local_cwd) |cwd| {
+        gpa.free(cwd);
+        summary.local_cwd = null;
+    }
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var summaries = [_]SessionSummary{summary};
+    SessionManager.fillLocalCwds(&manager, failing.allocator(), &summaries);
+    try std.testing.expect(summaries[0].local_cwd == null);
+
+    // Also exercise Session.summary across every allocation failure point:
+    // either summary() returns OutOfMemory (core fields couldn't allocate)
+    // or it succeeds cleanly (with local_cwd null when optional dupe OOMs).
+    var fail_index: usize = 0;
+    var observed_null_local_cwd = false;
+    while (fail_index < 32) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var res = session.summary(fa.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer res.deinit(fa.allocator());
+        if (res.local_cwd == null) {
+            observed_null_local_cwd = true;
+            break;
+        }
+    }
+    try std.testing.expect(observed_null_local_cwd);
 }
 
 test {

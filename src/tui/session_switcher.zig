@@ -278,7 +278,8 @@ pub fn reloadTreeNodes(app: *App) !void {
         for (records) |*record| record.deinit(app.gpa);
         app.gpa.free(records);
     }
-    try app.pickers.tree.load(records, writer.leaf());
+    const leaf_id = writer.leaf();
+    try app.pickers.tree.load(records, if (leaf_id) |*id| id.slice() else null);
 }
 
 /// Switch the session leaf to `entry_id`, then rehydrate the agent's
@@ -852,7 +853,8 @@ test "undoLastTurn rewinds the leaf, restores the raw prompt, and drops the newe
     try undoLastTurn(&app);
 
     // Leaf moved to the target branch point.
-    try std.testing.expectEqualSlices(u8, target.slice(), writer.leaf().?);
+    const leaf_after_undo = writer.leaf().?;
+    try std.testing.expectEqualSlices(u8, target.slice(), leaf_after_undo.slice());
     // The RAW prompt (as typed, not the augmented entry) is in the input.
     {
         const input = try app.peekInput();
@@ -888,7 +890,8 @@ test "undoLastTurn rewinds the leaf, restores the raw prompt, and drops the newe
     // state moves (leaf, input, and history all stay as the first undo left
     // them).
     try undoLastTurn(&app);
-    try std.testing.expectEqualSlices(u8, target.slice(), writer.leaf().?);
+    const leaf_after_chained = writer.leaf().?;
+    try std.testing.expectEqualSlices(u8, target.slice(), leaf_after_chained.slice());
     try std.testing.expect(undoNoticeContains(&app, "first prompt"));
     {
         const input = try app.peekInput();

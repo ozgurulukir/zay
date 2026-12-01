@@ -65,11 +65,11 @@ pub const Snapshotter = struct {
         // next batch must not re-commit an identical (orphaned) tree.
         self.last_tree = tree;
         writer.setLeafSnapshot(commit.slice()) catch return;
-        if (writer.leaf()) |leaf_id| vcs.keepRef(self.gpa, self.io, cwd, leaf_id, commit) catch |err| {
+        if (writer.leaf()) |leaf_id| vcs.keepRef(self.gpa, self.io, cwd, leaf_id.slice(), commit) catch |err| {
             // The leaf binding already succeeded, so the only loss is GC
             // durability: the snapshot becomes unreachable after `git gc`.
             // Surface it instead of silently dropping the ref (#554).
-            log.warn("snapshot keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id, @errorName(err) });
+            log.warn("snapshot keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id.slice(), @errorName(err) });
         };
     }
 };

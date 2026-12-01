@@ -37,8 +37,8 @@ pub fn sealCheckpoint(app: *App, lane: *Thread) SealOutcome {
     // binds so it can be pruned with that entry. The seal itself already
     // succeeded, so this stays non-fatal — but the only loss is GC
     // durability, so log it rather than dropping the ref silently (#554).
-    vcs.keepRef(app.gpa, app.getIo(), rt.cwd, leaf_id, sha) catch |err| {
-        log.warn("checkpoint keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id, @errorName(err) });
+    vcs.keepRef(app.gpa, app.getIo(), rt.cwd, leaf_id.slice(), sha) catch |err| {
+        log.warn("checkpoint keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id.slice(), @errorName(err) });
     };
     return .sealed;
 }

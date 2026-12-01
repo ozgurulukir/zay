@@ -2043,8 +2043,7 @@ test "drain and failed compaction preserve live and persisted context" {
         agent.context_window_tokens = 4096;
         try fillSessionForCompaction(&agent, 10);
         _ = try writer.lastUserEntry();
-        const leaf_before = try gpa.dupe(u8, writer.session.leaf().?);
-        defer gpa.free(leaf_before);
+        const leaf_before = writer.leaf().?;
         const history_before = agent.messages().len;
         const text_before = try gpa.dupe(u8, agent.messages()[0].text());
         defer gpa.free(text_before);
@@ -2080,11 +2079,13 @@ test "drain and failed compaction preserve live and persisted context" {
         _ = try writer.lastUserEntry();
         if (scenario == .success) {
             try std.testing.expect(agent.messages().len < history_before);
-            try std.testing.expect(!std.mem.eql(u8, leaf_before, writer.session.leaf().?));
+            const leaf_after = writer.leaf().?;
+            try std.testing.expect(!std.mem.eql(u8, leaf_before.slice(), leaf_after.slice()));
         } else {
             try std.testing.expectEqual(history_before, agent.messages().len);
             try std.testing.expectEqualStrings(text_before, agent.messages()[0].text());
-            try std.testing.expectEqualStrings(leaf_before, writer.session.leaf().?);
+            const leaf_after = writer.leaf().?;
+            try std.testing.expectEqualStrings(leaf_before.slice(), leaf_after.slice());
         }
         try std.testing.expectEqual(@as(u32, 1), server.connection_count.load(.acquire));
     }

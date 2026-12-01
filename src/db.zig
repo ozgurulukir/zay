@@ -15,6 +15,7 @@ pub const Error = error{
     Misuse,
     Sqlite,
     SqliteBusy,
+    ConstraintFailed,
     OutOfMemory,
 };
 
@@ -132,6 +133,7 @@ pub const Statement = struct {
         if (rc == c.SQLITE_ROW) return Row{ .handle = self.handle };
         if (rc == c.SQLITE_DONE) return null;
         if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
+        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return error.ConstraintFailed;
         return error.Sqlite;
     }
 
@@ -195,6 +197,7 @@ pub const Statement = struct {
         _ = self;
         if (rc == c.SQLITE_OK) return;
         if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
+        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return error.ConstraintFailed;
         return error.Sqlite;
     }
 };
