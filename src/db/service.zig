@@ -28,6 +28,7 @@ pub const Error = error{
     InvalidEndpoint,
     ResponseTooLarge,
     ConstraintFailed,
+    ConstraintPrimaryKey,
     SqlSyntaxError,
     InvalidParameter,
 };
