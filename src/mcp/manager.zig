@@ -214,7 +214,15 @@ pub const McpManager = struct {
                 const c = self.clients.items[idx];
                 if (transportMatches(c, expanded)) {
                     if (server_cfg.enabled) {
-                        if (c.status() != .connected) c.markConnecting(io);
+                        if (c.status() != .connected) {
+                            // Worker-thread failure recovery (`setErrorFromWorker`) cannot
+                            // mutate the main-thread discovery cache, so a `.failed` client
+                            // can arrive here with stale tools. Clear them before marking
+                            // `.connecting` so `syncFromConfigEx` relaunches the connect
+                            // instead of wedging in CONNECTING (#674).
+                            if (c.discovery.tools.items.len > 0) c.clearTools();
+                            c.markConnecting(io);
+                        }
                     } else {
                         // Mirrors `disconnectClient` (#384 bug 4): the raw
                         // `.disabled` write this replaced dropped the lifecycle
@@ -517,13 +525,13 @@ pub const McpManager = struct {
                 self.retireClient(io, target);
             },
             .failed => {
+                defer job.clone.deinit(io);
                 const msg = job.failed_message orelse (self.gpa.dupe(u8, "connect failed") catch return);
                 if (target.status() != .connecting) {
                     self.gpa.free(msg);
                     // Don't leave a dangling pointer behind — `msg` may alias
                     // `job.failed_message` when the worker allocated one.
                     job.failed_message = null;
-                    job.clone.deinit(io);
                     return;
                 }
                 target.stop(io);
@@ -536,7 +544,6 @@ pub const McpManager = struct {
                 // capture bracket (#385) — a background refresh may still be
                 // inside this client after a mid-flight reconnect.
                 target.adoptFailure(io, msg);
-                job.clone.deinit(io);
             },
         }
     }
@@ -2021,4 +2028,40 @@ test "McpManager syncFromConfig replaces client when transport config changes (#
     try std.testing.expect(manager.clients.items[0].generation != gen1);
     try std.testing.expect(manager.clients.items[0].transport == .sse);
     try std.testing.expectEqualStrings("https://example.com/mcp", manager.clients.items[0].transport.sse.url);
+}
+
+test "McpManager syncFromConfigEx clears stale tools after worker-thread failure and relaunches (#674)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var manager = McpManager.init(gpa);
+    defer manager.deinit(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var servers = try arena.alloc(config_mod.McpServerConfig, 1);
+    servers[0] = try mockStdioConfig(arena, "worker-fail", "default");
+    const cfg: config_mod.Config = .{ .mcp_servers = servers };
+
+    var client = try client_mod.initMockClient(gpa, "worker-fail", "default");
+    try client.startStdio(io);
+    try client.initialize(io);
+    try client.listTools(io);
+    try std.testing.expect(client.discovery.tools.items.len > 0);
+    try manager.addClient(client);
+
+    // Simulate worker-thread crash recovery: transitions to `.failed` without
+    // touching `discovery.tools` (main-thread-owned).
+    const c = manager.clients.items[0];
+    c.setErrorFromWorker(io, "MCP server crashed", .{});
+    try std.testing.expectEqual(.failed, c.status());
+    try std.testing.expect(c.discovery.tools.items.len > 0);
+
+    // Reconcile must clear the stale tool cache before marking `.connecting`
+    // and launch a reconnect instead of wedging in CONNECTING.
+    manager.syncFromConfigEx(io, &cfg);
+    try std.testing.expectEqual(@as(usize, 0), c.discovery.tools.items.len);
+    try std.testing.expectEqual(.connecting, c.status());
+    try std.testing.expect(manager.hasPendingConnect("worker-fail", c.generation));
 }
