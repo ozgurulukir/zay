@@ -496,9 +496,22 @@ fn classifyProviderError(error_value: ?std.json.Value, operation: []const u8) Er
         "";
 
     // Classification keys off the provider error code first (SQLite extended
-    // codes like SQLITE_CONSTRAINT_FOREIGNKEY) and falls back to the message
-    // text, since sqld deployments frequently omit the code field.
-    if (std.ascii.indexOfIgnoreCase(code, "CONSTRAINT") != null or
+    // codes like SQLITE_CONSTRAINT_PRIMARYKEY / SQLITE_CONSTRAINT_FOREIGNKEY)
+    // and falls back to the message text, since sqld deployments frequently
+    // omit the code field (#696).
+    if (std.ascii.indexOfIgnoreCase(code, "PRIMARYKEY") != null) {
+        return error.ConstraintPrimaryKey;
+    }
+    const code_is_constraint = std.ascii.indexOfIgnoreCase(code, "CONSTRAINT") != null;
+    const code_is_specific_constraint = code_is_constraint and
+        !std.ascii.eqlIgnoreCase(std.mem.trim(u8, code, " \t\r\n"), "SQLITE_CONSTRAINT");
+    if (!code_is_specific_constraint and
+        (std.ascii.indexOfIgnoreCase(message, "primary key") != null or
+            std.ascii.indexOfIgnoreCase(message, "primarykey") != null))
+    {
+        return error.ConstraintPrimaryKey;
+    }
+    if (code_is_constraint or
         std.ascii.indexOfIgnoreCase(message, "constraint") != null or
         std.ascii.indexOfIgnoreCase(message, "unique") != null or
         std.ascii.indexOfIgnoreCase(message, "foreign key") != null)
@@ -779,9 +792,21 @@ test "validateBatchResult accepts commit and rejects rollback" {
         \\}
     ;
     const rolled_back = try std.json.parseFromSlice(std.json.Value, arena.allocator(), rolled_back_response, .{});
-    // Constraint-class failures are distinguishable from generic provider
-    // failures (#162) — callers can branch without parsing logs.
-    try std.testing.expectError(error.ConstraintFailed, validateBatchResult(rolled_back.value, 1));
+    // Primary-key collisions map to ConstraintPrimaryKey (#696) while other
+    // constraint-class failures map to ConstraintFailed (#162).
+    try std.testing.expectError(error.ConstraintPrimaryKey, validateBatchResult(rolled_back.value, 1));
+
+    const fk_response =
+        \\{
+        \\  "type": "batch",
+        \\  "result": {
+        \\    "step_results": [{}, null, null, {}],
+        \\    "step_errors": [null, {"message": "FOREIGN KEY constraint failed", "code": "SQLITE_CONSTRAINT_FOREIGNKEY"}, null, null]
+        \\  }
+        \\}
+    ;
+    const fk_parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), fk_response, .{});
+    try std.testing.expectError(error.ConstraintFailed, validateBatchResult(fk_parsed.value, 1));
 }
 
 // #162: batch validation must independently validate response shape. A

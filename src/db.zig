@@ -16,6 +16,7 @@ pub const Error = error{
     Sqlite,
     SqliteBusy,
     ConstraintFailed,
+    ConstraintPrimaryKey,
     OutOfMemory,
 };
 
@@ -133,7 +134,7 @@ pub const Statement = struct {
         if (rc == c.SQLITE_ROW) return Row{ .handle = self.handle };
         if (rc == c.SQLITE_DONE) return null;
         if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
-        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return error.ConstraintFailed;
+        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return self.constraintError();
         return error.Sqlite;
     }
 
@@ -194,11 +195,19 @@ pub const Statement = struct {
     }
 
     fn check(self: *Statement, rc: c_int) Error!void {
-        _ = self;
         if (rc == c.SQLITE_OK) return;
         if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
-        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return error.ConstraintFailed;
+        if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return self.constraintError();
         return error.Sqlite;
+    }
+
+    fn constraintError(self: *const Statement) Error {
+        // Distinguish primary-key collisions from FK/NOT NULL/UNIQUE/CHECK
+        // violations via SQLite's extended errcode so callers only retry PKs (#696).
+        if (c.sqlite3_extended_errcode(self.connection) == c.SQLITE_CONSTRAINT_PRIMARYKEY) {
+            return error.ConstraintPrimaryKey;
+        }
+        return error.ConstraintFailed;
     }
 };
 
@@ -425,6 +434,45 @@ test "getDbPath: resolves to zay.db under the platform config dir" {
     defer gpa.free(expected);
 
     try std.testing.expect(paths.pathsEqual(db_path, expected));
+}
+
+test "constraintError distinguishes primary key collision from other constraints" {
+    var connection = try Connection.open(":memory:", .{});
+    defer connection.close();
+
+    try connection.exec("pragma foreign_keys = on");
+    try connection.exec("create table parents(id text primary key)");
+    try connection.exec("create table items(id text primary key, parent_id text references parents(id), tag text not null unique)");
+    try connection.exec("insert into parents(id) values ('p1')");
+    try connection.exec("insert into items(id, parent_id, tag) values ('k1', 'p1', 't1')");
+
+    // Primary key collision -> ConstraintPrimaryKey.
+    {
+        var stmt = try connection.prepare("insert into items(id, parent_id, tag) values ('k1', 'p1', 't2')");
+        defer stmt.finalize();
+        try std.testing.expectError(error.ConstraintPrimaryKey, stmt.step());
+    }
+
+    // Foreign key violation -> ConstraintFailed.
+    {
+        var stmt = try connection.prepare("insert into items(id, parent_id, tag) values ('k2', 'missing', 't2')");
+        defer stmt.finalize();
+        try std.testing.expectError(error.ConstraintFailed, stmt.step());
+    }
+
+    // NOT NULL violation -> ConstraintFailed.
+    {
+        var stmt = try connection.prepare("insert into items(id, parent_id, tag) values ('k3', 'p1', null)");
+        defer stmt.finalize();
+        try std.testing.expectError(error.ConstraintFailed, stmt.step());
+    }
+
+    // UNIQUE violation (non-PK) -> ConstraintFailed.
+    {
+        var stmt = try connection.prepare("insert into items(id, parent_id, tag) values ('k4', 'p1', 't1')");
+        defer stmt.finalize();
+        try std.testing.expectError(error.ConstraintFailed, stmt.step());
+    }
 }
 
 test "db.service declarations" {

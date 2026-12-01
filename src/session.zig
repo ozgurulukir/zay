@@ -1348,7 +1348,7 @@ pub const Session = struct {
         var attempt: u8 = 0;
         while (true) : (attempt += 1) {
             self.insertEntryOnce(id, parent_id, kind, role, payload_json, title) catch |err| {
-                if (err == error.ConstraintFailed and attempt + 1 < entry_id_collision_retries_max) {
+                if (err == error.ConstraintPrimaryKey and attempt + 1 < entry_id_collision_retries_max) {
                     fillHex(self.manager.io, id);
                     continue;
                 }
@@ -3477,6 +3477,22 @@ test "insertEntryWithParentAndTitle retries with a fresh id on primary key colli
         gpa.free(records);
     }
     try std.testing.expectEqual(@as(usize, 2), records.len);
+}
+
+test "insertEntryWithParentAndTitle does not retry on non-PK constraint violations" {
+    const gpa = std.testing.allocator;
+    var manager = try SessionManager.init(gpa, std.testing.io, ":memory:");
+    defer manager.deinit();
+    var session = try manager.create("/tmp/zay", .{});
+
+    var id: [entry_id_len]u8 = "11223344".*;
+    try std.testing.expectError(
+        error.ConstraintFailed,
+        session.insertEntryWithParentAndTitle(&id, "deadbeef", "message", "user", "{\"text\":\"orphan\"}", null),
+    );
+    // A non-PK failure (FK violation on parent_id) must abort immediately without
+    // regenerating the entry id (#696).
+    try std.testing.expectEqualStrings("11223344", id[0..]);
 }
 
 test "fillLocalCwds and Session.summary degrade gracefully on OOM" {
