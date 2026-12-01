@@ -495,16 +495,20 @@ fn classifyProviderError(error_value: ?std.json.Value, operation: []const u8) Er
     else
         "";
 
+    const trimmed_code = std.mem.trim(u8, code, " \t\r\n");
+
     // Classification keys off the provider error code first (SQLite extended
     // codes like SQLITE_CONSTRAINT_PRIMARYKEY / SQLITE_CONSTRAINT_FOREIGNKEY)
-    // and falls back to the message text, since sqld deployments frequently
-    // omit the code field (#696).
-    if (std.ascii.indexOfIgnoreCase(code, "PRIMARYKEY") != null) {
+    // and falls back to the message text when no specific constraint code is
+    // provided (#696). Note: raw SQLite formats PK collisions as "UNIQUE
+    // constraint failed: <table>.<col>", so codeless sqld responses fall back
+    // safely to ConstraintFailed rather than retrying non-PK constraints.
+    if (std.ascii.indexOfIgnoreCase(trimmed_code, "PRIMARYKEY") != null) {
         return error.ConstraintPrimaryKey;
     }
-    const code_is_constraint = std.ascii.indexOfIgnoreCase(code, "CONSTRAINT") != null;
+    const code_is_constraint = std.ascii.indexOfIgnoreCase(trimmed_code, "CONSTRAINT") != null;
     const code_is_specific_constraint = code_is_constraint and
-        !std.ascii.eqlIgnoreCase(std.mem.trim(u8, code, " \t\r\n"), "SQLITE_CONSTRAINT");
+        !std.ascii.eqlIgnoreCase(trimmed_code, "SQLITE_CONSTRAINT");
     if (!code_is_specific_constraint and
         (std.ascii.indexOfIgnoreCase(message, "primary key") != null or
             std.ascii.indexOfIgnoreCase(message, "primarykey") != null))
@@ -518,7 +522,7 @@ fn classifyProviderError(error_value: ?std.json.Value, operation: []const u8) Er
     {
         return error.ConstraintFailed;
     }
-    if (std.ascii.indexOfIgnoreCase(code, "SQLITE_ERROR") != null or
+    if (std.ascii.indexOfIgnoreCase(trimmed_code, "SQLITE_ERROR") != null or
         std.ascii.indexOfIgnoreCase(message, "syntax error") != null)
     {
         return error.SqlSyntaxError;
@@ -807,6 +811,44 @@ test "validateBatchResult accepts commit and rejects rollback" {
     ;
     const fk_parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), fk_response, .{});
     try std.testing.expectError(error.ConstraintFailed, validateBatchResult(fk_parsed.value, 1));
+
+    // Specific non-PK code takes precedence over "primary key" in the message,
+    // while generic/omitted code uses the message fallback (#696).
+    const specific_unique_msg = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        \\{"message": "primary key unique violation", "code": "SQLITE_CONSTRAINT_UNIQUE"}
+    ,
+        .{},
+    );
+    try std.testing.expectEqual(error.ConstraintFailed, classifyProviderError(specific_unique_msg.value, "test"));
+
+    const generic_pk_msg = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        \\{"message": "PRIMARY KEY constraint failed", "code": "SQLITE_CONSTRAINT"}
+    ,
+        .{},
+    );
+    try std.testing.expectEqual(error.ConstraintPrimaryKey, classifyProviderError(generic_pk_msg.value, "test"));
+
+    const codeless_pk_msg = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        \\{"message": "PRIMARY KEY constraint failed"}
+    ,
+        .{},
+    );
+    try std.testing.expectEqual(error.ConstraintPrimaryKey, classifyProviderError(codeless_pk_msg.value, "test"));
+
+    const notnull_code = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        \\{"message": "NOT NULL constraint failed", "code": "SQLITE_CONSTRAINT_NOTNULL"}
+    ,
+        .{},
+    );
+    try std.testing.expectEqual(error.ConstraintFailed, classifyProviderError(notnull_code.value, "test"));
 }
 
 // #162: batch validation must independently validate response shape. A

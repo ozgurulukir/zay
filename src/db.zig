@@ -133,7 +133,7 @@ pub const Statement = struct {
         const rc = c.sqlite3_step(self.handle);
         if (rc == c.SQLITE_ROW) return Row{ .handle = self.handle };
         if (rc == c.SQLITE_DONE) return null;
-        if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
+        if ((rc & 0xff) == c.SQLITE_BUSY) return error.SqliteBusy;
         if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return self.constraintError();
         return error.Sqlite;
     }
@@ -196,7 +196,7 @@ pub const Statement = struct {
 
     fn check(self: *Statement, rc: c_int) Error!void {
         if (rc == c.SQLITE_OK) return;
-        if (rc == c.SQLITE_BUSY) return error.SqliteBusy;
+        if ((rc & 0xff) == c.SQLITE_BUSY) return error.SqliteBusy;
         if ((rc & 0xff) == c.SQLITE_CONSTRAINT) return self.constraintError();
         return error.Sqlite;
     }

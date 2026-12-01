@@ -1341,9 +1341,10 @@ pub const Session = struct {
         try self.insertEntryWithParentAndTitle(id, parent_id, kind, role, payload_json, null);
     }
 
-    /// Insert an entry, retrying with a freshly generated id if a 32-bit
-    /// entry-id primary-key collision occurs (#682). A constraint failure is
-    /// pre-commit (no row was written), so regenerating the id is safe.
+    /// Insert an entry, retrying with a freshly generated id only if a 32-bit
+    /// entry-id primary-key collision occurs (#682, #696). A constraint failure
+    /// is pre-commit (no row was written), so regenerating the id on
+    /// `ConstraintPrimaryKey` is safe while other constraint failures abort.
     fn insertEntryWithParentAndTitle(self: *Session, id: *[entry_id_len]u8, parent_id: ?[]const u8, kind: []const u8, role: ?[]const u8, payload_json: []const u8, title: ?[]const u8) Error!void {
         var attempt: u8 = 0;
         while (true) : (attempt += 1) {
