@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const os = @import("../os.zig");
 const State = @import("state.zig").State;
 
 /// Resolved working directory for a plugin bridge: either a borrow of the
@@ -52,6 +53,7 @@ pub const RealPathScratch = struct {
 /// Real path of `path` through `buf`, or null when it does not resolve.
 /// POSIX only — `std.c.realpath` has no Windows counterpart.
 fn realPathInto(path: []const u8, buf: *[std.fs.max_path_bytes]u8) error{OutOfMemory}!?[]const u8 {
+    if (os.is_windows) return null;
     const path_z = try std.heap.page_allocator.dupeZ(u8, path);
     defer std.heap.page_allocator.free(path_z);
     const resolved = std.c.realpath(path_z.ptr, buf) orelse return null;
@@ -280,7 +282,7 @@ test "getTableInteger reads a fraction as absent instead of zero" {
 }
 
 test "isWithinRealPath follows symlinks and climbs to an existing ancestor" {
-    if (@import("../os.zig").is_windows) return error.SkipZigTest;
+    if (os.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
