@@ -75,25 +75,27 @@ pub fn loadCredentials(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8)
 
 /// Persist Codex credentials, preserving any stored provider API keys.
 pub fn saveCredentials(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, credentials: Credentials) !void {
-    // Capture identity before the read so a concurrent change between the read
-    // and the write fails closed (compare-before-write, #652).
-    const identity = try statBlobFile(io, home_dir);
-    var keys = try loadAllProviderApiKeys(gpa, io, home_dir);
+    // Capture identity and payload in one read so a concurrent change or
+    // transient keyring outage between read and write cannot clobber (#652, #697).
+    var snapshot = try readBlobAndStat(gpa, io, home_dir);
+    defer snapshot.deinit(gpa);
+    var keys: ApiKeyMap = if (snapshot.bytes) |b| try parseApiKeys(gpa, b) else .empty;
     defer freeApiKeyMap(gpa, &keys);
-    try writeAuthFileChecked(gpa, io, home_dir, credentials, &keys, identity);
+    try writeAuthFileChecked(gpa, io, home_dir, credentials, &keys, snapshot.identity);
 }
 
 /// Remove Codex credentials, preserving any stored provider API keys.
 /// If no API keys remain, deletes the entire auth blob.
 pub fn removeCredentials(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) !void {
-    const identity = try statBlobFile(io, home_dir);
-    var keys = try loadAllProviderApiKeys(gpa, io, home_dir);
+    var snapshot = try readBlobAndStat(gpa, io, home_dir);
+    defer snapshot.deinit(gpa);
+    var keys: ApiKeyMap = if (snapshot.bytes) |b| try parseApiKeys(gpa, b) else .empty;
     defer freeApiKeyMap(gpa, &keys);
     if (apiKeysCount(&keys) > 0) {
-        try writeAuthFileChecked(gpa, io, home_dir, null, &keys, identity);
+        try writeAuthFileChecked(gpa, io, home_dir, null, &keys, snapshot.identity);
         return;
     }
-    try deleteBlobChecked(gpa, io, home_dir, identity);
+    try deleteBlobChecked(gpa, io, home_dir, snapshot.identity);
 }
 
 // ---------------------------------------------------------------------------
@@ -118,8 +120,9 @@ pub fn loadProviderApiKey(gpa: std.mem.Allocator, io: std.Io, home_dir: []const 
 
 /// Upsert a provider API key, preserving Codex credentials and other keys.
 pub fn saveProviderApiKey(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, label: []const u8, key: []const u8) !void {
-    const identity = try statBlobFile(io, home_dir);
-    var keys = try loadAllProviderApiKeys(gpa, io, home_dir);
+    var snapshot = try readBlobAndStat(gpa, io, home_dir);
+    defer snapshot.deinit(gpa);
+    var keys: ApiKeyMap = if (snapshot.bytes) |b| try parseApiKeys(gpa, b) else .empty;
     defer freeApiKeyMap(gpa, &keys);
     if (keys.fetchOrderedRemove(label)) |old| {
         gpa.free(old.key);
@@ -132,24 +135,25 @@ pub fn saveProviderApiKey(gpa: std.mem.Allocator, io: std.Io, home_dir: []const 
     errdefer gpa.free(owned_key);
     try keys.put(gpa, owned_label, owned_key);
 
-    var creds = try loadCredentials(gpa, io, home_dir);
+    var creds: ?Credentials = if (snapshot.bytes) |b| try parseCredentials(gpa, b) else null;
     defer if (creds) |*c| c.deinit(gpa);
-    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, identity);
+    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, snapshot.identity);
 }
 
 /// Remove a provider API key, preserving Codex credentials and other keys.
 pub fn removeProviderApiKey(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, label: []const u8) !void {
-    const identity = try statBlobFile(io, home_dir);
-    var keys = try loadAllProviderApiKeys(gpa, io, home_dir);
+    var snapshot = try readBlobAndStat(gpa, io, home_dir);
+    defer snapshot.deinit(gpa);
+    var keys: ApiKeyMap = if (snapshot.bytes) |b| try parseApiKeys(gpa, b) else .empty;
     defer freeApiKeyMap(gpa, &keys);
     if (keys.fetchOrderedRemove(label)) |old| {
         gpa.free(old.key);
         @memset(old.value, 0);
         gpa.free(old.value);
     }
-    var creds = try loadCredentials(gpa, io, home_dir);
+    var creds: ?Credentials = if (snapshot.bytes) |b| try parseCredentials(gpa, b) else null;
     defer if (creds) |*c| c.deinit(gpa);
-    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, identity);
+    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, snapshot.identity);
 }
 
 /// Remove auth.json keys that don't correspond to any known provider.
@@ -167,8 +171,9 @@ pub fn pruneOrphanKeys(
     valid_names: []const []const u8,
     removed_names: ?*std.ArrayList([]const u8),
 ) !u32 {
-    const identity = try statBlobFile(io, home_dir);
-    var keys = try loadAllProviderApiKeys(gpa, io, home_dir);
+    var snapshot = try readBlobAndStat(gpa, io, home_dir);
+    defer snapshot.deinit(gpa);
+    var keys: ApiKeyMap = if (snapshot.bytes) |b| try parseApiKeys(gpa, b) else .empty;
     defer freeApiKeyMap(gpa, &keys);
 
     var orphans: std.ArrayList([]const u8) = .empty;
@@ -201,9 +206,9 @@ pub fn pruneOrphanKeys(
         }
     }
 
-    var creds = try loadCredentials(gpa, io, home_dir);
+    var creds: ?Credentials = if (snapshot.bytes) |b| try parseCredentials(gpa, b) else null;
     defer if (creds) |*c| c.deinit(gpa);
-    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, identity);
+    try writeAuthFileChecked(gpa, io, home_dir, creds, &keys, snapshot.identity);
 
     return @intCast(orphans.items.len);
 }
@@ -229,6 +234,7 @@ pub fn readBlob(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) !?[]u8
     if (keyring.load(gpa, keyring_service, account)) |maybe| {
         if (maybe) |bytes| return bytes;
     } else |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err != error.Unsupported) log.warn("keyring load failed ({s}); using auth.json", .{@errorName(err)});
     }
     return readBlobFile(gpa, io, home_dir);
@@ -254,7 +260,7 @@ fn writeBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
     // Guard the keychain path too: a file changed since we read it means the
     // in-memory view is stale, so saving those bytes (and then removing that
     // file) would clobber the concurrent writer (#652).
-    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity, true);
+    if (expected) |identity| try ensureBlobFileUnchanged(gpa, io, home_dir, identity, true);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     keyring.save(gpa, keyring_service, account, bytes) catch |err| {
@@ -304,7 +310,7 @@ fn deleteBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, expe
     // concurrent save that replaced the credentials (keychain updated, file
     // removed) would lose its fresh keychain entry and only then report
     // AuthChangedOnDisk (#652).
-    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity, true);
+    if (expected) |identity| try ensureBlobFileUnchanged(gpa, io, home_dir, identity, true);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     _ = keyring.delete(gpa, keyring_service, account) catch |err| {
@@ -549,32 +555,59 @@ const KeyringIdentity = struct {
     hash: u64 = 0,
 };
 
-fn statKeyring(gpa: std.mem.Allocator, home_dir: []const u8) KeyringIdentity {
+const BlobSnapshot = struct {
+    bytes: ?[]u8,
+    identity: BlobIdentity,
+
+    fn deinit(self: *BlobSnapshot, gpa: std.mem.Allocator) void {
+        if (self.bytes) |b| {
+            std.crypto.secureZero(u8, b);
+            gpa.free(b);
+        }
+        self.* = undefined;
+    }
+};
+
+fn loadKeyringBlob(gpa: std.mem.Allocator, home_dir: []const u8) !struct { bytes: ?[]u8, identity: KeyringIdentity } {
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     if (keyring.load(gpa, keyring_service, account)) |maybe| {
         if (maybe) |bytes| {
-            defer {
-                std.crypto.secureZero(u8, bytes);
-                gpa.free(bytes);
-            }
             return .{
-                .present = true,
-                .len = bytes.len,
-                .hash = std.hash.Wyhash.hash(0, bytes),
+                .bytes = bytes,
+                .identity = .{
+                    .present = true,
+                    .len = bytes.len,
+                    .hash = std.hash.Wyhash.hash(0, bytes),
+                },
             };
         }
-        return .{};
-    } else |err| {
-        if (err != error.Unsupported) log.warn("keyring stat load failed ({s}); treating keychain as absent", .{@errorName(err)});
-        return .{};
+        return .{ .bytes = null, .identity = .{} };
+    } else |err| switch (err) {
+        error.Unsupported => return .{ .bytes = null, .identity = .{} },
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Backend, error.InvalidUtf8 => {
+            // Distinguish a keyring read failure from "keychain absent": treating
+            // a locked keychain or transient IPC error as absent causes the CAS
+            // guard to misreport AuthChangedOnDisk or risk clobbering (#697).
+            log.warn("keyring stat load failed ({s}); keychain unavailable for CAS", .{@errorName(err)});
+            return error.KeyringUnavailable;
+        },
     }
 }
 
-fn statBlobFile(io: std.Io, home_dir: []const u8) !BlobIdentity {
-    const kr = statKeyring(std.heap.page_allocator, home_dir);
-    const path = try authPath(std.heap.page_allocator, home_dir);
-    defer std.heap.page_allocator.free(path);
+fn statKeyring(gpa: std.mem.Allocator, home_dir: []const u8) !KeyringIdentity {
+    const loaded = try loadKeyringBlob(gpa, home_dir);
+    if (loaded.bytes) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    }
+    return loaded.identity;
+}
+
+fn statFileIdentity(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, kr: KeyringIdentity) !BlobIdentity {
+    const path = try authPath(gpa, home_dir);
+    defer gpa.free(path);
     var file = std.Io.Dir.openFile(.cwd(), io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .{
             .mtime_ns = null,
@@ -604,6 +637,58 @@ fn statBlobFile(io: std.Io, home_dir: []const u8) !BlobIdentity {
         .keyring_len = kr.len,
         .keyring_hash = kr.hash,
     };
+}
+
+fn readBlobAndStat(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) !BlobSnapshot {
+    const loaded = try loadKeyringBlob(gpa, home_dir);
+    errdefer if (loaded.bytes) |b| {
+        std.crypto.secureZero(u8, b);
+        gpa.free(b);
+    };
+    if (loaded.bytes != null) {
+        const identity = try statFileIdentity(gpa, io, home_dir, loaded.identity);
+        return .{ .bytes = loaded.bytes, .identity = identity };
+    }
+
+    const path = try authPath(gpa, home_dir);
+    defer gpa.free(path);
+    var file = std.Io.Dir.openFile(.cwd(), io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .{
+            .bytes = null,
+            .identity = .{ .mtime_ns = null },
+        },
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.size > 32 * 1024) return error.FileTooBig;
+    const bytes = try gpa.alloc(u8, @intCast(stat.size));
+    errdefer {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    }
+    var reader = file.reader(io, &.{});
+    try reader.interface.readSliceAll(bytes);
+    return .{
+        .bytes = bytes,
+        .identity = .{
+            .mtime_ns = stat.mtime.nanoseconds,
+            .size = stat.size,
+            .content_hash = std.hash.Wyhash.hash(0, bytes),
+        },
+    };
+}
+
+fn statBlobFile(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) !BlobIdentity {
+    return statBlobFileImpl(gpa, io, home_dir, true);
+}
+
+fn statBlobFileImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, check_keyring: bool) !BlobIdentity {
+    const kr: KeyringIdentity = if (check_keyring)
+        try statKeyring(gpa, home_dir)
+    else
+        .{};
+    return statFileIdentity(gpa, io, home_dir, kr);
 }
 
 /// Process-wide counter giving every auth write a distinct temp name, even
@@ -681,8 +766,8 @@ fn writeBlobFile(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
 /// A mismatch means a concurrent writer changed the blob between our read and
 /// this write; refuse (the caller surfaces `error.AuthChangedOnDisk`) instead
 /// of silently clobbering the other writer's keys/tokens (#652).
-fn ensureBlobFileUnchanged(io: std.Io, home_dir: []const u8, expected: BlobIdentity, check_keyring: bool) !void {
-    const current = try statBlobFile(io, home_dir);
+fn ensureBlobFileUnchanged(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, expected: BlobIdentity, check_keyring: bool) !void {
+    const current = try statBlobFileImpl(gpa, io, home_dir, check_keyring);
     // The keyring portion is comparable only when the caller did not itself
     // mutate the keychain: the file-fallback path deletes a stale entry first,
     // so a keyring difference there is self-inflicted, not a concurrent write.
@@ -699,7 +784,7 @@ fn ensureBlobFileUnchanged(io: std.Io, home_dir: []const u8, expected: BlobIdent
 }
 
 fn writeBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: BlobIdentity, check_keyring: bool) !void {
-    try ensureBlobFileUnchanged(io, home_dir, expected, check_keyring);
+    try ensureBlobFileUnchanged(gpa, io, home_dir, expected, check_keyring);
     return writeBlobFile(gpa, io, home_dir, bytes);
 }
 
@@ -804,7 +889,7 @@ test "writeBlobFileChecked refuses a write that races a concurrent change" {
 
     // Seed a blob and capture its identity (the "read" side).
     try writeBlobFile(gpa, io, home_dir, "{\"apiKeys\":{\"a\":\"1\"}}");
-    const identity = try statBlobFile(io, home_dir);
+    const identity = try statBlobFile(gpa, io, home_dir);
 
     // A concurrent writer changes the file after our read.
     try writeBlobFile(gpa, io, home_dir, "{\"apiKeys\":{\"b\":\"2\"}}");
@@ -818,7 +903,7 @@ test "writeBlobFileChecked refuses a write that races a concurrent change" {
     try std.testing.expect(std.mem.indexOf(u8, loaded, "\"b\":\"2\"") != null);
 
     // A matching identity writes normally.
-    const fresh = try statBlobFile(io, home_dir);
+    const fresh = try statBlobFile(gpa, io, home_dir);
     try writeBlobFileChecked(gpa, io, home_dir, "{\"apiKeys\":{\"d\":\"4\"}}", fresh, true);
     const after = (try readBlobFile(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
     defer gpa.free(after);
@@ -1429,7 +1514,7 @@ test "writeBlobChecked and deleteBlobChecked refuse stale writes after concurren
 
     // Seed keychain blob and capture pre-read identity.
     try writeBlob(gpa, io, home_dir, "{\"apiKeys\":{\"a\":\"1\"}}");
-    const identity = try statBlobFile(io, home_dir);
+    const identity = try statBlobFile(gpa, io, home_dir);
 
     // Simulate a concurrent process updating the keychain entry.
     try writeBlob(gpa, io, home_dir, "{\"apiKeys\":{\"b\":\"2\"}}");
@@ -1450,9 +1535,131 @@ test "writeBlobChecked and deleteBlobChecked refuse stale writes after concurren
     try std.testing.expectEqualStrings("{\"apiKeys\":{\"b\":\"2\"}}", surviving);
 
     // Re-reading a fresh identity allows the write to succeed.
-    const fresh = try statBlobFile(io, home_dir);
+    const fresh = try statBlobFile(gpa, io, home_dir);
     try writeBlobChecked(gpa, io, home_dir, "{\"apiKeys\":{\"d\":\"4\"}}", fresh);
     const updated = (try readBlob(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
     defer gpa.free(updated);
     try std.testing.expectEqualStrings("{\"apiKeys\":{\"d\":\"4\"}}", updated);
+}
+
+test "writeBlobChecked and deleteBlobChecked return KeyringUnavailable on keyring read error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_abs = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_abs);
+    const home_dir = try std.fs.path.join(gpa, &.{ cwd_abs, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(home_dir);
+
+    const FailingLoadKeyring = struct {
+        gpa: std.mem.Allocator,
+        blob: ?[]u8 = null,
+        load_err: ?keyring.Error = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.blob) |b| self.gpa.free(b);
+            self.blob = null;
+        }
+
+        fn load(ctx: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) keyring.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.load_err) |err| return err;
+            const b = self.blob orelse return null;
+            return try alloc.dupe(u8, b);
+        }
+
+        fn save(ctx: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, secret: []const u8) keyring.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const copy = try self.gpa.dupe(u8, secret);
+            if (self.blob) |old| self.gpa.free(old);
+            self.blob = copy;
+        }
+
+        fn delete(ctx: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) keyring.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.blob) |old| {
+                self.gpa.free(old);
+                self.blob = null;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    var mock: FailingLoadKeyring = .{ .gpa = gpa };
+    defer mock.deinit();
+    keyring.mock_backend = .{
+        .ctx = &mock,
+        .loadFn = FailingLoadKeyring.load,
+        .saveFn = FailingLoadKeyring.save,
+        .deleteFn = FailingLoadKeyring.delete,
+    };
+    defer keyring.mock_backend = null;
+
+    // Seed keychain entry and capture pre-read identity.
+    try writeBlob(gpa, io, home_dir, "{\"apiKeys\":{\"a\":\"1\"}}");
+    const identity = try statBlobFile(gpa, io, home_dir);
+
+    // Transient read failure during CAS check must propagate KeyringUnavailable
+    // instead of treating the keychain as absent and raising AuthChangedOnDisk (#697).
+    mock.load_err = error.Backend;
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        writeBlobChecked(gpa, io, home_dir, "{\"apiKeys\":{\"b\":\"2\"}}", identity),
+    );
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        deleteBlobChecked(gpa, io, home_dir, identity),
+    );
+    // All read-modify-write mutators fail closed with KeyringUnavailable rather
+    // than silently clobbering unreadable keychain secrets.
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        saveProviderApiKey(gpa, io, home_dir, "c", "3"),
+    );
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        removeProviderApiKey(gpa, io, home_dir, "a"),
+    );
+    var creds: Credentials = .{
+        .access = try gpa.dupe(u8, "acc"),
+        .refresh = try gpa.dupe(u8, "ref"),
+        .account_id = try gpa.dupe(u8, "acct"),
+        .expires = 999,
+    };
+    defer creds.deinit(gpa);
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        saveCredentials(gpa, io, home_dir, creds),
+    );
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        removeCredentials(gpa, io, home_dir),
+    );
+    try std.testing.expectError(
+        error.KeyringUnavailable,
+        pruneOrphanKeys(gpa, io, home_dir, &.{"valid"}, null),
+    );
+
+    // Even when auth.json also exists on disk, a failing keychain fails closed.
+    try writeBlobFile(gpa, io, home_dir, "{\"apiKeys\":{\"disk\":\"1\"}}");
+    try std.testing.expectError(error.KeyringUnavailable, statBlobFile(gpa, io, home_dir));
+    try std.testing.expectError(error.KeyringUnavailable, saveProviderApiKey(gpa, io, home_dir, "c", "3"));
+
+    // OutOfMemory propagates directly rather than masking as KeyringUnavailable.
+    mock.load_err = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, statBlobFile(gpa, io, home_dir));
+    try std.testing.expectError(error.OutOfMemory, saveProviderApiKey(gpa, io, home_dir, "c", "3"));
+
+    // Once the keychain recovers, the original secret is intact and the write succeeds.
+    mock.load_err = null;
+    const surviving = (try readBlob(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(surviving);
+    try std.testing.expectEqualStrings("{\"apiKeys\":{\"a\":\"1\"}}", surviving);
+
+    try writeBlobChecked(gpa, io, home_dir, "{\"apiKeys\":{\"b\":\"2\"}}", try statBlobFile(gpa, io, home_dir));
+    const updated = (try readBlob(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(updated);
+    try std.testing.expectEqualStrings("{\"apiKeys\":{\"b\":\"2\"}}", updated);
 }

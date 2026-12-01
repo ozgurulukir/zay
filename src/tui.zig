@@ -1136,7 +1136,10 @@ pub const App = struct {
     pub fn reportConnectionError(self: *App, err: anyerror) !void {
         self.setMode(.normal);
         var buffer: [128]u8 = undefined;
-        const message = std.fmt.bufPrint(&buffer, "Could not connect to provider: {s}", .{@errorName(err)}) catch "Could not connect to provider.";
+        const message = switch (err) {
+            error.KeyringUnavailable => "System keychain is unavailable or locked; unlock it and retry (KeyringUnavailable).",
+            else => std.fmt.bufPrint(&buffer, "Could not connect to provider: {s}", .{@errorName(err)}) catch "Could not connect to provider.",
+        };
         _ = try self.thread.transcript.append(self.gpa, .agent, "agent", message);
     }
 
