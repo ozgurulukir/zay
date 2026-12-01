@@ -2426,6 +2426,7 @@ fn hasNonDefaultTui(tui: TuiSettings) bool {
     if (tui.fuzzy_highlight_style_is_set) return true;
     if (tui.split_mode_is_set) return true;
     if (tui.min_split_width_is_set) return true;
+    if (tui.max_content_width_is_set) return true;
     if (tui.highlight_focused_border_is_set) return true;
     if (tui.show_token_velocity_is_set) return true;
     if (tui.show_context_meter_is_set) return true;
@@ -2434,11 +2435,14 @@ fn hasNonDefaultTui(tui: TuiSettings) bool {
     if (tui.context_threshold_warn_is_set) return true;
     if (tui.context_threshold_alert_is_set) return true;
     if (tui.animations_is_set) return true;
+    if (tui.density_is_set) return true;
+    if (tui.show_turn_timestamps_is_set) return true;
     if (tui.theme_live_preview != default_tui.theme_live_preview) return true;
     if (tui.fuzzy_highlight != default_tui.fuzzy_highlight) return true;
     if (tui.fuzzy_highlight_style != default_tui.fuzzy_highlight_style) return true;
     if (tui.split_mode != default_tui.split_mode) return true;
     if (tui.min_split_width != default_tui.min_split_width) return true;
+    if (tui.max_content_width != default_tui.max_content_width) return true;
     if (tui.highlight_focused_border != default_tui.highlight_focused_border) return true;
     if (tui.show_token_velocity != default_tui.show_token_velocity) return true;
     if (tui.show_context_meter != default_tui.show_context_meter) return true;
@@ -2447,6 +2451,8 @@ fn hasNonDefaultTui(tui: TuiSettings) bool {
     if (tui.context_threshold_warn != default_tui.context_threshold_warn) return true;
     if (tui.context_threshold_alert != default_tui.context_threshold_alert) return true;
     if (tui.animations != default_tui.animations) return true;
+    if (tui.density != default_tui.density) return true;
+    if (tui.show_turn_timestamps != default_tui.show_turn_timestamps) return true;
     return false;
 }
 
@@ -6574,4 +6580,58 @@ test "applyConfigOverlay does not double-free owned fields on OOM" {
     try std.testing.expectEqualStrings("/themes/old", target.tui.custom_themes_dir.?);
     try std.testing.expectEqualStrings("latte", target.tui.light_theme.?);
     try std.testing.expectEqualStrings("mocha", target.tui.dark_theme.?);
+}
+
+test "serializeConfig preserves tui section when only density, maxContentWidth, or showTurnTimestamps is set" {
+    const gpa = std.testing.allocator;
+    var sink: std.ArrayList(Diagnostic) = .empty;
+    defer {
+        for (sink.items) |*d| d.deinit(gpa);
+        sink.deinit(gpa);
+    }
+
+    // Case 1: only density
+    {
+        var cfg = try parseFile(gpa, "<test>",
+            \\{ "tui": { "density": "compact" } }
+        , &sink);
+        defer cfg.deinit(gpa);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try serialize(gpa, &out.writer, cfg);
+        var reparsed = try parseFile(gpa, "<reparsed>", out.written(), &sink);
+        defer reparsed.deinit(gpa);
+        try std.testing.expectEqual(@as(@TypeOf(reparsed.tui.density), .compact), reparsed.tui.density);
+        try std.testing.expect(reparsed.tui.density_is_set);
+    }
+
+    // Case 2: only maxContentWidth
+    {
+        var cfg = try parseFile(gpa, "<test>",
+            \\{ "tui": { "maxContentWidth": 100 } }
+        , &sink);
+        defer cfg.deinit(gpa);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try serialize(gpa, &out.writer, cfg);
+        var reparsed = try parseFile(gpa, "<reparsed>", out.written(), &sink);
+        defer reparsed.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 100), reparsed.tui.max_content_width);
+        try std.testing.expect(reparsed.tui.max_content_width_is_set);
+    }
+
+    // Case 3: only showTurnTimestamps
+    {
+        var cfg = try parseFile(gpa, "<test>",
+            \\{ "tui": { "showTurnTimestamps": true } }
+        , &sink);
+        defer cfg.deinit(gpa);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try serialize(gpa, &out.writer, cfg);
+        var reparsed = try parseFile(gpa, "<reparsed>", out.written(), &sink);
+        defer reparsed.deinit(gpa);
+        try std.testing.expect(reparsed.tui.show_turn_timestamps);
+        try std.testing.expect(reparsed.tui.show_turn_timestamps_is_set);
+    }
 }

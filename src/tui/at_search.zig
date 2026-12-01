@@ -200,7 +200,7 @@ fn startDeferredFileSearch(app: *App) !bool {
 
     // If the backend is still indexing, transition open -> indexing so the
     // UI shows the indexing spinner.
-    if (search_mod.isIndexing()) {
+    if (search_mod.isIndexing(app.io)) {
         const kind = o.kind;
         const query = o.query;
         const results_list = o.results;
