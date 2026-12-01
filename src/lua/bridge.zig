@@ -52,6 +52,7 @@ pub const RealPathScratch = struct {
 /// Real path of `path` through `buf`, or null when it does not resolve.
 /// POSIX only — `std.c.realpath` has no Windows counterpart.
 fn realPathInto(path: []const u8, buf: *[std.fs.max_path_bytes]u8) error{OutOfMemory}!?[]const u8 {
+    if (@import("../os.zig").is_windows) return null;
     const path_z = try std.heap.page_allocator.dupeZ(u8, path);
     defer std.heap.page_allocator.free(path_z);
     const resolved = std.c.realpath(path_z.ptr, buf) orelse return null;
