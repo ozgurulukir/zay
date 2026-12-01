@@ -51,10 +51,22 @@ pub var forced_error: ?Error = null;
 /// a `defer` after use.
 pub var forced_save_error: ?Error = null;
 
+/// Test seam: optional in-memory mock backend for exercising keychain paths
+/// on platforms without a native keychain (e.g. Linux). Reset to null in a
+/// `defer` after use.
+pub const TestBackend = struct {
+    ctx: *anyopaque,
+    loadFn: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, service: []const u8, account: []const u8) Error!?[]u8,
+    saveFn: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, service: []const u8, account: []const u8, secret: []const u8) Error!void,
+    deleteFn: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, service: []const u8, account: []const u8) Error!bool,
+};
+pub var mock_backend: ?TestBackend = null;
+
 /// Read the secret for `service`/`account`. Returns gpa-owned bytes, or null
 /// when no such entry exists.
 pub fn load(gpa: std.mem.Allocator, service: []const u8, account: []const u8) Error!?[]u8 {
     if (forced_error) |err| return err;
+    if (mock_backend) |mock| return mock.loadFn(mock.ctx, gpa, service, account);
     return loadImpl(impl, gpa, service, account);
 }
 
@@ -62,12 +74,14 @@ pub fn load(gpa: std.mem.Allocator, service: []const u8, account: []const u8) Er
 pub fn save(gpa: std.mem.Allocator, service: []const u8, account: []const u8, secret: []const u8) Error!void {
     if (forced_error) |err| return err;
     if (forced_save_error) |err| return err;
+    if (mock_backend) |mock| return mock.saveFn(mock.ctx, gpa, service, account, secret);
     return saveImpl(impl, gpa, service, account, secret);
 }
 
 /// Remove the secret. Returns true when an entry was actually deleted.
 pub fn delete(gpa: std.mem.Allocator, service: []const u8, account: []const u8) Error!bool {
     if (forced_error) |err| return err;
+    if (mock_backend) |mock| return mock.deleteFn(mock.ctx, gpa, service, account);
     return deleteImpl(impl, gpa, service, account);
 }
 

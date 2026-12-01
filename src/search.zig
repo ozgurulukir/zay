@@ -553,7 +553,9 @@ pub fn cancelSearch(gpa: std.mem.Allocator, io: std.Io) void {
     }
 }
 
-pub fn isIndexing() bool {
+pub fn isIndexing(io: std.Io) bool {
+    backend.mutex.lockUncancelable(io);
+    defer backend.mutex.unlock(io);
     return backend.state == .loading;
 }
 

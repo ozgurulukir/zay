@@ -748,11 +748,18 @@ const TokenResponse = struct {
 };
 
 fn parseTokenResponse(gpa: std.mem.Allocator, io: std.Io, bytes: []const u8) !Credentials {
-    const parsed = std.json.parseFromSlice(TokenResponse, gpa, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(TokenResponse, gpa, bytes, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCredentials,
     };
-    defer parsed.deinit();
+    defer {
+        std.crypto.secureZero(u8, @constCast(parsed.value.access_token));
+        std.crypto.secureZero(u8, @constCast(parsed.value.refresh_token));
+        parsed.deinit();
+    }
     if (parsed.value.access_token.len == 0 or parsed.value.refresh_token.len == 0 or parsed.value.expires_in < 0) {
         return error.InvalidCredentials;
     }
