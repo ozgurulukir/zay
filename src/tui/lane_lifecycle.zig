@@ -17,6 +17,7 @@ const turn_lifecycle = @import("turn_lifecycle.zig");
 const lifecycle = @import("lifecycle.zig");
 const mode_lifecycle = @import("mode_lifecycle.zig");
 const queue_mod = @import("queue.zig");
+const job_mod = @import("job.zig");
 const runtime_mod = @import("../runtime.zig");
 const session_mod = @import("../session.zig");
 const vcs = @import("../vcs.zig");
@@ -173,17 +174,17 @@ fn laneStalled(lane: *const Thread, now_ms: i64) bool {
 /// and flags a worker silent past `worker_stall_ms` as stalled, so an
 /// orchestrator can tell busy from stuck instead of polling a "running" that
 /// means nothing. Owned; the caller frees it.
-fn laneStatus(app: *App, lane: *Thread) []u8 {
+fn laneStatus(app: *App, lane: *Thread) std.mem.Allocator.Error![]u8 {
     const now_ms = std.Io.Clock.now(.awake, app.io).toMilliseconds();
     const snapshot = LaneSnapshot.of(lane);
     switch (snapshot.phase) {
         .idle => {
-            return std.fmt.allocPrint(app.gpa, "idle — {d} tool calls; runtime={s} completion={s}", .{
+            return try std.fmt.allocPrint(app.gpa, "idle — {d} tool calls; runtime={s} completion={s}", .{
                 lane.turn_tool_calls, if (snapshot.runtime_attached) "attached" else "parked", @tagName(snapshot.completion),
-            }) catch unreachable;
+            });
         },
-        .cancelling => return app.gpa.dupe(u8, "cancelling — worker teardown pending") catch unreachable,
-        .finishing => return app.gpa.dupe(u8, "finishing — turn ended, worker teardown pending; await before resume") catch unreachable,
+        .cancelling => return try app.gpa.dupe(u8, "cancelling — worker teardown pending"),
+        .finishing => return try app.gpa.dupe(u8, "finishing — turn ended, worker teardown pending; await before resume"),
         .running => {},
     }
     // A worker blocked on a tool approval is waiting on the human, not stuck —
@@ -191,25 +192,25 @@ fn laneStatus(app: *App, lane: *Thread) []u8 {
     // signal instead of a fake "STALLED" after `worker_stall_ms`.
     if (lane.worker_context) |*worker| {
         if (worker.approval.pending(worker.io)) {
-            return app.gpa.dupe(u8, "running — waiting for approval (a tool needs your OK in that lane's pane)") catch unreachable;
+            return try app.gpa.dupe(u8, "running — waiting for approval (a tool needs your OK in that lane's pane)");
         }
     }
     if (lane.last_activity_ms == 0) {
-        return std.fmt.allocPrint(app.gpa, "running — {d} tool calls", .{lane.turn_tool_calls}) catch unreachable;
+        return try std.fmt.allocPrint(app.gpa, "running — {d} tool calls", .{lane.turn_tool_calls});
     }
     const silent_s: i64 = @max(0, @divTrunc(now_ms - lane.last_activity_ms, std.time.ms_per_s));
     if (now_ms - lane.last_activity_ms >= worker_stall_ms) {
-        return std.fmt.allocPrint(
+        return try std.fmt.allocPrint(
             app.gpa,
             "running — STALLED: {d} tool calls, no output for {d}s — `lane cancel` to stop",
             .{ lane.turn_tool_calls, silent_s },
-        ) catch unreachable;
+        );
     }
-    return std.fmt.allocPrint(
+    return try std.fmt.allocPrint(
         app.gpa,
         "running — {d} tool calls, last output {d}s ago",
         .{ lane.turn_tool_calls, silent_s },
-    ) catch unreachable;
+    );
 }
 
 const LaneResultMessage = struct {
@@ -413,6 +414,98 @@ fn driverWorkspace(app: *const App) ?[]const u8 {
     return agent.workspaceBorrow();
 }
 
+pub const ParkedLanesWorker = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo: []u8,
+
+    pub fn run(self: *ParkedLanesWorker) []vcs.WorktreeEntry {
+        const all = vcs.worktreeList(self.gpa, self.io, self.repo) catch return &.{};
+        defer vcs.freeWorktreeList(self.gpa, all);
+
+        var out: std.ArrayList(vcs.WorktreeEntry) = .empty;
+        // `run` returns a value slice, not an error union, so `errdefer` never
+        // fires here. This `defer` frees partial results on every early return
+        // and is a no-op after a successful `toOwnedSlice`, which empties `out`.
+        defer {
+            for (out.items) |*entry| entry.deinit(self.gpa);
+            out.deinit(self.gpa);
+        }
+        for (all) |entry| {
+            if (!std.mem.startsWith(u8, entry.branch, "zay/")) continue;
+            const path_dup = self.gpa.dupe(u8, entry.path) catch return &.{};
+            const branch_dup = self.gpa.dupe(u8, entry.branch) catch {
+                self.gpa.free(path_dup);
+                return &.{};
+            };
+            out.append(self.gpa, .{ .path = path_dup, .branch = branch_dup }) catch {
+                self.gpa.free(path_dup);
+                self.gpa.free(branch_dup);
+                return &.{};
+            };
+        }
+        return out.toOwnedSlice(self.gpa) catch &.{};
+    }
+};
+
+pub const ParkedLanesArm = struct {
+    job: job_mod.Job([]vcs.WorktreeEntry),
+    worker: *ParkedLanesWorker,
+};
+
+pub fn anyParkedLanesRefreshActive(app: *const App) bool {
+    return app.parked_lanes_job != null;
+}
+
+pub fn startParkedLanesRefresh(app: *App, repo: []const u8) void {
+    if (app.parked_lanes_job != null) return;
+    const worker = app.gpa.create(ParkedLanesWorker) catch return;
+    worker.* = .{
+        .gpa = app.gpa,
+        .io = app.io,
+        .repo = app.gpa.dupe(u8, repo) catch {
+            app.gpa.destroy(worker);
+            return;
+        },
+    };
+    app.parked_lanes_job = .{ .job = .{}, .worker = worker };
+    app.parked_lanes_job.?.job.spawn(app.io, worker, ParkedLanesWorker.run) catch {
+        app.parked_lanes_job = null;
+        app.gpa.free(worker.repo);
+        app.gpa.destroy(worker);
+    };
+}
+
+pub fn drainParkedLanesJob(app: *App) void {
+    const arm = &(app.parked_lanes_job orelse return);
+    if (!arm.job.isDone()) return;
+    const entries = arm.job.adopt(app.io);
+    const worker = arm.worker;
+    app.parked_lanes_job = null;
+    app.gpa.free(worker.repo);
+    app.gpa.destroy(worker);
+
+    if (app.parked_lanes_cache.len > 0) {
+        vcs.freeWorktreeList(app.gpa, app.parked_lanes_cache);
+    }
+    app.parked_lanes_cache = entries;
+}
+
+pub fn cancelParkedLanesJob(app: *App) void {
+    if (app.parked_lanes_job) |*arm| {
+        const entries = arm.job.cancel(app.io);
+        if (entries.len > 0) vcs.freeWorktreeList(app.gpa, entries);
+        const worker = arm.worker;
+        app.parked_lanes_job = null;
+        app.gpa.free(worker.repo);
+        app.gpa.destroy(worker);
+    }
+    if (app.parked_lanes_cache.len > 0) {
+        vcs.freeWorktreeList(app.gpa, app.parked_lanes_cache);
+        app.parked_lanes_cache = &.{};
+    }
+}
+
 fn listLanes(app: *App) ?Resp {
     const gpa = app.gpa;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -425,7 +518,7 @@ fn listLanes(app: *App) ?Resp {
     const active_idx = activeIndex(app);
     for (app.threads.slice(), 0..) |lane, i| {
         const title = lane.title orelse "";
-        const status = laneStatus(app, lane);
+        const status = laneStatus(app, lane) catch return failResp(gpa, "lane: out of memory\n", .{});
         defer app.gpa.free(status);
         const ws_marker: []const u8 = if (driver_ws) |ws| blk: {
             if (lanes_util.workingLaneOf(lane)) |wl| {
@@ -453,15 +546,20 @@ fn listLanes(app: *App) ?Resp {
     }
 
     if (app.repoRoot()) |repo| {
-        const parked = collectParkedLanes(app, repo) catch @as([]vcs.WorktreeEntry, &.{});
-        defer vcs.freeWorktreeList(app.gpa, parked);
-        if (parked.len > 0) {
+        drainParkedLanesJob(app);
+        startParkedLanesRefresh(app, repo);
+        var parked_count: usize = 0;
+        for (app.parked_lanes_cache) |p| {
+            if (!laneOpenAtPath(app, p.path)) parked_count += 1;
+        }
+        if (parked_count > 0) {
             out.writer.writeAll("parked lanes (on disk, not open):\n") catch return failResp(gpa, "lane: out of memory\n", .{});
-            for (parked) |p| {
+            for (app.parked_lanes_cache) |p| {
+                if (laneOpenAtPath(app, p.path)) continue;
                 out.writer.print("  {s} @ {s}\n", .{ p.branch, p.path }) catch return failResp(gpa, "lane: out of memory\n", .{});
             }
-            if (parked.len >= 3) {
-                out.writer.print("  (note: {d} parked lanes — merge or delete unneeded ones with /lanes)\n", .{parked.len}) catch return failResp(gpa, "lane: out of memory\n", .{});
+            if (parked_count >= 3) {
+                out.writer.print("  (note: {d} parked lanes — merge or delete unneeded ones with /lanes)\n", .{parked_count}) catch return failResp(gpa, "lane: out of memory\n", .{});
             }
         }
     }
@@ -519,7 +617,13 @@ fn pollOrStartWorktree(app: *App, repo: []const u8, req: *const lane_bridge.Requ
             else
                 false;
             if (owner_pending) return .pending;
-            cancelAsyncWorktreeJob(app);
+            // Never block the UI thread on `job.join()` while the vanished
+            // owner's worker is still running `git worktree add`; poll until it
+            // finishes, then roll back and start the new request's job.
+            if (!job.done.load(.acquire)) return .pending;
+            rollbackLaneWorktree(app, job.repo, job.dest, job.branch);
+            job.deinit();
+            app.async_worktree_job = null;
         } else {
             if (!job.done.load(.acquire)) return .pending;
             defer {
@@ -1122,6 +1226,11 @@ pub fn wakeIdleLane(app: *App, lane: *Thread, repo: []const u8, context: [][]u8,
     runtime.agent.lane_generation = lane.generation;
     lane.worker_context = .{ .io = app.io, .gpa = runtime.gpa };
     lane.id = runtime.session_writer.session.id;
+    // Reset per-task delivery state so re-tasking a rested spawned worker
+    // (via `lane spawn <id>`, `lane resume`, or `lane review`) delivers and
+    // parks the new task's completion instead of skipping it as already done.
+    lane.acknowledged = false;
+    lane.completion_delivered = false;
     lane.engine = .{ .live = .{
         .lane = .{ .working = working },
         .runtime = runtime,
@@ -1141,7 +1250,7 @@ fn readLaneOp(app: *App, req: *const lane_bridge.Request) ?Resp {
     const id = req.lane orelse return failResp(app.gpa, "lane: read needs a `lane` field — the hex id shown by `lane list`\n", .{});
     if (isPrimaryId(id)) return failResp(app.gpa, "lane: [0] is the primary driver lane — read is for inspecting worker lane transcripts.\n", .{});
     const target = resolveLane(app, id) orelse return failUnknownWorkerLane(app, id);
-    const status = laneStatus(app, target);
+    const status = laneStatus(app, target) catch return failResp(app.gpa, "lane: out of memory\n", .{});
     defer app.gpa.free(status);
     const report = laneResultReport(app, target, id, 8) catch return failResp(app.gpa, "lane: out of memory\n", .{});
     defer app.gpa.free(report);
@@ -1236,8 +1345,6 @@ fn reviewLaneOp(app: *App, req: *const lane_bridge.Request, requester_lane: ?*Th
         .source_session_id = source_session,
     };
     target.spawned_by_generation = spawner.generation;
-    target.acknowledged = false;
-    target.completion_delivered = false;
     session_mod.review_runs.setRunning(
         &manager.connection,
         run_id_slice,
@@ -3077,7 +3184,7 @@ test "laneStatus reports waiting-for-approval before stall" {
     lane.last_activity_ms = now_ms - worker_stall_ms - 1;
     lane.worker_context.?.approval.command = try gpa.dupe(u8, "rm -rf /scratch");
 
-    const status = laneStatus(&app, lane);
+    const status = try laneStatus(&app, lane);
     defer app.gpa.free(status);
     try std.testing.expect(std.mem.indexOf(u8, status, "waiting for approval") != null);
     try std.testing.expect(std.mem.indexOf(u8, status, "STALLED") == null);
@@ -3121,7 +3228,7 @@ test "lane terminal transition reports finishing consistently until parked" {
         try std.testing.expect(std.mem.indexOf(u8, await_result.text, "Final result:\nreview complete") != null);
         try std.testing.expect(lane.acknowledged);
     }
-    const status = laneStatus(&app, lane);
+    const status = try laneStatus(&app, lane);
     defer gpa.free(status);
     try std.testing.expect(std.mem.startsWith(u8, status, "finishing"));
 
@@ -3988,4 +4095,269 @@ test "parkFinishedWorker closes runtime-bound overlays on the focused lane" {
     parkFinishedWorker(&app, lane2);
     try std.testing.expectEqual(tui.App.Mode.model_picker, app.mode);
     try std.testing.expect(lane2.engine == .idle);
+}
+
+test "mergeLane refuses dirty or unverifiable destination without touching uncommitted changes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!vcs.isAvailable(gpa, io)) return error.SkipZigTest;
+    var fx = try GitFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const app = &fx.app;
+
+    var create_req = lane_bridge.Request{ .op = .create, .requester = &fx.runtime.agent };
+    defer create_req.deinit(gpa);
+    const create_resp = postAndService(io, app, &create_req);
+    defer app.gpa.free(create_resp.text);
+    try std.testing.expectEqual(@as(u8, 0), create_resp.code);
+
+    const src_lane = app.threads.slice()[1];
+    const src_working = lanes_util.workingLaneOf(src_lane).?;
+    const lane_file = try std.fs.path.join(gpa, &.{ src_working.path, "lane.txt" });
+    defer gpa.free(lane_file);
+    try writeAbs(io, lane_file, "committed work\n");
+    try gitOk(gpa, io, src_working.path, &.{ "add", "-A" });
+    try gitOk(gpa, io, src_working.path, &.{ "commit", "-qm", "lane work" });
+
+    const source: lanes_util.MergeSource = .{
+        .branch = src_working.branch,
+        .path = src_working.path,
+        .active_index = 1,
+    };
+
+    // 1. Dirty destination: returns DirtyDestinationLane and leaves uncommitted changes intact.
+    const dirty_path = try std.fs.path.join(gpa, &.{ fx.repo, "uncommitted.txt" });
+    defer gpa.free(dirty_path);
+    try writeAbs(io, dirty_path, "keep me\n");
+    defer std.Io.Dir.cwd().deleteFile(io, dirty_path) catch {};
+
+    try std.testing.expectError(error.DirtyDestinationLane, mergeLane(app, source, app.threads.slice()[0]));
+    try std.testing.expectEqual(@as(usize, 2), app.threads.len());
+    var buf: [64]u8 = undefined;
+    const content = try std.Io.Dir.cwd().readFile(io, dirty_path, &buf);
+    try std.testing.expectEqualStrings("keep me", std.mem.trim(u8, content, " \r\n"));
+
+    // 2. Unverifiable destination: non-existent directory returns DestinationUnverifiable.
+    const bad_dest = try addFakeWorkingLane(gpa, app, "missing-dest-dir");
+    try std.testing.expectError(error.DestinationUnverifiable, mergeLane(app, source, bad_dest));
+}
+
+test "closeActiveLane clears git_label_thread, clamps focused_worker_index, and collapses to tab mode" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    const w1 = try addFakeWorkingLane(gpa, &app, "worker1");
+    const w2 = try addFakeWorkingLane(gpa, &app, "worker2");
+    app.split_mode = .dual;
+    app.focused_worker_index = 2;
+    app.git_label_thread = w2;
+    app.thread = w2;
+
+    try closeActiveLane(&app);
+    try std.testing.expect(app.git_label_thread == null);
+    try std.testing.expectEqual(@as(usize, 1), app.focused_worker_index);
+    try std.testing.expectEqual(@as(@TypeOf(app.split_mode), .dual), app.split_mode);
+    try std.testing.expectEqual(w1, app.thread);
+
+    app.git_label_thread = w1;
+    app.thread = w1;
+    try closeActiveLane(&app);
+    try std.testing.expect(app.git_label_thread == null);
+    try std.testing.expectEqual(@as(usize, 1), app.focused_worker_index);
+    try std.testing.expectEqual(@as(@TypeOf(app.split_mode), .tab), app.split_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.threads.len());
+}
+
+test "re-tasking a rested spawned lane delivers the second completion and parks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!vcs.isAvailable(gpa, io)) return error.SkipZigTest;
+    var fx = try GitFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const app = &fx.app;
+    const spawner = app.threads.slice()[0];
+
+    // 1. Create a lane and wake it as a spawned worker for task 1.
+    var create_req = lane_bridge.Request{ .op = .create, .requester = &fx.runtime.agent };
+    defer create_req.deinit(gpa);
+    const create_resp = postAndService(io, app, &create_req);
+    defer app.gpa.free(create_resp.text);
+    try std.testing.expectEqual(@as(u8, 0), create_resp.code);
+
+    const worker = app.threads.slice()[1];
+    try wakeIdleLane(app, worker, fx.repo, &.{}, null);
+    worker.spawned_by_generation = spawner.generation;
+    _ = try worker.transcript.append(gpa, .user, "user", "task one");
+    _ = try worker.transcript.append(gpa, .agent, "agent", "first result");
+    worker.turn.state = .idle;
+
+    // 2. Deliver first completion — worker parks and completion_delivered becomes true.
+    try std.testing.expect(try deliverPendingLaneCompletions(app));
+    try std.testing.expect(worker.engine == .idle);
+    try std.testing.expect(worker.completion_delivered);
+    try std.testing.expect(spawner.transcript.containsText("first result"));
+    // Simulate a `lane read` acknowledging the first task before re-tasking.
+    worker.acknowledged = true;
+    // Keep the spawner idle for the second delivery.
+    spawner.turn.state = .idle;
+
+    // 3. Re-task the rested spawned worker via wakeIdleLane (shared by spawnLane
+    //    idle-reuse and resumeLaneOp).
+    try wakeIdleLane(app, worker, fx.repo, &.{}, null);
+    worker.spawned_by_generation = spawner.generation;
+    try std.testing.expect(!worker.acknowledged);
+    try std.testing.expect(!worker.completion_delivered);
+
+    // 4. Complete task 2 and assert the second completion is delivered and the lane parks.
+    _ = try worker.transcript.append(gpa, .user, "user", "task two");
+    _ = try worker.transcript.append(gpa, .agent, "agent", "second result");
+    worker.turn.state = .idle;
+
+    try std.testing.expect(try deliverPendingLaneCompletions(app));
+    try std.testing.expect(worker.engine == .idle);
+    try std.testing.expect(worker.completion_delivered);
+    try std.testing.expect(spawner.transcript.containsText("second result"));
+}
+
+test "laneStatus returns OutOfMemory instead of panicking under FailingAllocator" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const saved_gpa = app.gpa;
+    app.gpa = failing.allocator();
+    defer app.gpa = saved_gpa;
+
+    try std.testing.expectError(error.OutOfMemory, laneStatus(&app, app.threads.slice()[0]));
+}
+
+test "listLanes uses cached parked lanes without blocking on git worktree list" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!vcs.isAvailable(gpa, io)) return error.SkipZigTest;
+    var fx = try GitFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const app = &fx.app;
+
+    // Seed the cache directly; listLanes must surface it immediately and
+    // trigger an async refresh rather than blocking synchronously.
+    const cached = try gpa.alloc(vcs.WorktreeEntry, 1);
+    cached[0] = .{
+        .path = try gpa.dupe(u8, "/tmp/zay-cached-parked"),
+        .branch = try gpa.dupe(u8, "zay/cached01"),
+    };
+    app.parked_lanes_cache = cached;
+
+    const r = listLanes(app).?;
+    defer gpa.free(r.text);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "zay/cached01") != null);
+
+    cancelParkedLanesJob(app);
+}
+
+test "pollOrStartWorktree returns pending while vanished owner job is still running" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // Synthesize an in-flight WorktreeJob (done == false) whose owner is not
+    // in the bridge's pending queue.
+    var vanished_req = lane_bridge.Request{ .op = .spawn, .requester = undefined };
+    defer vanished_req.deinit(gpa);
+    const job = try gpa.create(WorktreeJob);
+    job.* = .{
+        .gpa = gpa,
+        .io = io,
+        .repo = try gpa.dupe(u8, "."),
+        .dest = try gpa.dupe(u8, "/tmp/zay-vanished"),
+        .branch = try gpa.dupe(u8, "zay/vanished"),
+        .owner_req = &vanished_req,
+        .thread = null,
+        .done = std.atomic.Value(bool).init(false),
+    };
+    app.async_worktree_job = job;
+    defer {
+        job.deinit();
+        app.async_worktree_job = null;
+    }
+
+    var req2 = lane_bridge.Request{ .op = .spawn, .requester = undefined };
+    defer req2.deinit(gpa);
+    const res = pollOrStartWorktree(&app, ".", &req2);
+    try std.testing.expect(res == .pending);
+    try std.testing.expectEqual(job, app.async_worktree_job.?);
+}
+
+test "closeActiveLane and abandonLane fail pending review_runs rows" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!vcs.isAvailable(gpa, io)) return error.SkipZigTest;
+    var fx = try GitFixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const app = &fx.app;
+
+    var manager = try session_mod.SessionManager.initDefault(gpa, io, fx.home_dir);
+    defer manager.deinit();
+
+    // 1. closeActiveLane fails pending review_run row.
+    const w1 = try addFakeWorkingLane(gpa, app, "revclose");
+    try session_mod.review_runs.create(gpa, &manager.connection, .{
+        .id = "abcdef000001",
+        .lane_id = "revclose",
+        .repo_key = fx.repo,
+        .worktree_path = lanes_util.workingLaneOf(w1).?.path,
+        .base_oid = "0000000000000000000000000000000000000001",
+        .head_oid = "0000000000000000000000000000000000000002",
+        .source_session_id = null,
+        .now_ms = 1,
+    });
+    w1.review_run = .{
+        .id = "abcdef000001".*,
+        .base_oid = try vcs.ObjectId.parse("0000000000000000000000000000000000000001"),
+        .head_oid = try vcs.ObjectId.parse("0000000000000000000000000000000000000002"),
+        .source_session_id = null,
+    };
+    app.thread = w1;
+    try closeActiveLane(app);
+
+    const close_json = (try session_mod.review_runs.readJson(gpa, &manager.connection, "abcdef000001")).?;
+    defer gpa.free(close_json);
+    try std.testing.expect(std.mem.indexOf(u8, close_json, "status=failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, close_json, "lane removed before delivery") != null);
+
+    // 2. abandonLane fails pending review_run row.
+    const w2 = try addFakeWorkingLane(gpa, app, "revaband");
+    try session_mod.review_runs.create(gpa, &manager.connection, .{
+        .id = "abcdef000002",
+        .lane_id = "revaband",
+        .repo_key = fx.repo,
+        .worktree_path = lanes_util.workingLaneOf(w2).?.path,
+        .base_oid = "0000000000000000000000000000000000000001",
+        .head_oid = "0000000000000000000000000000000000000002",
+        .source_session_id = null,
+        .now_ms = 1,
+    });
+    w2.review_run = .{
+        .id = "abcdef000002".*,
+        .base_oid = try vcs.ObjectId.parse("0000000000000000000000000000000000000001"),
+        .head_oid = try vcs.ObjectId.parse("0000000000000000000000000000000000000002"),
+        .source_session_id = null,
+    };
+    try abandonLane(app, 1);
+
+    const aband_json = (try session_mod.review_runs.readJson(gpa, &manager.connection, "abcdef000002")).?;
+    defer gpa.free(aband_json);
+    try std.testing.expect(std.mem.indexOf(u8, aband_json, "status=failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aband_json, "lane removed before delivery") != null);
 }

@@ -114,6 +114,7 @@ pub fn closeActiveLane(app: *App) !void {
     // remains.
     if (app.git_label_thread == lane) app.git_label_thread = null;
     app.thread = app.threads.slice()[index - 1];
+    merge_flow.failPendingReviewRun(app, lane, "lane removed before delivery");
     merge_flow.discardUndeliveredCompletion(app, lane);
     _ = app.threads.orderedRemove(index);
     lane.deinit(app.gpa);
