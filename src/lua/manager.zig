@@ -286,6 +286,15 @@ pub const PluginManager = struct {
     /// settings are read once at load time and are never re-evaluated on a
     /// mid-session config reload — restart the App to apply config changes.
     pub fn loadAll(self: *Self) !usize {
+        // Snapshot owned names under the mutation lock: emitting after
+        // `endMutation` runs plugin callbacks that may load/unload and mutate
+        // this map, which would invalidate a live iterator or free a borrowed
+        // name (#683).
+        var loaded_names: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (loaded_names.items) |name| self.allocator.free(name);
+            loaded_names.deinit(self.allocator);
+        }
         const loaded = blk: {
             try self.beginMutation();
             defer self.endMutation();
@@ -306,11 +315,15 @@ pub const PluginManager = struct {
 
             const count_loaded = self.plugins.count();
             log.debug("plugin.loadAll.done loaded={}", .{count_loaded});
+            var iter = self.plugins.iterator();
+            while (iter.next()) |entry| {
+                const name_dup = try self.allocator.dupe(u8, entry.value_ptr.*.manifest.name);
+                try loaded_names.append(self.allocator, name_dup);
+            }
             break :blk count_loaded;
         };
-        var iter = self.plugins.iterator();
-        while (iter.next()) |entry| {
-            self.emitEvent(.{ .plugin_loaded = .{ .name = entry.value_ptr.*.manifest.name } }, .{});
+        for (loaded_names.items) |name| {
+            self.emitEvent(.{ .plugin_loaded = .{ .name = name } }, .{});
         }
         return loaded;
     }
