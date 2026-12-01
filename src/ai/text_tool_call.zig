@@ -141,8 +141,11 @@ fn tryJsonVariant(gpa: std.mem.Allocator, body: []const u8, seq: *u64) !?ai.Tool
             try std.json.Stringify.value(args_val, .{}, &args_buf.writer);
         },
         .string => |s| {
-            // A bare string is unusual but tolerated — wrap as the tool's arg.
-            try args_buf.writer.writeAll(s);
+            // A bare string is unusual but tolerated — wrap as a JSON object so
+            // downstream ToolCall.arguments consumers always receive valid JSON.
+            try args_buf.writer.writeAll("{\"input\":");
+            try std.json.Stringify.value(s, .{}, &args_buf.writer);
+            try args_buf.writer.writeByte('}');
         },
         else => return null,
     }
@@ -559,4 +562,23 @@ test "stripToolCalls excises single and multiple tool call envelopes" {
     const stripped3 = try stripToolCalls(gpa, text3);
     defer gpa.free(stripped3);
     try std.testing.expectEqualStrings("No tags here", stripped3);
+}
+
+test "extractFromText JSON variant wraps bare-string arguments as valid JSON" {
+    const gpa = std.testing.allocator;
+    var seq: u64 = 0;
+    const text = "<tool_call>{\"name\":\"x\",\"arguments\":\"ls \\\"hi\\\"\"}</tool_call>";
+    const calls = try extractFromText(gpa, text, &seq);
+    defer {
+        for (calls) |*c| c.deinit(gpa);
+        gpa.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("x", calls[0].name);
+    try std.testing.expectEqualStrings("{\"input\":\"ls \\\"hi\\\"\"}", calls[0].arguments);
+
+    const reparsed = try std.json.parseFromSlice(std.json.Value, gpa, calls[0].arguments, .{});
+    defer reparsed.deinit();
+    try std.testing.expect(reparsed.value == .object);
+    try std.testing.expectEqualStrings("ls \"hi\"", reparsed.value.object.get("input").?.string);
 }
