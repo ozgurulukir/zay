@@ -30,8 +30,17 @@ const skill_ops = @import("skill_context_ops.zig");
 const text_recovery = @import("text_recovery.zig");
 const tool_batch = @import("tool_batch.zig");
 const message_ops = @import("message_ops.zig");
+const lua_mod = @import("../lua/root.zig");
 
 const Agent = agent_mod.Agent;
+
+fn pluginDispatchCtx(self: *Agent) lua_mod.execution.DispatchCtx {
+    return .{
+        .cwd = self.effectiveCwd(),
+        .cancel = self.cancel_requested,
+        .classifier_url = self.bash_classifier_url,
+    };
+}
 
 /// Injected when the provider severed the tool_call section (name+id arrived,
 /// arguments never streamed — intern-ai/internlm gateway truncation). The
@@ -112,6 +121,8 @@ pub fn run(self: *Agent, listener: anytype) !void {
     const L = Agent.Listener(Ctx);
     const l: L = listener;
     try l.emit(.turn_started);
+    if (self.plugin_manager) |manager| manager.emitEvent(.{ .turn_started = {} }, pluginDispatchCtx(self));
+    defer if (self.plugin_manager) |manager| manager.emitEvent(.{ .turn_ended = {} }, pluginDispatchCtx(self));
     var tool_calls_executed: u32 = 0;
     var iterations: u32 = 0;
     // One-shot guard: a single automatic length-cut continuation per run,
@@ -173,6 +184,7 @@ pub fn run(self: *Agent, listener: anytype) !void {
         // the scope-exit `stream_context.deinit()` AFTER
         // `tool_call_finished`, reordering the event queue.
         try stream_context.flushPending();
+        if (self.plugin_manager) |manager| manager.emitEvent(.{ .response_received = {} }, pluginDispatchCtx(self));
         // Hoisted before the ownership branch: `Turn.deinit` sets
         // `self.* = undefined`, and the no-wire-content branch (a
         // reasoning-only response cut before any prose) leaves the turn

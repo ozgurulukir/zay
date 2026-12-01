@@ -626,6 +626,22 @@ pub fn writeXmlEscaped(writer: *std.Io.Writer, value: []const u8) !void {
     }
 }
 
+/// Exact byte length that `writeXmlEscaped` emits for `value`.
+pub fn xmlEscapedLen(value: []const u8) usize {
+    var len: usize = 0;
+    for (value) |byte| {
+        len += switch (byte) {
+            '&' => "&amp;".len,
+            '<' => "&lt;".len,
+            '>' => "&gt;".len,
+            '"' => "&quot;".len,
+            '\'' => "&apos;".len,
+            else => 1,
+        };
+    }
+    return len;
+}
+
 // Shared sigil-token boundary/punctuation rules (see sigil_query.zig) so the
 // autocomplete scan and collectInvocations can never drift apart.
 const isBoundary = sigil_query.isBoundary;

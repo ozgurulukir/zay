@@ -286,34 +286,45 @@ pub const PluginManager = struct {
     /// settings are read once at load time and are never re-evaluated on a
     /// mid-session config reload — restart the App to apply config changes.
     pub fn loadAll(self: *Self) !usize {
-        try self.beginMutation();
-        defer self.endMutation();
-        if (self.initialized) return self.plugins.count();
-        self.initialized = true;
+        const loaded = blk: {
+            try self.beginMutation();
+            defer self.endMutation();
+            if (self.initialized) return self.plugins.count();
+            self.initialized = true;
 
-        log.debug("plugin.loadAll.start global_dir={s} project_dir={s}", .{ self.global_dir, self.project_dir });
+            log.debug("plugin.loadAll.start global_dir={s} project_dir={s}", .{ self.global_dir, self.project_dir });
 
-        // Load global plugins first
-        try self.loadFromDir(self.global_dir, false, .{});
+            // Load global plugins first
+            try self.loadFromDir(self.global_dir, false, .{});
 
-        // Load the legacy root first so the visible project root is the
-        // authoritative override during the migration window.
-        try self.loadFromDir(self.legacy_project_dir, false, .{});
+            // Load the legacy root first so the visible project root is the
+            // authoritative override during the migration window.
+            try self.loadFromDir(self.legacy_project_dir, false, .{});
 
-        // Load project plugins (override globals and legacy project plugins)
-        try self.loadFromDir(self.project_dir, false, .{});
+            // Load project plugins (override globals and legacy project plugins)
+            try self.loadFromDir(self.project_dir, false, .{});
 
-        const loaded = self.plugins.count();
-        log.debug("plugin.loadAll.done loaded={}", .{loaded});
+            const count_loaded = self.plugins.count();
+            log.debug("plugin.loadAll.done loaded={}", .{count_loaded});
+            break :blk count_loaded;
+        };
+        var iter = self.plugins.iterator();
+        while (iter.next()) |entry| {
+            self.emitEvent(.{ .plugin_loaded = .{ .name = entry.value_ptr.*.manifest.name } }, .{});
+        }
         return loaded;
     }
 
     /// Load a single plugin from a directory path.
     /// Returns the loaded plugin instance, or an error.
     pub fn loadOne(self: *Self, dir_path: []const u8, is_embedded: bool) !*PluginInstance {
-        try self.beginMutation();
-        defer self.endMutation();
-        return self.loadOneDuringMutation(dir_path, is_embedded);
+        const instance = blk: {
+            try self.beginMutation();
+            defer self.endMutation();
+            break :blk try self.loadOneDuringMutation(dir_path, is_embedded);
+        };
+        self.emitEvent(.{ .plugin_loaded = .{ .name = instance.manifest.name } }, .{});
+        return instance;
     }
 
     fn loadOneDuringMutation(self: *Self, dir_path: []const u8, is_embedded: bool) !*PluginInstance {
@@ -418,12 +429,20 @@ pub const PluginManager = struct {
 
     /// Unload a plugin by name.
     pub fn unload(self: *Self, name: []const u8) !void {
-        try self.beginMutation();
-        defer self.endMutation();
-        const entry = self.plugins.get(name) orelse return;
-        _ = self.plugins.remove(name);
-        entry.deinit(self.allocator);
-        self.allocator.destroy(entry);
+        const unloaded_name: ?[]const u8 = blk: {
+            try self.beginMutation();
+            defer self.endMutation();
+            const entry = self.plugins.get(name) orelse break :blk null;
+            const duped = self.allocator.dupe(u8, entry.manifest.name) catch null;
+            _ = self.plugins.remove(name);
+            entry.deinit(self.allocator);
+            self.allocator.destroy(entry);
+            break :blk duped;
+        };
+        if (unloaded_name) |n| {
+            defer self.allocator.free(n);
+            self.emitEvent(.{ .plugin_unloaded = .{ .name = n } }, .{});
+        }
     }
 
     /// Get a loaded plugin by name.
@@ -508,9 +527,12 @@ pub const PluginManager = struct {
         while (iter.next()) |entry| {
             const plugin = entry.value_ptr.*;
             if (!plugin.active or !events.subscribed(&plugin.event_subscriptions, event)) continue;
-            const min_budget_ms: u32 = @min(self.execution_policy.event_budget_ms, 50);
-            const remaining = @max(0, deadline - std.Io.Timestamp.now(self.io, .awake).nanoseconds);
-            const remaining_ms: u32 = @max(@as(u32, @intCast(@divFloor(remaining, std.time.ns_per_ms))), min_budget_ms);
+            const remaining_ns = deadline - std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+            if (remaining_ns <= 0) {
+                log.warn("plugin.event.budget_exhausted event={s}", .{event_name});
+                break;
+            }
+            const remaining_ms: u32 = @intCast(@divFloor(remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms));
             plugin.lockExecution(self.io, remaining_ms, ctx.cancel) catch |err| {
                 if (err == error.Canceled) return;
                 log.warn("plugin.event.skipped plugin={s} event={s} err={s}", .{ plugin.manifest.name, event_name, @errorName(err) });
@@ -522,8 +544,12 @@ pub const PluginManager = struct {
             const top = c.lua_gettop(plugin.state.handle);
             defer c.lua_settop(plugin.state.handle, top);
             sandbox.resetInstructionBudget(plugin.state.handle);
-            const execution_remaining = @max(0, deadline - std.Io.Timestamp.now(self.io, .awake).nanoseconds);
-            const exec_ms: u32 = @max(@as(u32, @intCast(@divFloor(execution_remaining, std.time.ns_per_ms))), min_budget_ms);
+            const execution_remaining_ns = deadline - std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+            if (execution_remaining_ns <= 0) {
+                log.warn("plugin.event.budget_exhausted plugin={s} event={s}", .{ plugin.manifest.name, event_name });
+                break;
+            }
+            const exec_ms: u32 = @intCast(@divFloor(execution_remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms));
             execution.capDeadline(plugin.state.handle, exec_ms);
             drainEventCallbacks(plugin.state.handle, plugin.manifest.name, event_name, event);
         }
@@ -1764,4 +1790,96 @@ test "a manifest that is not a regular file is skipped and a symlinked one is re
         defer gpa.free(linked_key);
         try testing.expect(manager.load_failures.contains(linked_key));
     }
+}
+
+test "plugin manager: loadOne and unload emit plugin_loaded and plugin_unloaded (#683)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const observer_dir = try std.fs.path.join(gpa, &.{ root, "observer" });
+    defer gpa.free(observer_dir);
+    try writeFixturePlugin(root, "observer",
+        \\local seen = {}
+        \\zay.on("plugin_loaded", function(data) seen[#seen + 1] = "loaded:" .. data.name end)
+        \\zay.on("plugin_unloaded", function(data) seen[#seen + 1] = "unloaded:" .. data.name end)
+        \\zay.register_tool({
+        \\  name = "events",
+        \\  description = "Return observed events",
+        \\  parameters = {},
+        \\  handler = function() return table.concat(seen, ",") end,
+        \\})
+    );
+
+    const target_dir = try std.fs.path.join(gpa, &.{ root, "target" });
+    defer gpa.free(target_dir);
+    try writeFixturePlugin(root, "target", "return true");
+
+    var manager = PluginManager.init(gpa, io, "", root);
+    defer manager.deinit();
+
+    _ = try manager.loadOne(observer_dir, false);
+    _ = try manager.loadOne(target_dir, false);
+    try manager.unload("target");
+
+    var result = try manager.callTool("observer", "events", "{}", .{});
+    defer result.deinit(gpa);
+    try testing.expectEqualStrings("loaded:observer,loaded:target,unloaded:target", result.text);
+}
+
+test "plugin manager: emitEvent skips remaining plugins once aggregate budget expires (#684)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    // Both plugins burn CPU until their deadline fires. With a 20ms aggregate
+    // budget, the first plugin consumes the budget and the second must be
+    // skipped rather than receiving an extra 50ms post-deadline floor.
+    const spin_lua =
+        \\local ran = 0
+        \\zay.on("turn_started", function()
+        \\  ran = ran + 1
+        \\  while true do end
+        \\end)
+        \\zay.register_tool({
+        \\  name = "ran",
+        \\  description = "Return run count",
+        \\  parameters = {},
+        \\  handler = function() return tostring(ran) end,
+        \\})
+    ;
+    try writeFixturePlugin(root, "p1", spin_lua);
+    try writeFixturePlugin(root, "p2", spin_lua);
+
+    var manager = PluginManager.init(gpa, io, "", root);
+    defer manager.deinit();
+    manager.execution_policy.event_budget_ms = 20;
+
+    const p1_dir = try std.fs.path.join(gpa, &.{ root, "p1" });
+    defer gpa.free(p1_dir);
+    const p2_dir = try std.fs.path.join(gpa, &.{ root, "p2" });
+    defer gpa.free(p2_dir);
+    _ = try manager.loadOne(p1_dir, false);
+    _ = try manager.loadOne(p2_dir, false);
+
+    manager.emitEvent(.{ .turn_started = {} }, .{});
+
+    var r1 = try manager.callTool("p1", "ran", "{}", .{});
+    defer r1.deinit(gpa);
+    var r2 = try manager.callTool("p2", "ran", "{}", .{});
+    defer r2.deinit(gpa);
+    const ran1 = try std.fmt.parseInt(u32, r1.text, 10);
+    const ran2 = try std.fmt.parseInt(u32, r2.text, 10);
+    // Exactly one plugin ran and exhausted the budget; the other was skipped.
+    try testing.expectEqual(@as(u32, 1), ran1 + ran2);
 }
