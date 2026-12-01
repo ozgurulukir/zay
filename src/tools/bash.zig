@@ -45,18 +45,29 @@ pub const Backend = struct {
     /// Reject `builtin`/`command`/`unset`/`enable`-prefixed `cd`/`pushd`/`popd`
     /// in contained workspaces: Bash resolves builtins directly when prefixed,
     /// and `unset -f` / `enable` attempt to remove or alter the guard (#418, #536).
-    /// The compare skips quotes and backslashes because bash strips them before
-    /// command lookup (#439).
+    /// The compare skips quotes, backslashes, and backslash-newline splices
+    /// because bash strips them before command lookup (#439, #677), and fails
+    /// closed on `$`-prefixed expansion forms (`$'builtin'`, `$v cd`).
     pub fn hasCdGuardBypass(command: []const u8) bool {
-        var seg_it = std.mem.tokenizeAny(u8, command, "\n;|&()");
+        var seg_it = SegmentIterator{ .source = command };
         while (seg_it.next()) |segment| {
-            var it = std.mem.tokenizeAny(u8, segment, " \t\r");
+            var it = WordIterator{ .source = segment };
             while (it.next()) |tok| {
-                const is_command = tokenUnescapedEquals(tok, "command");
-                const is_builtin = tokenUnescapedEquals(tok, "builtin");
-                const is_unset = tokenUnescapedEquals(tok, "unset");
-                const is_enable = tokenUnescapedEquals(tok, "enable");
-                if (!is_builtin and !is_command and !is_unset and !is_enable) continue;
+                const is_command = tokenMatchesKeyword(tok, "command");
+                const is_builtin = tokenMatchesKeyword(tok, "builtin");
+                const is_unset = tokenMatchesKeyword(tok, "unset");
+                const is_enable = tokenMatchesKeyword(tok, "enable");
+                if (!is_builtin and !is_command and !is_unset and !is_enable) {
+                    // Fail closed on variable/expansion indirection immediately
+                    // before cd/pushd/popd (e.g. `$v cd /etc`, `${v} cd /etc`) (#677).
+                    if (isDollarPrefixed(tok)) {
+                        var peek_it = it;
+                        if (peek_it.next()) |next_tok| {
+                            if (isCdTarget(next_tok)) return true;
+                        }
+                    }
+                    continue;
+                }
                 var next = it.next() orelse break;
                 if (is_command or is_unset or is_enable) {
                     while (next.len > 0 and next[0] == '-') {
@@ -66,22 +77,12 @@ pub const Backend = struct {
                 if (is_unset or is_enable) {
                     // Check all remaining words in this segment.
                     while (true) {
-                        if (tokenUnescapedEquals(next, "cd") or
-                            tokenUnescapedEquals(next, "pushd") or
-                            tokenUnescapedEquals(next, "popd"))
-                        {
-                            return true;
-                        }
+                        if (isCdTarget(next)) return true;
                         next = it.next() orelse break;
                     }
                     break;
                 }
-                if (tokenUnescapedEquals(next, "cd") or
-                    tokenUnescapedEquals(next, "pushd") or
-                    tokenUnescapedEquals(next, "popd"))
-                {
-                    return true;
-                }
+                if (isCdTarget(next)) return true;
             }
         }
         return false;
@@ -153,15 +154,132 @@ pub const Backend = struct {
     }
 };
 
-/// Compare a token against `target` while skipping bash quote and backslash
-/// characters: bash strips them before command lookup, so `'builtin'`,
-/// `"builtin"`, and `\builtin` all resolve to the same word (#439). Streaming
-/// and allocation-free, in the style of `bash_safety.unescapedStartsWith`
-/// (#419).
+/// Return the byte length of a bash line continuation (`\\\n` or `\\\r\n`) at
+/// `index`, or 0 if none starts there. Bash removes line continuations before
+/// tokenizing words or command separators (#677).
+fn lineContinuationLen(slice: []const u8, index: usize) usize {
+    if (index + 1 < slice.len and slice[index] == '\\' and slice[index + 1] == '\n') return 2;
+    if (index + 2 < slice.len and slice[index] == '\\' and slice[index + 1] == '\r' and slice[index + 2] == '\n') return 3;
+    return 0;
+}
+
+const SegmentIterator = struct {
+    source: []const u8,
+    index: usize = 0,
+
+    fn isDelimiter(c: u8) bool {
+        return switch (c) {
+            '\n', ';', '|', '&', '(', ')' => true,
+            else => false,
+        };
+    }
+
+    fn next(self: *SegmentIterator) ?[]const u8 {
+        while (self.index < self.source.len and isDelimiter(self.source[self.index])) {
+            self.index += 1;
+        }
+        if (self.index >= self.source.len) return null;
+        const start = self.index;
+        while (self.index < self.source.len) {
+            const cont = lineContinuationLen(self.source, self.index);
+            if (cont > 0) {
+                self.index += cont;
+                continue;
+            }
+            if (isDelimiter(self.source[self.index])) break;
+            self.index += 1;
+        }
+        return self.source[start..self.index];
+    }
+};
+
+const WordIterator = struct {
+    source: []const u8,
+    index: usize = 0,
+
+    fn isDelimiter(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r';
+    }
+
+    fn next(self: *WordIterator) ?[]const u8 {
+        while (self.index < self.source.len and isDelimiter(self.source[self.index])) {
+            self.index += 1;
+        }
+        if (self.index >= self.source.len) return null;
+        const start = self.index;
+        while (self.index < self.source.len) {
+            const cont = lineContinuationLen(self.source, self.index);
+            if (cont > 0) {
+                self.index += cont;
+                continue;
+            }
+            if (isDelimiter(self.source[self.index])) break;
+            self.index += 1;
+        }
+        return self.source[start..self.index];
+    }
+};
+
+/// True when `token` begins with `$` (allowing leading line continuations or
+/// double quotes, as in `$v`, `${v}`, `"$v"`, `$'builtin'`). Single-quoted
+/// `'$v'` is not expanded by bash and returns false.
+fn isDollarPrefixed(token: []const u8) bool {
+    var i: usize = 0;
+    while (i < token.len) {
+        const cont = lineContinuationLen(token, i);
+        if (cont > 0) {
+            i += cont;
+            continue;
+        }
+        if (token[i] == '"') {
+            i += 1;
+            continue;
+        }
+        return token[i] == '$';
+    }
+    return false;
+}
+
+/// Compare a token against `target`, matching both quote/backslash-stripped
+/// forms (`'builtin'`, `\builtin`, `bui\\\nltin`) and `$`-prefixed quoting
+/// forms (`$'builtin'`, `$"builtin"`) (#439, #677).
+fn tokenMatchesKeyword(token: []const u8, target: []const u8) bool {
+    if (tokenUnescapedEquals(token, target)) return true;
+    var i: usize = 0;
+    while (i < token.len) {
+        const cont = lineContinuationLen(token, i);
+        if (cont > 0) {
+            i += cont;
+            continue;
+        }
+        break;
+    }
+    if (i < token.len and token[i] == '$') {
+        return tokenUnescapedEquals(token[i + 1 ..], target);
+    }
+    return false;
+}
+
+fn isCdTarget(token: []const u8) bool {
+    return tokenMatchesKeyword(token, "cd") or
+        tokenMatchesKeyword(token, "pushd") or
+        tokenMatchesKeyword(token, "popd");
+}
+
+/// Compare a token against `target` while skipping bash quote, backslash, and
+/// line-continuation sequences: bash strips them before command lookup, so
+/// `'builtin'`, `"builtin"`, `\builtin`, and `bui\\\nltin` all resolve to the
+/// same word (#439, #677). Streaming and allocation-free, in the style of
+/// `bash_safety.unescapedStartsWith` (#419).
 fn tokenUnescapedEquals(token: []const u8, target: []const u8) bool {
     var token_index: usize = 0;
     var target_index: usize = 0;
     while (token_index < token.len) {
+        const cont = lineContinuationLen(token, token_index);
+        if (cont > 0) {
+            token_index += cont;
+            continue;
+        }
         switch (token[token_index]) {
             '\'', '"', '\\' => {
                 token_index += 1;
@@ -652,6 +770,44 @@ test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {
         "",
         "ls 'builtin' /tmp",
         "unset FOO; echo cd",
+    };
+    for (allowed) |command| {
+        try std.testing.expect(!Backend.hasCdGuardBypass(command));
+    }
+}
+
+test "hasCdGuardBypass flags expansion-capable and line-continued spellings (#677)" {
+    const flagged = [_][]const u8{
+        // ANSI-C and locale quoting
+        "$'builtin' cd /etc",
+        "$\"builtin\" cd /etc",
+        "$'command' -p cd /etc",
+        "$'unset' -f cd",
+        "$'enable' -n cd",
+        "builtin $'cd' /etc",
+        // Variable indirection immediately before cd/pushd/popd
+        "v=builtin; $v cd /etc",
+        "v=builtin; ${v} cd /etc",
+        "v=builtin; \"$v\" cd /etc",
+        "$v pushd /etc",
+        "${v} popd",
+        // Line continuation splices (LF and CRLF)
+        "bui\\\nltin cd /etc",
+        "bui\\\r\nltin cd /etc",
+        "com\\\nmand -p cd /etc",
+        "builtin \\\ncd /etc",
+    };
+    for (flagged) |command| {
+        try std.testing.expect(Backend.hasCdGuardBypass(command));
+    }
+
+    const allowed = [_][]const u8{
+        "echo $HOME",
+        "cd $DIR",
+        "VAR=$foo cd /tmp",
+        "echo $v ls",
+        "printf '%s\\n' '$v' cd",
+        "echo \\\nhello",
     };
     for (allowed) |command| {
         try std.testing.expect(!Backend.hasCdGuardBypass(command));

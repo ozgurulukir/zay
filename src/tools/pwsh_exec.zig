@@ -160,6 +160,9 @@ fn writeScriptTemp(gpa: std.mem.Allocator, io: std.Io, script: []const u8) ![]u8
         .exclusive = true,
         .permissions = if (comptime os.is_windows) .default_file else std.Io.File.Permissions.fromMode(0o600),
     });
+    // Remove the file if writing fails; declared before `defer file.close(io)`
+    // so LIFO order closes the handle before unlinking (required on Windows) (#678).
+    errdefer std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
     defer file.close(io);
     // Prefix UTF-8 BOM (\xEF\xBB\xBF) so Windows PowerShell 5.1 interprets the
     // script as UTF-8 rather than ANSI/Windows-1252, while PowerShell 7+ handles it seamlessly.
