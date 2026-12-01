@@ -254,7 +254,7 @@ fn writeBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
     // Guard the keychain path too: a file changed since we read it means the
     // in-memory view is stale, so saving those bytes (and then removing that
     // file) would clobber the concurrent writer (#652).
-    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity);
+    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity, true);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     keyring.save(gpa, keyring_service, account, bytes) catch |err| {
@@ -273,7 +273,10 @@ fn writeBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
             break :blk false;
         };
         return if (expected) |identity|
-            writeBlobFileChecked(gpa, io, home_dir, bytes, identity)
+            // The keychain entry was just removed by the delete above, so the
+            // keyring portion of the identity is self-inflicted; re-check only
+            // the file to avoid a spurious AuthChangedOnDisk (#673).
+            writeBlobFileChecked(gpa, io, home_dir, bytes, identity, false)
         else
             writeBlobFile(gpa, io, home_dir, bytes);
     };
@@ -301,7 +304,7 @@ fn deleteBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, expe
     // concurrent save that replaced the credentials (keychain updated, file
     // removed) would lose its fresh keychain entry and only then report
     // AuthChangedOnDisk (#652).
-    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity);
+    if (expected) |identity| try ensureBlobFileUnchanged(io, home_dir, identity, true);
     var account_buf: [20]u8 = undefined;
     const account = keyringAccount(home_dir, &account_buf);
     _ = keyring.delete(gpa, keyring_service, account) catch |err| {
@@ -678,21 +681,25 @@ fn writeBlobFile(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
 /// A mismatch means a concurrent writer changed the blob between our read and
 /// this write; refuse (the caller surfaces `error.AuthChangedOnDisk`) instead
 /// of silently clobbering the other writer's keys/tokens (#652).
-fn ensureBlobFileUnchanged(io: std.Io, home_dir: []const u8, expected: BlobIdentity) !void {
+fn ensureBlobFileUnchanged(io: std.Io, home_dir: []const u8, expected: BlobIdentity, check_keyring: bool) !void {
     const current = try statBlobFile(io, home_dir);
+    // The keyring portion is comparable only when the caller did not itself
+    // mutate the keychain: the file-fallback path deletes a stale entry first,
+    // so a keyring difference there is self-inflicted, not a concurrent write.
+    const keyring_changed = check_keyring and (current.keyring_present != expected.keyring_present or
+        current.keyring_len != expected.keyring_len or
+        current.keyring_hash != expected.keyring_hash);
     if (current.mtime_ns != expected.mtime_ns or
         current.size != expected.size or
         current.content_hash != expected.content_hash or
-        current.keyring_present != expected.keyring_present or
-        current.keyring_len != expected.keyring_len or
-        current.keyring_hash != expected.keyring_hash)
+        keyring_changed)
     {
         return error.AuthChangedOnDisk;
     }
 }
 
-fn writeBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: BlobIdentity) !void {
-    try ensureBlobFileUnchanged(io, home_dir, expected);
+fn writeBlobFileChecked(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes: []const u8, expected: BlobIdentity, check_keyring: bool) !void {
+    try ensureBlobFileUnchanged(io, home_dir, expected, check_keyring);
     return writeBlobFile(gpa, io, home_dir, bytes);
 }
 
@@ -803,7 +810,7 @@ test "writeBlobFileChecked refuses a write that races a concurrent change" {
     try writeBlobFile(gpa, io, home_dir, "{\"apiKeys\":{\"b\":\"2\"}}");
 
     // Our stale write must be refused, not clobber the concurrent change (#652).
-    try std.testing.expectError(error.AuthChangedOnDisk, writeBlobFileChecked(gpa, io, home_dir, "{\"apiKeys\":{\"c\":\"3\"}}", identity));
+    try std.testing.expectError(error.AuthChangedOnDisk, writeBlobFileChecked(gpa, io, home_dir, "{\"apiKeys\":{\"c\":\"3\"}}", identity, true));
 
     // The concurrent writer's value survives.
     const loaded = (try readBlobFile(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
@@ -812,7 +819,7 @@ test "writeBlobFileChecked refuses a write that races a concurrent change" {
 
     // A matching identity writes normally.
     const fresh = try statBlobFile(io, home_dir);
-    try writeBlobFileChecked(gpa, io, home_dir, "{\"apiKeys\":{\"d\":\"4\"}}", fresh);
+    try writeBlobFileChecked(gpa, io, home_dir, "{\"apiKeys\":{\"d\":\"4\"}}", fresh, true);
     const after = (try readBlobFile(gpa, io, home_dir)) orelse return error.TestUnexpectedResult;
     defer gpa.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "\"d\":\"4\"") != null);
