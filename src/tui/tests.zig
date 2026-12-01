@@ -4730,12 +4730,8 @@ test "drawRoot composites toast over diff_viewer (#570)" {
     app.setMode(.diff_viewer);
     const toast_mod = @import("toast.zig");
     toast_mod.global.init(io);
-    toast_mod.global.count = 0;
-    toast_mod.global.head = 0;
-    defer {
-        toast_mod.global.count = 0;
-        toast_mod.global.head = 0;
-    }
+    toast_mod.global.clear();
+    defer toast_mod.global.clear();
     toast_mod.global.push(.info, "Diff toast visible");
 
     var arena = std.heap.ArenaAllocator.init(gpa);

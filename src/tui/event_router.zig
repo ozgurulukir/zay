@@ -1480,8 +1480,7 @@ test "expired pending quit is cleared on the next tick" {
 
     // Start from a completely idle tick state so we prove arming pending quit
     // schedules the tick needed to expire it.
-    toast.global.count = 0;
-    toast.global.head = 0;
+    toast.global.clear();
     app.git_label_thread = app.thread;
     app.git_label_dirty = false;
     app.frame_geometry.blackhole_visible = false;
@@ -1621,8 +1620,7 @@ test "decideShouldTick stays active for confirmed quit on an idle screen" {
     defer app.deinit();
     app.bindInputCallbacks();
 
-    toast.global.count = 0;
-    toast.global.head = 0;
+    toast.global.clear();
     app.git_label_thread = app.thread;
     app.git_label_dirty = false;
     app.frame_geometry.blackhole_visible = false;

@@ -421,7 +421,7 @@ pub fn saveSettings(app: *App) !bool {
     };
 
     // Apply the toast toggle live to the global bus and layout globals live.
-    if (state.pending_toast_enabled) |v| toast.global.enabled = v;
+    if (state.pending_toast_enabled) |v| toast.global.setEnabled(v);
     syncLiveTranscriptMetrics(
         app,
         app.cached_config.tui.max_content_width,

@@ -268,7 +268,7 @@ pub fn handleTick(root: *RootWidget, ctx: *vxfw.EventContext) !void {
         else
             null;
     }
-    visible_change = try drainToasts() or visible_change;
+    visible_change = try expireToasts() or visible_change;
     visible_change = try drainModelsAndMcp(root) or visible_change;
     visible_change = try drainDiffAndCompactions(root) or visible_change;
     visible_change = try drainBackgroundAndLanes(root) or visible_change;
@@ -368,8 +368,8 @@ fn drainAtSearch(root: *RootWidget) !bool {
     return at_search_mod.drainAtSearch(root.app);
 }
 
-/// Drain the toast bus (UI thread only). Returns true if any toast expired or remains visible.
-fn drainToasts() !bool {
+/// Expire toasts on the UI thread. Returns true if any toast expired or remains visible.
+fn expireToasts() !bool {
     return toast.global.expire();
 }
 
@@ -1072,8 +1072,7 @@ test "idle key event does not arm loading_tick_active (#566)" {
     defer app.deinit();
 
     // Ensure blackhole_visible, initial git label refresh, and stale global toasts do not keep decideShouldTick true.
-    toast.global.count = 0;
-    toast.global.head = 0;
+    toast.global.clear();
     app.git_label_dirty = false;
     app.frame_geometry.blackhole_visible = false;
     app.metrics.loading_tick_active = false;

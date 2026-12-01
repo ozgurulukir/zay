@@ -4,7 +4,8 @@
 //! the logger:
 //!   - `ToastBus` — a thread-safe, allocation-free ring buffer of toast items.
 //!     Any thread (logger, MCP, lane, background jobs, future subsystems) can
-//!     `push` to it; the UI thread drains it each tick.
+//!     `push` to it; the UI thread expires it each tick and snapshots it at
+//!     draw time.
 //!   - `Widget` — renders the bus's current toasts as a top-right overlay.
 //!     Passive: no focus, no key capture.
 //!
@@ -62,13 +63,15 @@ pub const default_max_visible: u8 = 3;
 /// screen.
 pub const max_wrap_rows: u16 = 4;
 
-/// Thread-safe ring buffer of toasts. UI thread drains; any thread pushes.
+/// Thread-safe ring buffer of toasts. UI thread expires/snapshots; any thread
+/// pushes. Mutate state through the locked methods (`push`, `expire`,
+/// `snapshot`, `setEnabled`, `clear`, …), never by writing fields directly.
 pub const ToastBus = struct {
     mutex: std.Io.Mutex = .init,
     io: std.Io = undefined,
-    /// True once `init` has run. Guards the mutex/io against use before init
-    /// (e.g. tests that call `handleTick` without initializing the global bus).
-    initialized: bool = false,
+    /// True once `init` has run. Atomic so a worker that races startup either
+    /// sees `io` published (release/acquire) or skips the mutex entirely.
+    initialized: std.atomic.Value(bool) = .init(false),
     items: [max_items]Item = undefined,
     head: u8 = 0,
     count: u8 = 0,
@@ -78,16 +81,24 @@ pub const ToastBus = struct {
 
     pub fn init(self: *ToastBus, io: std.Io) void {
         self.io = io;
-        self.initialized = true;
+        self.initialized.store(true, .release);
+    }
+
+    /// Before `init`, mutators write fields directly: `push`/`expire`/`snapshot`
+    /// cannot observe the bus until `initialized` is published, so there is no
+    /// concurrent reader to race. After init, all mutations take the mutex.
+    fn isInitialized(self: *const ToastBus) bool {
+        return self.initialized.load(.acquire);
     }
 
     /// Push a toast. Truncates `msg` to `msg_capacity` bytes. When the ring is
     /// full, the oldest toast is overwritten (drop-oldest — matches "show the
     /// latest"). Safe to call from any thread.
     pub fn push(self: *ToastBus, level: Level, msg: []const u8) void {
-        if (!self.enabled or !self.initialized) return;
+        if (!self.isInitialized()) return;
         self.mutex.lock(self.io) catch return;
         defer self.mutex.unlock(self.io);
+        if (!self.enabled) return;
 
         const now_ms = std.Io.Clock.now(.awake, self.io).toMilliseconds();
         const tail = (self.head + self.count) % max_items;
@@ -109,7 +120,7 @@ pub const ToastBus = struct {
     /// UI thread (tick): drop expired items from the ring buffer. Returns true
     /// if any item was expired or any active toast remains visible.
     pub fn expire(self: *ToastBus) bool {
-        if (!self.initialized) return false;
+        if (!self.isInitialized()) return false;
         self.mutex.lock(self.io) catch return false;
         defer self.mutex.unlock(self.io);
 
@@ -130,7 +141,7 @@ pub const ToastBus = struct {
     /// UI thread (draw): read-only snapshot of the newest `max_visible` toasts
     /// into `out` (oldest-to-newest) without mutating the ring buffer.
     pub fn snapshot(self: *ToastBus, out: []Item) usize {
-        if (!self.initialized) return 0;
+        if (!self.isInitialized()) return 0;
         self.mutex.lock(self.io) catch return 0;
         defer self.mutex.unlock(self.io);
 
@@ -146,26 +157,67 @@ pub const ToastBus = struct {
         return n;
     }
 
-    /// UI thread: collect the newest `max_visible` non-expired toasts into
-    /// `out` (oldest-to-newest among the visible set), dropping expired ones.
-    /// Returns the number written. `out` must have room for `max_visible`.
-    pub fn drain(self: *ToastBus, out: []Item) usize {
-        _ = self.expire();
-        return self.snapshot(out);
-    }
-
-    /// Clear the current toasts (e.g. Esc-to-dismiss).
-    pub fn dismiss(self: *ToastBus) void {
-        if (!self.initialized) return;
+    /// Clear the current toasts and reset the ring (e.g. Esc-to-dismiss or a
+    /// test reset). Locked so callers never write `count`/`head` directly.
+    pub fn clear(self: *ToastBus) void {
+        if (!self.isInitialized()) {
+            self.count = 0;
+            self.head = 0;
+            return;
+        }
         self.mutex.lock(self.io) catch return;
         defer self.mutex.unlock(self.io);
         self.count = 0;
+        self.head = 0;
     }
 
-    /// True when there is at least one toast to show. Lock-free read is fine
-    /// for a visibility hint (a stale value only delays/advances a frame).
-    pub fn hasToasts(self: *const ToastBus) bool {
-        return self.enabled and self.initialized and self.count > 0;
+    /// Alias for `clear`, kept for the Esc-to-dismiss call site.
+    pub fn dismiss(self: *ToastBus) void {
+        self.clear();
+    }
+
+    /// Enable or disable toast collection. Locked so it cannot race a worker
+    /// `push` or the UI's `hasToasts`.
+    pub fn setEnabled(self: *ToastBus, enabled: bool) void {
+        if (!self.isInitialized()) {
+            self.enabled = enabled;
+            return;
+        }
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+        self.enabled = enabled;
+    }
+
+    /// Update the auto-dismiss duration for future pushes.
+    pub fn setDurationMs(self: *ToastBus, ms: u32) void {
+        if (!self.isInitialized()) {
+            self.duration_ms = ms;
+            return;
+        }
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+        self.duration_ms = ms;
+    }
+
+    /// Update how many toasts `snapshot` returns (clamped to ring capacity).
+    pub fn setMaxVisible(self: *ToastBus, n: u8) void {
+        const visible = @min(n, max_items);
+        if (!self.isInitialized()) {
+            self.max_visible = visible;
+            return;
+        }
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+        self.max_visible = visible;
+    }
+
+    /// True when there is at least one toast to show. Locked so the read
+    /// cannot race a worker's `push` or the UI's `setEnabled`/`clear`.
+    pub fn hasToasts(self: *ToastBus) bool {
+        if (!self.isInitialized()) return false;
+        self.mutex.lock(self.io) catch return false;
+        defer self.mutex.unlock(self.io);
+        return self.enabled and self.count > 0;
     }
 };
 
@@ -196,7 +248,10 @@ pub const Widget = struct {
         // single line. Stack them top-right, newest at the top.
         const box_width: u16 = @min(width, 60);
         const content_width: u16 = box_width -| 2;
-        const visible = @min(n, self.bus.max_visible);
+        // `snapshot` already applied `max_visible`, so `n` is what to draw.
+        const visible = n;
+        const dismiss_hint = " Esc ";
+        const show_hint = box_width >= 9;
 
         // Compute each toast's wrapped row count so the total surface height
         // matches what we draw (no clipping, no wasted rows).
@@ -207,6 +262,9 @@ pub const Widget = struct {
             heights[i] = rows;
             total_height +|= 2 + rows;
         }
+        // The dismiss hint gets its own row below the stack so it never paints
+        // over a border or a wrapped message row.
+        if (show_hint) total_height +|= 1;
 
         if (box_width < 2 or total_height == 0) return vxfw.Surface.empty(self.widget());
 
@@ -264,13 +322,14 @@ pub const Widget = struct {
             while (c < box_width - 1) : (c += 1) {
                 surface.writeCell(c, bottom_row, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
             }
-            // Show subtle Esc dismiss hint on the newest (bottom-most) toast.
-            if (i + 1 == visible and box_width >= 9) {
-                const dismiss_hint = " Esc ";
-                const hint_col: u16 = box_width - 2 - @as(u16, @intCast(dismiss_hint.len));
+            // Subtle Esc dismiss hint on its own row below the newest toast so
+            // it never overwrites the bottom border or a wrapped message row.
+            if (show_hint and i + 1 == visible) {
+                const hint_row = row + 2 + rows;
+                const hint_col: u16 = box_width - @as(u16, @intCast(dismiss_hint.len));
                 const hint_style: vaxis.Style = .{ .fg = style.fg, .bg = p.background.bg, .dim = true };
                 for (dismiss_hint, 0..) |_, hi| {
-                    surface.writeCell(hint_col + @as(u16, @intCast(hi)), bottom_row, .{
+                    surface.writeCell(hint_col + @as(u16, @intCast(hi)), hint_row, .{
                         .char = .{ .grapheme = dismiss_hint[hi .. hi + 1], .width = 1 },
                         .style = hint_style,
                     });
@@ -327,19 +386,22 @@ fn drawWrapped(surface: *vxfw.Surface, text: []const u8, style: vaxis.Style, ctx
                 const has_more_in_line = next_start < line.len;
                 const has_more_lines = line_end < text.len;
                 const is_last_allowed_row = (r + 1 >= row + max_wrap_rows);
-                var col: u16 = 1;
+                var used: u16 = 0;
                 var iter = ctx.graphemeIterator(line[start..end]);
                 while (iter.next()) |grapheme| {
                     const bytes = grapheme.bytes(line[start..end]);
-                    const w: u16 = @intCast(ctx.stringWidth(bytes));
+                    const w: u16 = text_fit.measure(bytes);
                     if (w == 0) continue;
-                    if (col + w > surface.size.width -| 1) break;
-                    surface.writeCell(col, r, .{
+                    // Same bound as `text_fit.wrappedLineEnd` (which chose
+                    // `end`): count cells from 0 so the drawn rows always
+                    // match `wrappedRows`.
+                    if (used +| w > width) break;
+                    surface.writeCell(1 + used, r, .{
                         .char = .{ .grapheme = bytes, .width = @intCast(w) },
                         .style = style,
                     });
-                    col += w;
-                    last_row_col = col;
+                    used += w;
+                    last_row_col = 1 + used;
                 }
                 if (is_last_allowed_row and (has_more_in_line or has_more_lines)) {
                     truncated = true;
@@ -376,14 +438,20 @@ fn drawWrapped(surface: *vxfw.Surface, text: []const u8, style: vaxis.Style, ctx
 // Tests
 // ---------------------------------------------------------------------------
 
-test "push and drain round-trip" {
+/// Test-only helper matching the UI cadence: expire on tick, snapshot on draw.
+fn expireThenSnapshot(bus: *ToastBus, out: []Item) usize {
+    _ = bus.expire();
+    return bus.snapshot(out);
+}
+
+test "push and snapshot round-trip" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
     bus.push(.info, "hello");
     bus.push(.warn, "world");
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualStrings("hello", out[0].message());
     try std.testing.expectEqualStrings("world", out[1].message());
@@ -396,7 +464,7 @@ test "push truncates oversized message" {
     bus.push(.err, long);
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqual(@as(u16, msg_capacity), out[0].len);
 }
@@ -404,7 +472,7 @@ test "push truncates oversized message" {
 test "ring overwrites oldest when full" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
-    bus.max_visible = max_items;
+    bus.setMaxVisible(max_items);
     for (0..max_items) |i| {
         var buf: [8]u8 = undefined;
         const s = try std.fmt.bufPrint(&buf, "m{d}", .{i});
@@ -414,16 +482,16 @@ test "ring overwrites oldest when full" {
     bus.push(.info, "m8");
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, max_items), n);
     try std.testing.expectEqualStrings("m1", out[0].message());
     try std.testing.expectEqualStrings("m8", out[7].message());
 }
 
-test "drain respects max_visible" {
+test "snapshot respects max_visible" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
-    bus.max_visible = 2;
+    bus.setMaxVisible(2);
     for (0..4) |i| {
         var buf: [8]u8 = undefined;
         const s = try std.fmt.bufPrint(&buf, "m{d}", .{i});
@@ -431,23 +499,22 @@ test "drain respects max_visible" {
     }
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualStrings("m2", out[0].message());
     try std.testing.expectEqualStrings("m3", out[1].message());
 }
 
-test "drain drops expired items" {
+test "expire drops expired items" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
+    // A zero duration makes the deadline equal to the push time, so the very
+    // next expire pass drops it.
+    bus.setDurationMs(0);
     bus.push(.info, "fresh");
-    // Force the first item to be expired by setting a past deadline.
-    bus.mutex.lock(bus.io) catch unreachable;
-    bus.items[0].deadline_ms = 0;
-    bus.mutex.unlock(bus.io);
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 0), n);
 }
 
@@ -456,21 +523,41 @@ test "dismiss clears toasts" {
     bus.init(std.testing.io);
     bus.push(.info, "hello");
     bus.dismiss();
+    try std.testing.expect(!bus.hasToasts());
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
+    const n = expireThenSnapshot(&bus, &out);
     try std.testing.expectEqual(@as(usize, 0), n);
 }
 
-test "disabled bus drops pushes" {
+test "clear resets the ring for reuse" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
-    bus.enabled = false;
+    bus.push(.info, "first");
+    bus.push(.info, "second");
+    bus.clear();
+    try std.testing.expect(!bus.hasToasts());
+
+    bus.push(.warn, "after clear");
+    var out: [max_items]Item = undefined;
+    const n = expireThenSnapshot(&bus, &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("after clear", out[0].message());
+}
+
+test "setEnabled(false) drops pushes and re-enabling resumes them" {
+    var bus: ToastBus = .{};
+    bus.init(std.testing.io);
+    bus.setEnabled(false);
+    try std.testing.expect(!bus.hasToasts());
     bus.push(.info, "hello");
 
     var out: [max_items]Item = undefined;
-    const n = bus.drain(&out);
-    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expectEqual(@as(usize, 0), expireThenSnapshot(&bus, &out));
+
+    bus.setEnabled(true);
+    bus.push(.info, "again");
+    try std.testing.expectEqual(@as(usize, 1), expireThenSnapshot(&bus, &out));
 }
 
 test "wrappedRows counts soft-wrapped rows" {
@@ -538,8 +625,9 @@ test "Widget.draw renders initialized bordered surface" {
 
     const surface = try widget_instance.widget().draw(ctx);
     try std.testing.expect(surface.size.width == 30);
-    try std.testing.expect(surface.size.height == 3); // 1 top border + 1 content row + 1 bottom border
-    try std.testing.expect(surface.buffer.len == 30 * 3);
+    // 1 top border + 1 content row + 1 bottom border + 1 dismiss-hint row.
+    try std.testing.expect(surface.size.height == 4);
+    try std.testing.expect(surface.buffer.len == 30 * 4);
 
     // Verify top border corners and semantic icon
     try std.testing.expectEqualStrings("╭", surface.buffer[0].char.grapheme);
@@ -552,13 +640,15 @@ test "Widget.draw renders initialized bordered surface" {
     try std.testing.expectEqualStrings("│", surface.buffer[59].char.grapheme);
     try std.testing.expectEqual(tui_style.default_palette.background.bg, surface.buffer[58].style.bg);
 
-    // Verify bottom border corners and Esc dismiss hint
+    // Bottom border stays intact; the Esc hint lives on its own row below it.
     try std.testing.expectEqualStrings("╰", surface.buffer[60].char.grapheme);
     try std.testing.expectEqualStrings("╯", surface.buffer[89].char.grapheme);
     try std.testing.expectEqualStrings("─", surface.buffer[61].char.grapheme);
-    try std.testing.expectEqualStrings("E", surface.buffer[60 + 24].char.grapheme);
-    try std.testing.expectEqualStrings("s", surface.buffer[60 + 25].char.grapheme);
-    try std.testing.expectEqualStrings("c", surface.buffer[60 + 26].char.grapheme);
+    try std.testing.expectEqualStrings("─", surface.buffer[60 + 25].char.grapheme);
+    const hint_start = 90 + (30 - " Esc ".len) + 1; // skip the hint's leading space
+    try std.testing.expectEqualStrings("E", surface.buffer[hint_start].char.grapheme);
+    try std.testing.expectEqualStrings("s", surface.buffer[hint_start + 1].char.grapheme);
+    try std.testing.expectEqualStrings("c", surface.buffer[hint_start + 2].char.grapheme);
 }
 
 test "Widget.draw truncates long toast with ellipsis and preserves borders" {
@@ -577,12 +667,64 @@ test "Widget.draw truncates long toast with ellipsis and preserves borders" {
     };
 
     const surface = try widget_instance.widget().draw(ctx);
-    // 1 top + max_wrap_rows (4) + 1 bottom = 6 rows
-    try std.testing.expectEqual(2 + max_wrap_rows, surface.size.height);
+    // 1 top + max_wrap_rows (4) + 1 bottom + 1 dismiss-hint row = 7 rows
+    try std.testing.expectEqual(1 + 2 + max_wrap_rows, surface.size.height);
     try std.testing.expectEqual(@as(u16, 15), surface.size.width);
 
     // Verify bottom border corners on row 5
     const bottom_start = 15 * (2 + max_wrap_rows - 1);
     try std.testing.expectEqualStrings("╰", surface.buffer[bottom_start].char.grapheme);
     try std.testing.expectEqualStrings("╯", surface.buffer[bottom_start + 14].char.grapheme);
+    // Hint row is below the border and right-aligned.
+    const hint_start = 15 * (2 + max_wrap_rows) + (15 - " Esc ".len) + 1; // skip leading space
+    try std.testing.expectEqualStrings("E", surface.buffer[hint_start].char.grapheme);
+}
+
+test "Widget.draw keeps a message ending exactly at content width on one row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var bus: ToastBus = .{};
+    bus.init(std.testing.io);
+    // width 15 -> content width 13; 13 cells exactly fills the row.
+    bus.push(.info, "x" ** 13);
+
+    var widget_instance: Widget = .{ .bus = &bus };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 15, .height = 10 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const surface = try widget_instance.widget().draw(ctx);
+    // 1 top border + 1 content row + 1 bottom border + 1 hint row.
+    try std.testing.expectEqual(@as(u16, 4), surface.size.height);
+    // Last glyph sits on the final content column; the right border survives.
+    try std.testing.expectEqualStrings("x", surface.buffer[15 + 13].char.grapheme);
+    try std.testing.expectEqualStrings("│", surface.buffer[15 + 14].char.grapheme);
+}
+
+test "Widget.draw wraps a message one cell past content width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var bus: ToastBus = .{};
+    bus.init(std.testing.io);
+    bus.push(.info, "x" ** 14);
+
+    var widget_instance: Widget = .{ .bus = &bus };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 15, .height = 10 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const surface = try widget_instance.widget().draw(ctx);
+    // 1 top border + 2 content rows + 1 bottom border + 1 hint row.
+    try std.testing.expectEqual(@as(u16, 5), surface.size.height);
+    // Row one fills all 13 content cells and keeps the right border.
+    try std.testing.expectEqualStrings("x", surface.buffer[15 + 13].char.grapheme);
+    try std.testing.expectEqualStrings("│", surface.buffer[15 + 14].char.grapheme);
+    // The 14th cell wraps to column 1 of the next content row.
+    try std.testing.expectEqualStrings("x", surface.buffer[30 + 1].char.grapheme);
 }
