@@ -40,6 +40,7 @@ pub const SessionWriter = struct {
     stopping: bool = false,
     title_written: bool = false,
     thread: ?std.Thread = null,
+    leaf_entry_id: ?session_type.EntryId = null,
     write_failure: ?anyerror = null,
     failed_entry: ?QueuedEntry = null,
 
@@ -133,6 +134,7 @@ pub const SessionWriter = struct {
             .manager = manager,
             .session = session,
             .queue = queue,
+            .leaf_entry_id = session.leaf_entry_id,
         };
         target.session.manager = &target.manager;
         target.title_written = try target.session.hasTitle();
@@ -350,6 +352,9 @@ pub const SessionWriter = struct {
         try self.quiesce();
         defer self.restart() catch |err| log.warn("session writer restart failed: {s}", .{@errorName(err)});
         try self.session.branch(entry_id, null, null);
+        self.mutex.lockUncancelable(self.io);
+        self.leaf_entry_id = self.session.leaf_entry_id;
+        self.mutex.unlock(self.io);
     }
 
     /// Update the model provider, ID, and reasoning effort for the current
@@ -366,8 +371,13 @@ pub const SessionWriter = struct {
         return self.session.summary(gpa);
     }
 
-    pub fn leaf(self: *const SessionWriter) ?[]const u8 {
-        return self.session.leaf();
+    /// Snapshot of the current leaf entry id, synchronized with the writer
+    /// thread. Returns by value so callers never hold a slice into memory
+    /// mutated by subsequent committed inserts (#682).
+    pub fn leaf(self: *SessionWriter) ?session_type.EntryId {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.leaf_entry_id;
     }
 
     /// Stop the writer thread and flush any queued entries synchronously,
@@ -583,6 +593,9 @@ fn writeQueuedEntry(writer: *SessionWriter, entry: *const QueuedEntry) Error!voi
     var id: [entry_id_len]u8 = undefined;
     const title = if (should_write_title) entry.title_candidate else null;
     try writer.session.appendQueuedPayload(entry.kind, entry.role, entry.payload_json, title, &id);
+    writer.mutex.lockUncancelable(writer.io);
+    writer.leaf_entry_id = writer.session.leaf_entry_id;
+    writer.mutex.unlock(writer.io);
     if (should_write_title) writer.title_written = true;
 }
 
