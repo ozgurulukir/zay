@@ -60,6 +60,9 @@ pub const Backend = struct {
                 if (!is_builtin and !is_command and !is_unset and !is_enable) {
                     // Fail closed on variable/expansion indirection immediately
                     // before cd/pushd/popd (e.g. `$v cd /etc`, `${v} cd /etc`) (#677).
+                    // Intentionally conservative: a `$var` used as a plain
+                    // argument right before a literal `cd` is also rejected — a
+                    // safe false positive that never opens a containment hole.
                     if (isDollarPrefixed(tok)) {
                         var peek_it = it;
                         if (peek_it.next()) |next_tok| {
