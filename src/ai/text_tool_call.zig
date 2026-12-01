@@ -24,6 +24,10 @@ const ai = @import("../ai.zig");
 
 const open_tag = "<tool_call>";
 const close_tag = "</tool_call>";
+/// Conventional wrapper key for a bare-string argument. Not schema-derived:
+/// a tool whose schema expects a different key will reject the call as an
+/// unknown argument rather than a JSON parse error, which is the safe failure.
+const bare_string_arg_key = "input";
 
 /// Recover tool calls that a model emitted as literal text. Returns owned
 /// `ai.ToolCall`s with synthesised ids (`textcall_0`, `textcall_1`, …) minted
@@ -143,7 +147,7 @@ fn tryJsonVariant(gpa: std.mem.Allocator, body: []const u8, seq: *u64) !?ai.Tool
         .string => |s| {
             // A bare string is unusual but tolerated — wrap as a JSON object so
             // downstream ToolCall.arguments consumers always receive valid JSON.
-            try args_buf.writer.writeAll("{\"input\":");
+            try args_buf.writer.print("{{\"{s}\":", .{bare_string_arg_key});
             try std.json.Stringify.value(s, .{}, &args_buf.writer);
             try args_buf.writer.writeByte('}');
         },
