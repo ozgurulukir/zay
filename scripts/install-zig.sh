@@ -4,7 +4,8 @@
 # Single source of truth for the Zig version and per-platform download hashes:
 # both .github/workflows/ci.yml and release.yml call this script, so a toolchain
 # bump is one edit and the two workflows can never drift to different Zig
-# versions (#661). Usage: scripts/install-zig.sh <linux-x86_64|windows-x86_64|macos-aarch64>
+# versions (#661). Set ZIG_INSTALL_DIR to pin the cache/install root.
+# Usage: scripts/install-zig.sh <linux-x86_64|windows-x86_64|macos-aarch64>
 set -euo pipefail
 
 ZIG_VERSION="0.16.0"
@@ -31,9 +32,22 @@ case "$platform" in
     exit 2 ;;
 esac
 
-install_root="${ZIG_INSTALL_DIR:-$HOME/.cache/zig-toolchain}"
+if [ -n "${ZIG_INSTALL_DIR:-}" ]; then
+  install_root="$ZIG_INSTALL_DIR"
+elif [ "$platform" = "windows-x86_64" ] && [ -n "${USERPROFILE:-}" ]; then
+  # Match actions/cache (~ -> os.homedir() -> USERPROFILE) when ZIG_INSTALL_DIR is unset on Windows.
+  install_root="$USERPROFILE/.cache/zig-toolchain"
+else
+  install_root="$HOME/.cache/zig-toolchain"
+fi
+if command -v cygpath >/dev/null 2>&1; then
+  install_root="$(cygpath -u "$install_root")"
+fi
 mkdir -p "$install_root"
-zig_dir="$install_root/$dir"
+# Canonicalize to an absolute path without trailing slashes so $GITHUB_PATH
+# remains valid even if a later workflow step changes directories.
+install_root="$(cd "$install_root" && pwd)"
+zig_dir="${install_root%/}/$dir"
 
 if [ ! -x "$zig_dir/zig" ] && [ ! -x "$zig_dir/zig.exe" ]; then
   archive="$install_root/zig${ext}"
