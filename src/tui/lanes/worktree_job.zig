@@ -15,6 +15,7 @@ pub fn terminateLaneProcesses(app: *App, worktree_path: []const u8) void {
 }
 
 pub fn cleanupLaneWorktreeAndBranch(app: *App, repo: []const u8, path: ?[]const u8, branch: ?[]const u8) void {
+    app.invalidateParkedLanesCache();
     if (path) |p| {
         // Drop the manifest row FIRST: a crash between the row delete and
         // the git teardown leaves "row gone + worktree exists" — a parked

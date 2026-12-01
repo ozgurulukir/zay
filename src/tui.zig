@@ -18,6 +18,8 @@ const mcp_mod = @import("mcp/manager.zig");
 const lua_mod = @import("lua/root.zig");
 const tools_mod = @import("tools.zig");
 const runtime_mod = @import("runtime.zig");
+const db_mod = @import("db.zig");
+const paths_mod = @import("paths.zig");
 const session_mod = @import("session.zig");
 const vcs = @import("vcs.zig");
 pub const agent_worker = @import("tui/agent_worker.zig");
@@ -260,6 +262,17 @@ pub const App = struct {
     parked_lanes_cache: []vcs.WorktreeEntry = &.{},
     /// In-flight background refresh for `parked_lanes_cache`.
     parked_lanes_job: ?lane_lifecycle.ParkedLanesArm = null,
+    /// Monotonic millisecond timestamp when `parked_lanes_cache` was last
+    /// refreshed; gates `listLanes` worktree-refresh debouncing (#698).
+    parked_lanes_refreshed_at_ms: ?i64 = null,
+    /// Monotonic invalidation epoch so an in-flight `ParkedLanesWorker`
+    /// started before a worktree mutation cannot populate stale cache entries
+    /// or re-arm the debounce cooldown (#698).
+    parked_lanes_epoch: u64 = 0,
+    /// Lazily-opened local SQLite handle shared across UI-thread lane/review
+    /// DB operations so close/review/manifest updates do not re-open SQLite
+    /// and re-run PRAGMAs/migrations on every call (#698).
+    local_lane_db: ?LocalLaneDb = null,
     /// `.merge_dest`: the source lane (current) whose work is being merged, and
     /// the candidate destination lane indices into `threads`. Owned.
     merge_source_index: usize = 0,
@@ -309,6 +322,17 @@ pub const App = struct {
     /// Thresholds re-exported for tests; the gate owns their semantics.
     pub const ctrl_c_double_press_ms: u32 = quit_gate.double_press_window_ms;
     pub const ctrl_c_auto_repeat_gap_ms: u32 = quit_gate.auto_repeat_gap_ms;
+
+    pub const LocalLaneDb = struct {
+        manager: session_mod.SessionManager,
+        home_dir: []u8,
+
+        pub fn deinit(self: *LocalLaneDb, gpa: std.mem.Allocator) void {
+            self.manager.deinit();
+            gpa.free(self.home_dir);
+            self.* = undefined;
+        }
+    };
     pub const Mode = app_state.Mode;
     pub const LanesPurpose = app_state.NavState.LanesPurpose;
 
@@ -525,6 +549,30 @@ pub const App = struct {
             }
         }
         return null;
+    }
+
+    /// Return the App's persistent local SQLite connection for `home_dir`,
+    /// opening and migrating it once on first use instead of re-opening on
+    /// every UI-thread lane/review operation (#698).
+    pub fn localLaneConnection(self: *App, home_dir: []const u8) !*db_mod.Connection {
+        if (home_dir.len == 0) return error.InvalidPath;
+        if (self.local_lane_db) |*cached| {
+            if (paths_mod.pathsEqual(cached.home_dir, home_dir)) {
+                return &cached.manager.connection;
+            }
+            cached.deinit(self.gpa);
+            self.local_lane_db = null;
+        }
+        const owned_home = try self.gpa.dupe(u8, home_dir);
+        errdefer self.gpa.free(owned_home);
+        const manager = try session_mod.SessionManager.initDefault(self.gpa, self.io, home_dir);
+        self.local_lane_db = .{ .manager = manager, .home_dir = owned_home };
+        return &self.local_lane_db.?.manager.connection;
+    }
+
+    pub fn invalidateParkedLanesCache(self: *App) void {
+        self.parked_lanes_refreshed_at_ms = null;
+        self.parked_lanes_epoch +%= 1;
     }
 
     pub fn bindInputCallbacks(self: *App) void {

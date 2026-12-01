@@ -151,6 +151,10 @@ fn deinitSharedServices(self: *App) void {
         self.gpa.destroy(limiter);
         self.request_limiter = null;
     }
+    if (self.local_lane_db) |*cached| {
+        cached.deinit(self.gpa);
+        self.local_lane_db = null;
+    }
 }
 
 /// Tear down per-lane owned data and UI input buffers.  Lanes are destroyed
