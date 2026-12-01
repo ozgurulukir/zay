@@ -424,17 +424,25 @@ pub const ParkedLanesWorker = struct {
         defer vcs.freeWorktreeList(self.gpa, all);
 
         var out: std.ArrayList(vcs.WorktreeEntry) = .empty;
-        errdefer {
+        // `run` returns a value slice, not an error union, so `errdefer` never
+        // fires here. This `defer` frees partial results on every early return
+        // and is a no-op after a successful `toOwnedSlice`, which empties `out`.
+        defer {
             for (out.items) |*entry| entry.deinit(self.gpa);
             out.deinit(self.gpa);
         }
         for (all) |entry| {
             if (!std.mem.startsWith(u8, entry.branch, "zay/")) continue;
             const path_dup = self.gpa.dupe(u8, entry.path) catch return &.{};
-            errdefer self.gpa.free(path_dup);
-            const branch_dup = self.gpa.dupe(u8, entry.branch) catch return &.{};
-            errdefer self.gpa.free(branch_dup);
-            out.append(self.gpa, .{ .path = path_dup, .branch = branch_dup }) catch return &.{};
+            const branch_dup = self.gpa.dupe(u8, entry.branch) catch {
+                self.gpa.free(path_dup);
+                return &.{};
+            };
+            out.append(self.gpa, .{ .path = path_dup, .branch = branch_dup }) catch {
+                self.gpa.free(path_dup);
+                self.gpa.free(branch_dup);
+                return &.{};
+            };
         }
         return out.toOwnedSlice(self.gpa) catch &.{};
     }
