@@ -1530,9 +1530,9 @@ pub fn run(
     // Init the global toast bus (needs an io handle for its mutex) and apply
     // the config's toast settings.
     toast.global.init(init.io);
-    if (config.toast.enabled) |enabled| toast.global.enabled = enabled;
-    if (config.toast.duration_ms) |ms| toast.global.duration_ms = ms;
-    if (config.toast.max_visible) |n| toast.global.max_visible = n;
+    if (config.toast.enabled) |enabled| toast.global.setEnabled(enabled);
+    if (config.toast.duration_ms) |ms| toast.global.setDurationMs(ms);
+    if (config.toast.max_visible) |n| toast.global.setMaxVisible(n);
 
     var app = try App.initRuntime(init.io, gpa, runtime, config, config_arena, init.environ_map, host_id);
     // Arm the shared subsystems now that `app` is in its final stack frame.

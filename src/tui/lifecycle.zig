@@ -1072,8 +1072,7 @@ test "idle key event does not arm loading_tick_active (#566)" {
     defer app.deinit();
 
     // Ensure blackhole_visible, initial git label refresh, and stale global toasts do not keep decideShouldTick true.
-    toast.global.count = 0;
-    toast.global.head = 0;
+    toast.global.clear();
     app.git_label_dirty = false;
     app.frame_geometry.blackhole_visible = false;
     app.metrics.loading_tick_active = false;
