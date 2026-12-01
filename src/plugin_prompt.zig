@@ -111,7 +111,8 @@ pub fn formatForPrompt(gpa: std.mem.Allocator, prompts: []const PluginPrompt) ![
     for (prompts) |prompt| {
         assert(prompt.name.len > 0);
         assert(prompt.body.len > 0);
-        if (total_bytes + prompt.body.len <= max_aggregate_prompt_bytes) {
+        const escaped_body_len = skill_mod.xmlEscapedLen(prompt.body);
+        if (total_bytes + escaped_body_len <= max_aggregate_prompt_bytes) {
             try out.writer.writeAll("  <plugin name=\"");
             try skill_mod.writeXmlEscaped(&out.writer, prompt.name);
             try out.writer.writeAll("\">\n");
@@ -119,7 +120,7 @@ pub fn formatForPrompt(gpa: std.mem.Allocator, prompts: []const PluginPrompt) ![
             // `</plugin>` / `</plugin_prompts>` inside cannot break out of the block.
             try skill_mod.writeXmlEscaped(&out.writer, prompt.body);
             try out.writer.writeAll("\n  </plugin>\n");
-            total_bytes += prompt.body.len;
+            total_bytes += escaped_body_len;
         } else {
             // Omit only this plugin; do NOT pin total_bytes to the cap (#449),
             // which used to freeze the cumulative budget so every later
@@ -681,4 +682,27 @@ test "loadOne rejects symlinked prompt.md (#629)" {
     defer gpa.free(link_path);
 
     try std.testing.expectError(error.SymLinkLoop, loadOne(gpa, io, link_path, "evil"));
+}
+
+test "formatForPrompt counts XML-escaped length against aggregate budget (#684)" {
+    const gpa = std.testing.allocator;
+
+    var prompts = try gpa.alloc(PluginPrompt, 1);
+    defer deinitAll(gpa, prompts);
+
+    // 20 KiB of '<' is well under the 64 KiB raw cap, but expands to 80 KiB
+    // of "&lt;" after XML escaping — must be rejected by the 64 KiB budget.
+    const body = try gpa.alloc(u8, 20 * 1024);
+    @memset(body, '<');
+    prompts[0] = .{
+        .name = try gpa.dupe(u8, "xml-heavy"),
+        .body = body,
+        .path = try gpa.dupe(u8, "/tmp/xml-heavy.md"),
+    };
+
+    const text = try formatForPrompt(gpa, prompts);
+    defer gpa.free(text);
+
+    try std.testing.expect(std.mem.indexOf(u8, text, "<plugin name=\"xml-heavy\" error=\"aggregate plugin prompt budget exhausted (64 KB)\"></plugin>") != null);
+    try std.testing.expect(text.len < max_aggregate_prompt_bytes);
 }

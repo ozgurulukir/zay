@@ -249,6 +249,10 @@ fn runShellWithBackend(L: ?*c.lua_State, backend: ShellBackend) c_int {
     _ = c.lua_setfield(L_ptr, -2, "stderr");
     state.pushInteger(@as(i64, @intCast(result.code)));
     _ = c.lua_setfield(L_ptr, -2, "code");
+    if (result.signal) |sig| {
+        state.pushInteger(@as(i64, @intCast(sig)));
+        _ = c.lua_setfield(L_ptr, -2, "signal");
+    }
     return 1;
 }
 

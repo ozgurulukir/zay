@@ -358,6 +358,15 @@ fn boundedOsExecute(L: ?*c.lua_State) callconv(.c) c_int {
     }
     const count = plugin_api.runShell(state);
     if (count != 1 or !c.lua_istable(state, -1)) return count;
+    _ = c.lua_getfield(state, -1, "signal");
+    if (!c.lua_isnil(state, -1)) {
+        const sig = c.lua_tointegerx(state, -1, null);
+        c.lua_pushnil(state);
+        _ = c.lua_pushstring(state, "signal");
+        c.lua_pushinteger(state, sig);
+        return 3;
+    }
+    c.lua_pop(state, 1);
     _ = c.lua_getfield(state, -1, "code");
     const code = c.lua_tointegerx(state, -1, null);
     if (code == 0) c.lua_pushboolean(state, 1) else c.lua_pushnil(state);
@@ -814,4 +823,22 @@ test "sandbox gates zay shell and destructive path bridges on manifest permissio
             \\assert(type(zay.move_path) == "function")
         ));
     }
+}
+
+test "boundedOsExecute distinguishes signal termination from normal exit (#684)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var L = try createSandboxedStateWithIo(.{ .allow_os_execute = true }, io);
+    defer destroySandboxedState(&L);
+
+    try std.testing.expect(L.doString(
+        \\local ok, kind, code = os.execute("exit 0")
+        \\assert(ok == true and kind == "exit" and code == 0)
+        \\local ok2, kind2, code2 = os.execute("exit 7")
+        \\assert(ok2 == nil and kind2 == "exit" and code2 == 7)
+        \\local ok3, kind3, sig = os.execute("kill -TERM $$")
+        \\assert(ok3 == nil, "signal-terminated child must return nil")
+        \\assert(kind3 == "signal", "expected 'signal', got: " .. tostring(kind3))
+        \\assert(sig == 15, "expected SIGTERM (15), got: " .. tostring(sig))
+    ));
 }

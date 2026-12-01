@@ -20,6 +20,7 @@ pub const Result = struct {
     stdout: []u8,
     stderr: []u8,
     code: u8,
+    signal: ?u32 = null,
     display: ?[]u8 = null,
 
     pub fn deinit(self: *Result, gpa: std.mem.Allocator) void {
@@ -147,6 +148,7 @@ pub fn drainChild(
         .stdout = stdout_slice,
         .stderr = stderr_slice,
         .code = os.termCode(term),
+        .signal = os.termSignal(term),
     };
 }
 
@@ -237,7 +239,7 @@ fn drainChildWindows(
     const stdout_slice = try output[0].toOwnedSlice(gpa);
     errdefer gpa.free(stdout_slice);
     const stderr_slice = try output[1].toOwnedSlice(gpa);
-    return .{ .stdout = stdout_slice, .stderr = stderr_slice, .code = os.termCode(term) };
+    return .{ .stdout = stdout_slice, .stderr = stderr_slice, .code = os.termCode(term), .signal = os.termSignal(term) };
 }
 
 fn readWindowsPipe(gpa: std.mem.Allocator, io: std.Io, pipe: std.Io.File, output: *std.ArrayList(u8)) !bool {

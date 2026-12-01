@@ -35,6 +35,14 @@ pub fn termCode(term: std.process.Child.Term) u8 {
     };
 }
 
+/// Signal number if the child was terminated by a signal; null otherwise.
+pub fn termSignal(term: std.process.Child.Term) ?u32 {
+    return switch (term) {
+        .signal => |sig| @intFromEnum(sig),
+        .exited, .stopped, .unknown => null,
+    };
+}
+
 /// Correct `File.flags.nonblocking` for a handle opened with
 /// `Dir.OpenFileOptions{ .follow_symlinks = false }`.
 ///
