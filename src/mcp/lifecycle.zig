@@ -234,6 +234,11 @@ pub fn startStdio(self: *McpClient, io: std.Io) !void {
         .stdio => |t| t,
         .sse => return error.NoStdioTransport,
     };
+    // Stop any prior lifecycle variant before spawning a replacement so a
+    // second `startStdio` call cannot orphan a live child or leak a `.failed`
+    // reason (#676).
+    self.stop(io);
+
     // Build argv: command + args
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(self.gpa);
@@ -267,6 +272,9 @@ pub fn startStdio(self: *McpClient, io: std.Io) !void {
         }
     }
 
+    self.transport_mutex.lockUncancelable(io);
+    defer self.transport_mutex.unlock(io);
+    if (self.lifecycle == .failed) self.gpa.free(self.lifecycle.failed.reason);
     self.lifecycle = .{
         .stdio = .{
             .process = child,

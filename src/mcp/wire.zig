@@ -72,25 +72,34 @@ const stdio_line_bytes_max: usize = 64 * 1024 * 1024;
 /// every request queued behind `request_mutex` — forever. This loop drains
 /// buffered bytes for a newline, otherwise polls/peeks with the remaining
 /// budget, and consumes one bounded OS chunk per ready poll, re-checking the
-/// remaining time per chunk. Deadline expiry maps to `error.Timeout`; a line
-/// past `stdio_line_bytes_max` maps to `error.McpStreamTooLarge` (callers
-/// unchanged). EOF is not an error: an unterminated final line is returned,
-/// matching what `streamDelimiterLimit` did.
+/// remaining time per chunk against the caller's request-scoped deadline
+/// (`start_time` + `timeout_ns`, #675). Deadline expiry maps to
+/// `error.Timeout`; a line past `stdio_line_bytes_max` maps to
+/// `error.McpStreamTooLarge` (callers unchanged). `EndOfStream` and
+/// `ReadFailed` map to `error.McpServerCrashed` because MCP stdio JSON-RPC
+/// messages must be newline-terminated (#540, #676).
 ///
 /// The Windows peek breaks on ANY available bytes (the pre-#450 condition
 /// also required a newline or a full 4 KB peek, burning the whole deadline
 /// and reporting error.Timeout on a flowing partial line despite progress).
-fn readStdioLineBounded(client: *McpClient, io: std.Io, reader: *std.Io.Reader, stdout_file: std.Io.File) ![]u8 {
-    const timeout_ns: i96 = @as(i96, client.read_timeout_ms) * std.time.ns_per_ms;
-    const start_time = std.Io.Timestamp.now(io, .awake);
-
+fn readStdioLineBounded(
+    client: *McpClient,
+    io: std.Io,
+    reader: *std.Io.Reader,
+    stdout_file: std.Io.File,
+    start_time: std.Io.Timestamp,
+    timeout_ns: i96,
+) ![]u8 {
     var line_writer: std.Io.Writer.Allocating = .init(client.gpa);
     errdefer line_writer.deinit();
 
     while (true) {
+        if (start_time.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds >= timeout_ns) {
+            return error.Timeout;
+        }
         // A read can buffer both an interleaved notification and its
-        // response. A complete buffered line needs no blocking call, so it
-        // carries no deadline pressure.
+        // response. Drain buffered bytes first while still billing against
+        // the request-scoped deadline above.
         const buffered_bytes = reader.buffered();
         if (std.mem.indexOfScalar(u8, buffered_bytes, '\n')) |newline_index| {
             if (line_writer.written().len + newline_index > stdio_line_bytes_max) return error.McpStreamTooLarge;
@@ -217,9 +226,12 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
     var reader = stdout_file.reader(io, &buf);
 
     // Read newline-delimited lines until the response with our `id`
-    // arrives.
+    // arrives. Capture a single request-scoped deadline so interleaved
+    // notifications or decoy responses cannot extend the request forever (#675).
+    const start_time = std.Io.Timestamp.now(io, .awake);
+    const timeout_ns: i96 = @as(i96, client.read_timeout_ms) * std.time.ns_per_ms;
     while (true) {
-        const line = try readStdioLineBounded(client, io, &reader.interface, stdout_file);
+        const line = try readStdioLineBounded(client, io, &reader.interface, stdout_file, start_time, timeout_ns);
         errdefer client.gpa.free(line);
 
         // Classify (#450):
@@ -1171,4 +1183,22 @@ test "snapshotSessionId dupes under transport_mutex and buildExtraHeadersWith ke
     try std.testing.expectEqualStrings("Accept", headers[0].name);
     try std.testing.expectEqualStrings("Mcp-Session-Id", headers[1].name);
     try std.testing.expectEqualStrings("sess-42", headers[1].value);
+}
+
+test "sendRequestStdio times out in bounded time when server drips notifications (#675)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = "while true; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\\n'; sleep 0.01; done";
+    var client = try McpClient.init(gpa, "drip", "/bin/sh", &.{ "-c", script }, null);
+    defer client.deinit(io);
+    client.read_timeout_ms = 80;
+
+    try client.startStdio(io);
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Timeout, sendRequestStdio(&client, io, "tools/list", null));
+    const elapsed_ms = @divTrunc(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 5_000);
 }
