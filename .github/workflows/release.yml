@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -57,9 +61,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Cache Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
+
       - name: Install Zig 0.16.0
         shell: bash
         run: bash scripts/install-zig.sh linux-x86_64
+
+      - name: Cache Zig package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/zig
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: zig-pkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Fetch dependencies
         shell: bash
@@ -91,11 +108,13 @@ jobs:
             bin: zay
             target_arg: -Dtarget=x86_64-linux-musl
             zig_platform: linux-x86_64
+            zig_cache_dir: ~/.cache/zig
           - os: windows-latest
             artifact: zay-windows-x86_64.exe
             bin: zay.exe
             target_arg: -Dtarget=x86_64-windows
             zig_platform: windows-x86_64
+            zig_cache_dir: ~/AppData/Local/zig
           # No -Dtarget: the runner IS aarch64-macos, and an explicit target
           # flag makes Zig treat the build as a cross-compile and skip native
           # SDK detection ("unable to find framework 'Security'").
@@ -104,6 +123,7 @@ jobs:
             bin: zay
             target_arg: ""
             zig_platform: macos-aarch64
+            zig_cache_dir: ~/.cache/zig
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -111,9 +131,22 @@ jobs:
         with:
           fetch-depth: 0 # fetch tags so the git-describe fallback works
 
+      - name: Cache Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
+
       - name: Install Zig
         shell: bash
         run: bash scripts/install-zig.sh "${{ matrix.zig_platform }}"
+
+      - name: Cache Zig package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ matrix.zig_cache_dir }}
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: zig-pkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Fetch dependencies
         shell: bash
