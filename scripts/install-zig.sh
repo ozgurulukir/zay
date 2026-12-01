@@ -31,21 +31,27 @@ case "$platform" in
     exit 2 ;;
 esac
 
-archive="zig${ext}"
-curl -fsSL "$url" -o "$archive"
-if command -v sha256sum >/dev/null 2>&1; then
-  printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
-else
-  printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+install_root="${ZIG_INSTALL_DIR:-$HOME/.cache/zig-toolchain}"
+mkdir -p "$install_root"
+zig_dir="$install_root/$dir"
+
+if [ ! -x "$zig_dir/zig" ] && [ ! -x "$zig_dir/zig.exe" ]; then
+  archive="$install_root/zig${ext}"
+  curl -fsSL "$url" -o "$archive"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+  else
+    printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+  fi
+
+  if [ "$ext" = ".zip" ]; then
+    7z x -y -o"$install_root" "$archive" >/dev/null
+  else
+    tar -xJf "$archive" -C "$install_root"
+  fi
+  rm -f "$archive"
 fi
 
-if [ "$ext" = ".zip" ]; then
-  7z x -y "$archive" >/dev/null
-else
-  tar -xJf "$archive"
-fi
-
-zig_dir="$PWD/$dir"
 # The archive layout differs per platform (e.g. zig-x86_64-linux-0.16.0), so
 # fail loudly instead of appending a nonexistent directory to $GITHUB_PATH.
 if [ ! -x "$zig_dir/zig" ] && [ ! -x "$zig_dir/zig.exe" ]; then
