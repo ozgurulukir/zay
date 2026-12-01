@@ -191,11 +191,9 @@ pub fn failPendingReviewRun(app: *App, lane: *Thread, reason: []const u8) void {
         lane.review_run = null;
         return;
     }).home_dir;
-    if (session_mod.SessionManager.initDefault(app.gpa, app.io, home)) |manager| {
-        var db_manager = manager;
-        defer db_manager.deinit();
+    if (app.localLaneConnection(home)) |conn| {
         session_mod.review_runs.fail(
-            &db_manager.connection,
+            conn,
             review.id[0..],
             reason,
             std.Io.Clock.now(.real, app.io).toMilliseconds(),

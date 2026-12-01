@@ -127,14 +127,20 @@ fn syncLaneUpsert(app: *App, lane: *Thread) void {
     const working = lanes_util.workingLaneOf(lane) orelse return;
     const home = laneManifestHome(app) orelse return;
     const repo_key = app.repoRoot() orelse return;
-    lane_manifest.recordLaneUpdated(app.gpa, app.io, home, .{
+    const conn = app.localLaneConnection(home) catch |err| {
+        log.warn("lane_manifest.recordLaneUpdated.failed err={s}", .{@errorName(err)});
+        return;
+    };
+    lane_manifest.upsertLane(app.gpa, conn, .{
         .worktree_path = working.path,
         .repo_key = repo_key,
         .session_id = if (lane.id) |*sid| sid.slice() else null,
         .title = lane.title,
         .state = lane_manifest.state_open,
         .now_ms = nowMs(app.io),
-    });
+    }) catch |err| {
+        log.warn("lane_manifest.recordLaneUpdated.failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// A lane joined `app.threads` (any creation path). Best-effort.
@@ -152,7 +158,13 @@ pub fn syncLaneUpdated(app: *App, lane: *Thread) void {
 /// every removal funnels through `cleanupLaneWorktreeAndBranch`). Best-effort.
 pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
     const home = laneManifestHome(app) orelse return;
-    lane_manifest.recordLaneDeleted(app.gpa, app.io, home, worktree_path);
+    const conn = app.localLaneConnection(home) catch |err| {
+        log.warn("lane_manifest.recordLaneDeleted.failed err={s}", .{@errorName(err)});
+        return;
+    };
+    lane_manifest.deleteLane(app.gpa, conn, worktree_path) catch |err| {
+        log.warn("lane_manifest.recordLaneDeleted.failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// The lane was parked with its worktree kept (`/close`): the row stays,
@@ -160,7 +172,13 @@ pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
 /// lane. Best-effort.
 pub fn syncLaneParked(app: *App, worktree_path: []const u8) void {
     const home = laneManifestHome(app) orelse return;
-    lane_manifest.recordLaneParked(app.gpa, app.io, home, worktree_path);
+    const conn = app.localLaneConnection(home) catch |err| {
+        log.warn("lane_manifest.recordLaneParked.failed err={s}", .{@errorName(err)});
+        return;
+    };
+    lane_manifest.markLaneState(app.gpa, conn, worktree_path, lane_manifest.state_parked, nowMs(app.io)) catch |err| {
+        log.warn("lane_manifest.recordLaneParked.failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// The driver's session changed (`/new`, `/resume`, cross-project switch):
@@ -172,7 +190,13 @@ pub fn syncDriverPin(app: *App) void {
     if (app.thread != app.threads.slice()[0]) return;
     const rt = app.liveRuntime() orelse return;
     const repo_key = app.repoRoot() orelse return;
-    lane_manifest.recordDriverPin(app.gpa, app.io, rt.home_dir, repo_key, rt.session_writer.session.id.slice());
+    const conn = app.localLaneConnection(rt.home_dir) catch |err| {
+        log.warn("lane_manifest.recordDriverPin.failed err={s}", .{@errorName(err)});
+        return;
+    };
+    lane_manifest.upsertDriverPin(conn, repo_key, rt.session_writer.session.id.slice(), nowMs(app.io)) catch |err| {
+        log.warn("lane_manifest.recordDriverPin.failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// Startup half of the driver pin: `root.run` holds the driver runtime
@@ -527,6 +551,7 @@ fn wakeAndShow(app: *App, lane: *Thread, repo: []const u8, session_id: ?[]const 
         };
     }
     if (sync_manifest) syncLaneUpsert(app, lane);
+    app.invalidateParkedLanesCache();
     // Focus mirrors createParallelLane's committed block: in `.dual` the
     // driver keeps input routing and the woken lane takes the worker pane.
     app.split_mode = app.cached_config.tui.split_mode;
@@ -554,12 +579,11 @@ fn fetchRow(app: *App, worktree_path: []const u8, session_id: *?[]u8, title: *?[
         log.warn("lane.open.row_read_failed path={s} err=NoActiveRuntime", .{worktree_path});
         return .failed;
     };
-    var manager = session_mod.SessionManager.initDefault(app.gpa, app.io, home) catch |err| {
+    const conn = app.localLaneConnection(home) catch |err| {
         log.warn("lane.open.row_read_failed path={s} err={s}", .{ worktree_path, @errorName(err) });
         return .failed;
     };
-    defer manager.deinit();
-    var row = (lane_manifest.lookupLane(app.gpa, &manager.connection, worktree_path) catch |err| {
+    var row = (lane_manifest.lookupLane(app.gpa, conn, worktree_path) catch |err| {
         log.warn("lane.open.row_read_failed path={s} err={s}", .{ worktree_path, @errorName(err) });
         return .failed;
     }) orelse return .absent;

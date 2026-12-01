@@ -106,7 +106,10 @@ pub fn closeActiveLane(app: *App) !void {
     // past `lane.deinit` would dangle), and a crash in the teardown window
     // then leaves row-parked + worktree-on-disk — the correct outcome for a
     // lane that was being closed.
-    if (lanes_util.workingLaneOf(lane)) |w| lane_recovery.syncLaneParked(app, w.path);
+    if (lanes_util.workingLaneOf(lane)) |w| {
+        lane_recovery.syncLaneParked(app, w.path);
+        app.invalidateParkedLanesCache();
+    }
     branch_naming.cancelLaneNaming(app, lane);
     // Mirror `abandonLane`'s post-removal repairs so every removal path leaves
     // the same state: never keep a dangling git-label pointer, keep the dual
