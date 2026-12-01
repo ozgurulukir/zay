@@ -257,6 +257,7 @@ pub const Transport = struct {
                     if (err == error.HttpClientError and !downgrade_done and !disable_cache and self.errorDetailMentionsCache()) {
                         downgrade_done = true;
                         disable_cache = true;
+                        self.clearErrorDetail();
                         payload.deinit();
                         payload = .init(self.gpa);
                         try source.writePayload(source.context, &payload.writer, disable_cache);
@@ -450,4 +451,59 @@ test "errorDetailMentionsCache is case-insensitive and handles null" {
     t.last_error_detail = try t.gpa.dupe(u8, "HTTP 400: invalid model id");
     try std.testing.expect(!t.errorDetailMentionsCache());
     t.clearErrorDetail();
+}
+
+test "C2 cache downgrade clears stale error detail before stripped re-send" {
+    const mock_http_server = @import("mock_http_server.zig");
+    const MockHttpServer = mock_http_server.MockHttpServer;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Attempt 1 returns HTTP 400 mentioning "cache" (triggers C2 downgrade).
+    // Attempt 2 (stripped) returns HTTP 302 (HttpUnexpectedStatus), which does
+    // not record a new error detail; errorDetail() must be null, not the stale
+    // HTTP 400 cache message.
+    var server = try MockHttpServer.init(io, &.{
+        .{ .status = .bad_request, .body = "{\"error\":{\"message\":\"unknown field cache_control\"}}" },
+        .{ .status = .found, .body = "" },
+    });
+    defer server.deinit();
+    const thread = try std.Thread.spawn(.{}, MockHttpServer.serve, .{&server});
+    defer thread.join();
+
+    var t: Transport = undefined;
+    t.init(gpa, io);
+    defer t.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/test", .{server.port()});
+    defer gpa.free(url);
+    t.url = url;
+    t.max_retries = 0;
+
+    const DummySource = struct {
+        fn writePayload(_: *anyopaque, writer: *std.Io.Writer, _: bool) anyerror!void {
+            try writer.writeAll("{}");
+        }
+        fn isToolLess(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    const DummyAdapter = struct {
+        pub fn run(_: std.mem.Allocator, _: anytype, _: anytype, _: stream_part.StreamEnv) !ai.Turn {
+            unreachable;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const source: PayloadSource = .{
+        .context = &dummy_ctx,
+        .writePayload = DummySource.writePayload,
+        .isToolLess = DummySource.isToolLess,
+    };
+
+    var id_seq: u64 = 0;
+    try std.testing.expectError(
+        error.HttpRedirectLocationMissing,
+        t.prompt(source, ai.streamNoop(), DummyAdapter, .{ .id_seq = &id_seq }),
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), t.errorDetail());
 }

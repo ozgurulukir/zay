@@ -463,8 +463,8 @@ fn onItemDone(gpa: std.mem.Allocator, value: std.json.Value, blocks: *std.ArrayL
             if (textRoute(routes, index)) |route| {
                 if (route.text_parts.items.len > 0) {
                     try finishTextParts(gpa, route, item, observer, part_kind);
-                    const replacement = try gpa.dupe(u8, text);
                     const text_block = try textBlockAt(blocks, index);
+                    const replacement = try gpa.dupe(u8, text);
                     gpa.free(text_block.text);
                     text_block.text = replacement;
                     continue;
@@ -1781,4 +1781,52 @@ test "dropIncompleteToolBlocks degrades to count-only when the mask allocation f
     // Healthy path: the same call is dropped and the block removed.
     try std.testing.expectEqual(@as(u32, 1), dropIncompleteToolBlocks(gpa, &blocks, tools.items, "parity-test"));
     try std.testing.expectEqual(@as(usize, 0), blocks.items.len);
+}
+
+test "onItemDone replaces routed text block without leaking" {
+    const gpa = std.testing.allocator;
+    var blocks: std.ArrayList(ai.ContentBlock) = .empty;
+    defer {
+        for (blocks.items) |*block| block.deinit(gpa);
+        blocks.deinit(gpa);
+    }
+    try blocks.append(gpa, .{ .text = .{
+        .text = try gpa.dupe(u8, "partial"),
+    } });
+
+    var tools: std.ArrayList(ToolBuilder) = .empty;
+    defer {
+        for (tools.items) |*tool| tool.deinit(gpa);
+        tools.deinit(gpa);
+    }
+
+    var routes: std.ArrayList(ItemRoute) = .empty;
+    defer {
+        for (routes.items) |*route| {
+            if (route.id) |id| gpa.free(id);
+            for (route.text_parts.items) |part| gpa.free(part.text);
+            route.text_parts.deinit(gpa);
+        }
+        routes.deinit(gpa);
+    }
+    var route = ItemRoute{
+        .id = try gpa.dupe(u8, "msg_1"),
+        .output_index = 0,
+        .block_index = 0,
+        .kind = .text,
+    };
+    try route.text_parts.append(gpa, .{
+        .content_index = 0,
+        .text = try gpa.dupe(u8, "partial"),
+    });
+    try routes.append(gpa, route);
+
+    const payload =
+        "{\"type\":\"response.output_item.done\",\"output_index\":0," ++
+        "\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial final\"}]}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+    defer parsed.deinit();
+
+    try onItemDone(gpa, parsed.value, &blocks, &tools, ai.streamNoop(), &routes);
+    try std.testing.expectEqualStrings("partial final", blocks.items[0].text.text);
 }
