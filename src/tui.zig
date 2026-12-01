@@ -255,6 +255,11 @@ pub const App = struct {
     /// What the `Mode.lanes` overlay is doing: managing parked worktrees
     /// (`/lanes`, M/X) or choosing a merge destination (`/merge`, Enter).
     parked_lanes: []vcs.WorktreeEntry = &.{},
+    /// Cached `zay/*` worktrees refreshed asynchronously for `lane list` so
+    /// bridge handling never runs `git worktree list` synchronously on the UI thread.
+    parked_lanes_cache: []vcs.WorktreeEntry = &.{},
+    /// In-flight background refresh for `parked_lanes_cache`.
+    parked_lanes_job: ?lane_lifecycle.ParkedLanesArm = null,
     /// `.merge_dest`: the source lane (current) whose work is being merged, and
     /// the candidate destination lane indices into `threads`. Owned.
     merge_source_index: usize = 0,

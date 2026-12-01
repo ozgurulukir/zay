@@ -15,6 +15,7 @@ const branch_naming = @import("branch_naming.zig");
 const lane_recovery = @import("recovery.zig");
 const mode_lifecycle = @import("../mode_lifecycle.zig");
 const lifecycle = @import("../lifecycle.zig");
+const session_mod = @import("../../session.zig");
 
 const App = tui.App;
 const Thread = tui.Thread;
@@ -182,6 +183,27 @@ pub fn discardUndeliveredCompletion(app: *App, lane: *Thread) void {
     lane.completion_delivered = true;
 }
 
+/// Best-effort fail any pending `review_runs` row when a lane is removed
+/// before review delivery completes so the DB row does not stay `running`.
+pub fn failPendingReviewRun(app: *App, lane: *Thread, reason: []const u8) void {
+    const review = lane.review_run orelse return;
+    const home = (app.templateRuntime() orelse {
+        lane.review_run = null;
+        return;
+    }).home_dir;
+    if (session_mod.SessionManager.initDefault(app.gpa, app.io, home)) |manager| {
+        var db_manager = manager;
+        defer db_manager.deinit();
+        session_mod.review_runs.fail(
+            &db_manager.connection,
+            review.id[0..],
+            reason,
+            std.Io.Clock.now(.real, app.io).toMilliseconds(),
+        ) catch {};
+    } else |_| {}
+    lane.review_run = null;
+}
+
 pub fn abandonLane(app: *App, index: u32) !void {
     std.debug.assert(index > 0);
     std.debug.assert(index < app.threads.len());
@@ -198,6 +220,7 @@ pub fn abandonLane(app: *App, index: u32) !void {
     defer if (dir) |d| app.gpa.free(d);
 
     branch_naming.cancelLaneNaming(app, lane);
+    failPendingReviewRun(app, lane, "lane removed before delivery");
     discardUndeliveredCompletion(app, lane);
     // The driver may delete/merge the lane the user is currently viewing —
     // the lane workspace boundary makes that legal — so the focused-lane

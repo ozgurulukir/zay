@@ -373,6 +373,7 @@ fn drainToasts() !bool {
 fn drainModelsAndMcp(root: *RootWidget) !bool {
     // A blocked worker posts no agent events, so the bridge must be serviced
     // every tick to make it progress.
+    lane_lifecycle.drainParkedLanesJob(root.app);
     lane_lifecycle.serviceLaneBridge(root.app);
     var visible_change = false;
     if (try provider_model.drainModelLoad(root.app)) visible_change = true;
@@ -493,7 +494,7 @@ fn advanceBlackholeIfVisible(root: *RootWidget, visible_change: *bool) void {
 /// (src/tui/job.zig). Adding a family arm without wiring its checks into the
 /// switches below fails to compile — tick exhaustiveness is enforced, not
 /// remembered.
-pub const JobFamily = enum { diff_refresh, registry_refresh, model_load, codex_login, git_label, plugin_store, worktree_add };
+pub const JobFamily = enum { diff_refresh, registry_refresh, model_load, codex_login, git_label, plugin_store, worktree_add, parked_lanes };
 
 /// Any of the Job(T) families needs a tick to start or drain.
 pub fn anyJobActive(app: *const App) bool {
@@ -513,6 +514,7 @@ fn jobFamilyActive(app: *const App, comptime family: JobFamily) bool {
         .git_label => gitLabelRefreshActive(app),
         .plugin_store => plugin_store_job.active(app),
         .worktree_add => lane_lifecycle.anyAsyncWorktreeActive(app),
+        .parked_lanes => lane_lifecycle.anyParkedLanesRefreshActive(app),
     };
 }
 
@@ -530,6 +532,7 @@ pub fn cancelAllJobs(app: *App) void {
             .git_label => cancelGitLabelJob(app),
             .plugin_store => plugin_store_job.cancel(app),
             .worktree_add => lane_lifecycle.cancelAsyncWorktreeJob(app),
+            .parked_lanes => lane_lifecycle.cancelParkedLanesJob(app),
         }
         log.info("shutdown.job.done family={s}", .{field.name});
     }
