@@ -77,6 +77,12 @@ pub fn readReceipt(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !s
     defer gpa.free(path);
     const bytes = try readFile(gpa, io, path, 16 * 1024);
     defer gpa.free(bytes);
+    return parseReceipt(gpa, bytes);
+}
+
+/// Decode and validate a receipt from bytes. Pure: no filesystem access, so
+/// fuzz targets can drive it directly. The caller owns the returned tree.
+pub fn parseReceipt(gpa: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Receipt) {
     var parsed = std.json.parseFromSlice(Receipt, gpa, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Any unparseable receipt — truncated write, garbage, wrong shape —

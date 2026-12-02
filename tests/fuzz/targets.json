@@ -1,0 +1,53 @@
+{
+  "default_budget": 1000,
+  "targets": [
+    {
+      "name": "stream_parser",
+      "module": "src/ai/stream_parser.zig",
+      "test": "fuzz: stream_parser",
+      "budget": 500000
+    },
+    {
+      "name": "responses_events",
+      "module": "src/ai/responses_events.zig",
+      "test": "fuzz: responses_events",
+      "budget": 500000
+    },
+    {
+      "name": "tool_call_args",
+      "module": "src/ai/tool_call_args.zig",
+      "test": "fuzz: tool_call_args",
+      "budget": 500000
+    },
+    {
+      "name": "config_parse",
+      "module": "src/config/parse.zig",
+      "test": "fuzz: config_parse",
+      "budget": 200000
+    },
+    {
+      "name": "mcp_transport",
+      "module": "src/mcp/transport.zig",
+      "test": "fuzz: mcp_transport",
+      "budget": 500000
+    },
+    {
+      "name": "plugin_package",
+      "module": "src/plugin_package.zig",
+      "test": "fuzz: plugin_package",
+      "budget": 100000
+    },
+    {
+      "name": "skill_frontmatter",
+      "module": "src/skill.zig",
+      "test": "fuzz: skill_frontmatter",
+      "budget": 500000
+    },
+    {
+      "name": "session_serialize",
+      "module": "src/session/serialize.zig",
+      "test": "fuzz: session_serialize",
+      "budget": 200000
+    }
+  ]
+}

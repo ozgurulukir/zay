@@ -33,6 +33,16 @@ pub const terminal_markdown = @import("terminal_markdown");
 pub const mcp = @import("mcp/manager.zig");
 pub const mcp_client = @import("mcp/client.zig");
 pub const mcp_transport = @import("mcp/transport.zig");
+// Pure decoders driven by the fuzz targets in tests/fuzz/. Exported so the
+// fuzz test module can reach them through the `zay` module instead of
+// relative-importing outside its own module path.
+pub const ai_stream_parser = @import("ai/stream_parser.zig");
+pub const ai_responses_events = @import("ai/responses_events.zig");
+pub const ai_tool_call_args = @import("ai/tool_call_args.zig");
+pub const config_parse = @import("config/parse.zig");
+pub const plugin_package = @import("plugin_package.zig");
+pub const lua_manifest = @import("lua/manifest.zig");
+pub const session_serialize = @import("session/serialize.zig");
 pub const runtime = @import("runtime.zig");
 pub const parts = @import("tools/parts.zig");
 pub const vcs = @import("vcs.zig");

@@ -1,0 +1,71 @@
+name: fuzz
+
+# Nightly fuzzing of the external-byte parsers (tests/fuzz/). A normal
+# `zig build test` only replays the checked-in corpus, so this workflow is the
+# long-running gate that explores new inputs. It is also dispatchable by hand.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Cache Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
+
+      - name: Install Zig 0.16.0
+        shell: bash
+        env:
+          ZIG_INSTALL_DIR: ${{ runner.temp }}/zig-toolchain
+        run: bash scripts/install-zig.sh linux-x86_64
+
+      - name: Cache Zig package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/zig
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: zig-pkg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch dependencies
+        shell: bash
+        run: zig build --fetch
+
+      # True fuzzing is the build runner's `--fuzz=<n>` mode; the `fuzz` step
+      # fans it out across tests/fuzz/targets.json with a ReleaseSafe nested
+      # build (Zig 0.16.0's Debug fuzz test runner does not compile) and uses
+      # each target's nightly budget.
+      - name: zig build fuzz
+        shell: bash
+        run: zig build fuzz -Dfuzz-nightly
+
+      # The fuzzer keeps its evolved corpus and per-run inputs under f/, h/,
+      # and v/ inside each target's cache directory. Upload those on failure so
+      # the crashing input can be promoted into tests/fuzz/corpus/<target>/.
+      - name: Upload fuzz workspace
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-workspace-${{ github.run_id }}
+          path: |
+            .zig-cache/fuzz/*/f
+            .zig-cache/fuzz/*/h
+            .zig-cache/fuzz/*/v
+          if-no-files-found: ignore
+          retention-days: 14

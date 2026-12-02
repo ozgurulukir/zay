@@ -207,6 +207,19 @@ pub fn loadInto(
     };
 }
 
+/// Parse one config document from bytes with no filesystem access. Diagnostics
+/// are collected and discarded; the caller owns the returned `Config` and must
+/// call `deinit` on it. This is the pure seam fuzz targets drive (the layered
+/// `load`/`loadInto` paths add file IO and env layers on top of it).
+pub fn parseConfigBytes(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(gpa);
+        diagnostics.deinit(gpa);
+    }
+    return parseFile(gpa, "<fuzz>", bytes, &diagnostics);
+}
+
 /// The pure layering algebra: fold each layer onto the result in
 /// least-to-most-specific order (global, then project, then env), then hydrate
 /// the chosen model against the fully merged provider list. No file IO — every

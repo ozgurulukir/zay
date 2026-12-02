@@ -1,0 +1,1 @@
+{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"reasoning","text":"thinking"},{"type":"tool_call","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo 1\"}"}],"tool_calls":[{"id":"call_1","name":"bash","arguments":"{\"command\":\"echo 1\"}"}]}

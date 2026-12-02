@@ -79,6 +79,43 @@ The authoritative signal for a test run is `zig build test`'s **exit code**, not
 
 - **Windows baseline failure set (#287).** On Windows 11 a non-zero `zig build test` exit is not by itself a regression: compare the failing **test-name set** against this baseline. The set recorded at main 15dc1861 (2026-10-31) was cleared on 2026-11-04: the two deterministic failures (`tools.skill.test.skill resource reads a registered root...` — `C:\outside` is absolute on Windows, so `PathTraversal` fires before the forbidden-byte `InvalidPath`; `lua.concurrency_tests wall-clock timeout resets` — init shared the 1ms manifest deadline) and the `lua.manager plugin load diagnostics prune` / `lua.plugin_api.searchFiles clamps` / `db.http_transport.test.returnsConnectionRefused_whenServerNotListening` flakes are fixed (platform-aware expectations, post-init budget tightening via `sandbox.setWallClockTimeoutMs`, exact-key lookups built with the manager's own `std.fs.path.join` roots, hermetic `plugin_cwd_slot` search roots, and a connect-phase normalization in `http_transport.fetchUnbounded` that maps the Windows NTSTATUS refusal (`error.Unexpected`) to `ConnectionRefused` so the strict assertion holds on every platform). `zig build test-plugin` is 9/9 since the Lua test harness wall-clock moved from the 5s dispatch default to 60s (#321 — real pwsh→rg subprocess chains legitimately exceed 5s under load). Remaining known load flakes (pass in isolation, come and go between runs): `session.test.initFromConfig ... external service offline` and the git-fixture `tui.lane_lifecycle` tests under suite load — the failure migrates between them (`S11: a cancelled spawned worker ...` with `TestUnexpectedError`, `S17: collectParkedLanes ...` with `GitCommandFailed`). The adjacent `modelsdev.vendored.failed err=FileNotFound` warn is unrelated noise: it prints in every suite run because the vendored `api.json` sits next to the *installed* binary, not the test binary. Run the suite cleanly (no concurrent builds — concurrency wedges the run and flips timing flakes) and re-run a failing test filtered before diagnosing. On this box the build runner itself can also die in the configure phase (`unable to read results of configure phase ... FileNotFound`, looks like AV interference with freshly-written `.zig-cache/tmp`); the freshly compiled `test.exe` under `.zig-cache/o/` (the ~33+ MB one, not a sub-suite binary) is authoritative — run it directly and read the `N passed; M skipped; K failed` stderr tail.
 
+### Fuzzing external-byte parsers
+
+The decoders that consume network, tool, config, manifest, and session bytes
+have `std.testing.fuzz` targets under `tests/fuzz/`. Target metadata lives in
+`tests/fuzz/targets.json`; seeds live in `tests/fuzz/corpus/<target>/`.
+
+`zig build test` replays only the checked-in corpus (plus one empty input), so
+the normal suite stays fast. Use the `fuzz` step for real exploration:
+
+```bash
+# Run one target for 200 iterations.
+zig build fuzz -Dfuzz-target=stream_parser -Dfuzz-budget=200
+
+# Run every target with the short default budget (1000 iterations).
+zig build fuzz
+```
+
+The first run compiles every target in its own cache directory, so a full local
+pass takes a few minutes even at a small budget. Target names are the `name`
+fields in `tests/fuzz/targets.json`.
+
+`zig build fuzz` delegates to `scripts/fuzz.py`, which invokes
+`zig build test --fuzz=<budget> -Dtest-filter='fuzz: <target>'` once per target
+with its own `.zig-cache/fuzz/<target>` cache directory (Zig's test cache key
+does not include the filter, so sharing one would run the wrong target). It
+builds in `ReleaseSafe`: Zig 0.16.0's Debug fuzz test runner does not compile
+its error-reporting path, while `ReleaseSafe` keeps the safety checks that turn
+a bad decode into a fuzz failure. A crashing input is stored under
+`.zig-cache/fuzz/<target>/` (`f/`, `h/`, and `v/`); copy the reproducer into
+`tests/fuzz/corpus/<target>/` so the regular suite covers it from then on.
+
+`.github/workflows/fuzz.yml` runs `zig build fuzz -Dfuzz-nightly` nightly and on
+manual dispatch, which uses each target's `budget` from `tests/fuzz/targets.json`
+and uploads those fuzz directories when a run fails.
+Fuzzing is unsupported on Windows (the Zig build runner's `--fuzz` mode is
+POSIX-only); the corpus-only tests still run there via `zig build test`.
+
 ## Installed artifact verification
 
 - **Stale `zig build install` artifact can silently ship old code.** `zig build install` copies the cached executable to the prefix; a stale `.zig-cache` artifact is copied verbatim, so the installed binary may keep running pre-fix code even after the source is changed — `zig build install` exits 0 and the file timestamp does not move. If a fix appears to have no effect on the installed binary, verify the binary actually contains it (`nm ~/.local/bin/zay | grep <symbol>`) and its mtime advanced; when in doubt, `rm -rf .zig-cache && rm -f <prefix>/bin/zay` then rebuild and install.

@@ -1,0 +1,22 @@
+{
+  "version": "1.0.0",
+  "defaultModel": "openai/gpt-4o-mini",
+  "systemPrompt": "Be brief.",
+  "useResponsesEndpoint": true,
+  "providers": {
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "models": {
+        "gpt-4o-mini": { "reasoningEffort": "low" }
+      }
+    }
+  },
+  "mcpServers": {
+    "local": { "command": "node", "args": ["server.js"] }
+  },
+  "plugins": {
+    "hello": { "enabled": true }
+  },
+  "context": { "maxTokens": 8192 },
+  "toast": { "enabled": true, "durationMs": 3000 }
+}
