@@ -15,6 +15,10 @@ The nested build defaults to `ReleaseSafe`: Zig 0.16.0's Debug test runner does
 not compile its fuzz error path (`*builtin.StackTrace` vs
 `*const debug.StackTrace`), while ReleaseSafe disables error return traces and
 still keeps the safety checks that turn memory bugs into fuzz failures.
+
+Zig 0.16.0 calls `step.fail()` when the fuzzer finds a crash, but the parent
+`zig build` process still exits 0. The runner's diagnostics and its reproducer
+file are the real failure signal, so both are checked below.
 """
 
 from __future__ import annotations
@@ -27,6 +31,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS_FILE = ROOT / "tests" / "fuzz" / "targets.json"
+
+FUZZ_CRASH_MARKERS = (
+    "input saved to",
+    "exited with code",
+    "terminated with signal",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -60,12 +70,38 @@ def parse_args() -> argparse.Namespace:
         default="ReleaseSafe",
         help="optimization mode for the nested build (default: ReleaseSafe)",
     )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=1800,
+        metavar="SECONDS",
+        help="per-target wall-clock limit (default: 1800; 0 disables)",
+    )
     return parser.parse_args()
 
 
 def load_targets() -> tuple[list[dict], int]:
-    data = json.loads(TARGETS_FILE.read_text())
-    return data["targets"], data.get("default_budget", 1000)
+    try:
+        data = json.loads(TARGETS_FILE.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"cannot read {TARGETS_FILE.relative_to(ROOT)}: {exc}") from exc
+    targets = data.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise SystemExit(f"{TARGETS_FILE.relative_to(ROOT)}: 'targets' must be a non-empty list")
+    for target in targets:
+        missing = {"name", "test", "module", "budget"} - target.keys()
+        if missing:
+            raise SystemExit(f"invalid fuzz target {target!r}: missing {sorted(missing)}")
+    return targets, data.get("default_budget", 1000)
+
+
+def crash_files(cache_dir: Path) -> dict[str, int]:
+    """Snapshot reproducer paths and mtimes under a target's cache directory."""
+    return {
+        str(path): path.stat().st_mtime_ns
+        for path in cache_dir.glob("**/f/crash")
+        if path.is_file()
+    }
 
 
 def main() -> int:
@@ -84,6 +120,9 @@ def main() -> int:
 
     if args.budget is not None and args.budget <= 0:
         print("--budget must be positive", file=sys.stderr)
+        return 2
+    if args.timeout < 0:
+        print("--timeout must be non-negative", file=sys.stderr)
         return 2
     if default_budget <= 0:
         print("targets.json default_budget must be positive", file=sys.stderr)
@@ -113,13 +152,41 @@ def main() -> int:
         ]
         print(f"==> fuzz {target['name']} ({target['module']}), budget={budget}")
         print("    " + " ".join(command), flush=True)
-        completed = subprocess.run(command, cwd=ROOT)
-        if completed.returncode != 0:
-            failures.append(target["name"])
-            print(
-                f"fuzz {target['name']} failed with exit code {completed.returncode}",
-                file=sys.stderr,
+
+        before = crash_files(cache_dir)
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=args.timeout or None,
             )
+        except subprocess.TimeoutExpired as exc:
+            completed = exc
+
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        if stdout:
+            print(stdout, end="" if stdout.endswith("\n") else "\n")
+        if stderr:
+            print(stderr, file=sys.stderr, end="" if stderr.endswith("\n") else "\n")
+
+        after = crash_files(cache_dir)
+        new_crash = any(path not in before or stamp != before[path] for path, stamp in after.items())
+        timed_out = isinstance(completed, subprocess.TimeoutExpired)
+        crashed = (
+            timed_out
+            or completed.returncode not in (None, 0)
+            or any(marker in stdout + "\n" + stderr for marker in FUZZ_CRASH_MARKERS)
+            or new_crash
+        )
+        if crashed:
+            failures.append(target["name"])
+            reason = "timed out" if timed_out else "fuzzer reported a crash"
+            print(f"fuzz {target['name']} failed: {reason}", file=sys.stderr)
+            for path in sorted(set(after) - set(before)):
+                print(f"reproducer: {Path(path).relative_to(ROOT)}", file=sys.stderr)
 
     if failures:
         print(f"failed targets: {', '.join(failures)}", file=sys.stderr)
