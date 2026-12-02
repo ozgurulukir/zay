@@ -164,7 +164,11 @@ pub const Content = struct {
             const selected = match_idx == self.state.selection;
             const screen_row = viewport.screenRow(match_idx);
             var label_buf: [64]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch label_buf[0..];
+            // A pathologically long role overflows the fixed buffer; keep the
+            // index and drop the role rather than panicking or rendering an
+            // uninitialized buffer.
+            const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch
+                std.fmt.bufPrint(&label_buf, "{d}  ", .{m.message_index}) catch "…";
             try panel.commandLine(&surface, screen_row, label, ctx, selected, p);
             if (m.snippet.len > 0 and width > 24) {
                 const desc_style = if (selected) p.selected_item else p.thinking_body;
