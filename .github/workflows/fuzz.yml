@@ -47,6 +47,13 @@ jobs:
         shell: bash
         run: zig build --fetch
 
+      - name: Cache Zig fuzz workspace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .zig-cache/fuzz
+          key: zig-fuzz-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'tests/fuzz/**', 'build.zig', 'build.zig.zon') }}
+          restore-keys: zig-fuzz-cache-${{ runner.os }}-${{ runner.arch }}-
+
       # True fuzzing is the build runner's `--fuzz=<n>` mode; the `fuzz` step
       # fans it out across tests/fuzz/targets.json with a ReleaseSafe nested
       # build (Zig 0.16.0's Debug fuzz test runner does not compile) and uses
@@ -56,16 +63,16 @@ jobs:
         run: zig build fuzz -Dfuzz-nightly
 
       # The fuzzer keeps its evolved corpus and per-run inputs under f/, h/,
-      # and v/ inside each target's cache directory. Upload those on failure so
-      # the crashing input can be promoted into tests/fuzz/corpus/<target>/.
+      # and v/ inside each target's cache directory. Upload only reproducers
+      # (f/crash and v/) on failure so they can be promoted into
+      # tests/fuzz/corpus/<target>/.
       - name: Upload fuzz workspace
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fuzz-workspace-${{ github.run_id }}
           path: |
-            .zig-cache/fuzz/*/f
-            .zig-cache/fuzz/*/h
+            .zig-cache/fuzz/*/f/crash
             .zig-cache/fuzz/*/v
           if-no-files-found: ignore
           retention-days: 14
