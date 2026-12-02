@@ -289,7 +289,9 @@ fn writeBlobImpl(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, bytes
     deleteBlobFile(gpa, io, home_dir) catch |err| {
         if (err != error.FileNotFound) {
             log.warn("auth.json cleanup failed ({s}); scrubbing file", .{@errorName(err)});
-            writeBlobFile(gpa, io, home_dir, "{}") catch {};
+            writeBlobFile(gpa, io, home_dir, "{}") catch |scrub_err| {
+                log.warn("auth.json scrub failed ({s})", .{@errorName(scrub_err)});
+            };
         }
     };
 }

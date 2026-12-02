@@ -265,7 +265,6 @@ pub const BackgroundManager = struct {
         var child: ?std.process.Child = null;
         defer if (child) |*c| {
             c.kill(io);
-            _ = c.wait(io) catch {};
         };
 
         child = switch (opts.command_mode) {
