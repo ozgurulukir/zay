@@ -11,6 +11,7 @@ The codebase enforces strict hierarchical module layering:
 1. **`lib/` (Leaf Utility Layer):**
    - Contains pure leaf modules (`bounded_queue.zig`, `counting_allocator.zig`, `logger.zig`, `platform.zig`, `terminal_markdown.zig`, `websocket.zig`).
    - **`INV-LEAF-1` Invariant:** Modules in `lib/` must **NEVER** import anything from `src/` (0 reverse dependencies).
+     Enforced by `scripts/check_boundaries.py`: any `@import` in `lib/` that resolves under `src/` fails CI.
    - Must be independently compilable and testable as standalone packages.
 2. **`src/tools/` & `src/ai/` (Adapters & Execution Primitives):**
    - Protocol clients (`responses_core.zig`, `openai_compatible.zig`), SSE parsers (`stream_part.zig`, `responses_events.zig`), wire serializers (`responses_request.zig`), and tool safety/validation (`executor_safety.zig`, `executor_validation.zig`).
@@ -21,6 +22,11 @@ The codebase enforces strict hierarchical module layering:
 4. **`src/tui/` (Presentation & View Layer):**
    - User interface, terminal rendering via libvaxis/vxfw, and keyboard/mouse event dispatch.
    - **`INV-WIDGET-1` Invariant:** Leaf widgets under `src/tui/widgets/` must never import `src/tui.zig` or hold pointers to `App`; they receive pure view models, scalar state, and `*const Palette` by props. Allowed mutable pointer exceptions: `InputProps.input_field: *vxfw.TextField` (required by `vxfw` for widget focus identity) and `diff.zig` (`*diff_viewer.State` + field pointers, accepted debt). `drawRoot` may write only `app.frame_geometry` (the single draw-owned `App` field); no other `draw*` function may mutate `App` state. Rule going forward: leaf widgets take props/view models; lifecycle modules take narrow ctx structs; a new `App` accessor is added only when a non-widget, non-lifecycle caller needs it.
+     Enforced by `scripts/check_boundaries.py`: any `@import` in `src/tui/widgets/**` that resolves to the `src/tui.zig` umbrella fails CI.
+
+### Decision-module purity contract
+
+Modules that make decisions without side effects — `src/context/compaction.zig`, `src/ai/model_compat.zig`, and `src/sigil_query.zig` — must not perform I/O, read a clock, spawn a thread, or declare mutable global state above their first `test "` block. Allocation through an explicit `gpa` stays allowed, and the `std.Io.Writer` / `std.Io.Reader` buffer types are permitted. `scripts/check_boundaries.py` enforces this contract; add a module by adding its path to the script's `PURE_MODULES` list.
 
 ## Patterns
 

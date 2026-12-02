@@ -120,6 +120,13 @@ jobs:
         shell: bash
         run: python3 scripts/check_doc_links.py
 
+      # Enforce the architecture invariants: lib/ never imports src/,
+      # widgets never import the tui.zig umbrella, and decision modules stay
+      # pure. Pure Python, so this needs no Zig toolchain.
+      - name: Module boundaries and purity
+        shell: bash
+        run: python3 scripts/check_boundaries.py
+
       # Every store.json entry must match the bytes and version at its pinned
       # commit; on main, also require the catalog to match HEAD so package
       # updates cannot silently drift behind the remote store.
