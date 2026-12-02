@@ -427,6 +427,14 @@ fn loadOne(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Skill {
     defer gpa.free(raw); // success and error paths both free (TD-1)
     var reader = file.reader(io, &.{});
     try reader.interface.readSliceAll(raw);
+    return parseSkillContent(gpa, path, raw);
+}
+
+/// Parse a `SKILL.md` (or loose markdown) document from bytes with no
+/// filesystem access. `raw` is borrowed; every field on the returned `Skill`
+/// is owned by `gpa`. This is the pure seam fuzz targets drive; `loadOne`
+/// reads the file and delegates here.
+pub fn parseSkillContent(gpa: std.mem.Allocator, path: []const u8, raw: []const u8) !Skill {
     const frontmatter = parseFrontmatter(raw);
     const description = frontmatterValue(frontmatter, "description") orelse return error.MissingDescription;
     if (isBlockScalarIndicator(description)) return error.BlockScalarUnsupported;
@@ -453,8 +461,8 @@ fn loadOne(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Skill {
         }
     }
     const base_dir = std.fs.path.dirname(path) orelse ".";
-    // `stripFrontmatter` returns a sub-slice of `raw`, which is freed in this
-    // function's defer — so the body must be duped into owned storage on the Skill.
+    // `stripFrontmatter` returns a sub-slice of the borrowed `raw`, so the body
+    // must be duped into owned storage on the Skill.
     const body = try gpa.dupe(u8, stripFrontmatter(raw));
     errdefer gpa.free(body);
     return .{

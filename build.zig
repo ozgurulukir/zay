@@ -281,6 +281,28 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&addTestRun(b, lib_tests).step);
     }
 
+    // Fuzz targets: a separate test compilation driving the external-byte
+    // decoders through std.testing.fuzz. A normal `zig build test` replays only
+    // the embedded corpus; `zig build fuzz` enables the compiler's fuzz mode
+    // through scripts/fuzz.py. The test-only twin `mod_test` is imported as
+    // `zay`: it already carries `zay_imports`, the mock-server module/options,
+    // the build version options, and `addModuleCSources`, so the fuzz module
+    // links every target decoder exactly like the normal suite.
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("tests/fuzz/fuzz_targets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zay", .module = mod_test },
+        },
+    });
+    const fuzz_tests = b.addTest(.{
+        .root_module = fuzz_mod,
+        .use_llvm = zay_use_llvm,
+        .filters = test_filters,
+    });
+    test_step.dependOn(&addTestRun(b, fuzz_tests).step);
+
     // Benchmarks are standalone executables under bench/, always built
     // ReleaseFast so the numbers are meaningful, and wired only to
     // `zig build bench` — never to the default install or `zig build test`.
@@ -334,6 +356,31 @@ pub fn build(b: *std.Build) void {
         run_lua_tests.addArg("plugins/packages/sitting-duck/test.lua");
         lua_test_step.dependOn(&run_lua_tests.step);
     }
+
+    // Fuzz step. True fuzzing is a build-runner flag (`--fuzz=<n>`), not a
+    // per-artifact setting, so the step delegates to a small stdlib-only
+    // wrapper that runs one filtered `zig build test` per target with its own
+    // local cache dir (avoids contending with this build's cache lock).
+    const fuzz_target = b.option([]const u8, "fuzz-target", "Fuzz target from tests/fuzz/targets.json (default: all)");
+    const fuzz_budget = b.option(u64, "fuzz-budget", "Fuzz iterations per target (default: targets.json default_budget)");
+    const fuzz_nightly = b.option(bool, "fuzz-nightly", "Use each target's nightly budget from targets.json") orelse false;
+    const fuzz_step = b.step("fuzz", "Run std.testing.fuzz targets (see tests/fuzz/targets.json)");
+    const fuzz_cmd = b.addSystemCommand(&.{
+        "python3",
+        b.pathFromRoot("scripts/fuzz.py"),
+        "--zig",
+        b.graph.zig_exe,
+    });
+    if (fuzz_target) |name| {
+        fuzz_cmd.addArg("--target");
+        fuzz_cmd.addArg(name);
+    }
+    if (fuzz_budget) |budget| {
+        fuzz_cmd.addArg("--budget");
+        fuzz_cmd.addArg(b.fmt("{d}", .{budget}));
+    }
+    if (fuzz_nightly) fuzz_cmd.addArg("--nightly");
+    fuzz_step.dependOn(&fuzz_cmd.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
