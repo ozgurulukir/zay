@@ -112,7 +112,8 @@ pub const SessionBackend = struct {
             .turso = null,
             .d1 = null,
             .host_id = try gpa.dupe(u8, host_id),
-            .dialect = .sqlite,
+            // Left null until `migrateBackend` probes the service; a read
+            // before the probe must fail loudly, not silently send SQLite SQL.
         };
     }
 
