@@ -52,11 +52,11 @@ pub fn validateAndCoerceCallArgs(gpa: std.mem.Allocator, schema: tools.Schema, c
     // Some models emit numbers as strings despite the schema (e.g. `offset:"130"`).
     // Coerce those to real JSON numbers so the call passes validation AND dispatch
     // reaches the tool with proper numeric args.
-    const coerced = schema_mod.coerceNumericStrings(gpa, schema, call.arguments) catch return error.OutOfMemory;
+    const coerced = try schema_mod.coerceNumericStrings(gpa, schema, call.arguments);
     errdefer if (coerced) |c| gpa.free(c);
 
     const args = coerced orelse call.arguments;
-    const validation = schema_mod.validateArgs(gpa, schema, args) catch return error.OutOfMemory;
+    const validation = try schema_mod.validateArgs(gpa, schema, args);
     return .{
         .args = args,
         .coerced = coerced,
@@ -259,4 +259,25 @@ test "validateAndCoerceCallArgs coerces quoted booleans" {
     defer result.deinit(gpa);
     try std.testing.expect(result.validation.isValid());
     try std.testing.expectEqualStrings("{\"run_in_background\":true}", result.args);
+}
+
+test "validateAndCoerceCallArgs propagates allocator errors" {
+    const gpa = std.testing.allocator;
+    const props = [_]tools.Schema.Property{
+        .{ .name = "count", .kind = .integer, .description = "", .required = true },
+    };
+    const schema: tools.Schema = .{ .properties = &props };
+    const call: ai.ToolCall = .{
+        .call_id = .{ .value = try gpa.dupe(u8, "call_oom") },
+        .name = try gpa.dupe(u8, "test_tool"),
+        .arguments = try gpa.dupe(u8, "{\"count\":\"42\"}"),
+    };
+    defer {
+        gpa.free(call.call_id.value);
+        gpa.free(call.name);
+        gpa.free(call.arguments);
+    }
+
+    const res = validateAndCoerceCallArgs(std.testing.failing_allocator, schema, call);
+    try std.testing.expectError(error.OutOfMemory, res);
 }

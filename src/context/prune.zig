@@ -268,7 +268,7 @@ fn userMessageHasImage(msg: ai.ChatMessage) bool {
 fn stubImagesInUserMessage(gpa: std.mem.Allocator, msg: ai.ChatMessage) !ai.ChatMessage {
     var srcs: std.ArrayList([]const u8) = .empty;
     defer srcs.deinit(gpa);
-    collectAttachedImageSrcs(gpa, msg.user.content, &srcs) catch {};
+    try collectAttachedImageSrcs(gpa, msg.user.content, &srcs);
 
     var blocks: std.ArrayList(ai.ContentBlock) = .empty;
     errdefer {

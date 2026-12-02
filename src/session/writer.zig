@@ -485,6 +485,9 @@ pub const SessionWriter = struct {
             // when an older entry is still uncommitted — `recordFailure`
             // asserts on a second failure, and later entries must not overtake
             // `failed_entry` in the branch.
+            // `drainQueueSynchronously` records any write failure via
+            // `recordFailure` before returning; ignore its error here so
+            // `restart` still returns the original thread-spawn error.
             if (!has_failed_entry) self.drainQueueSynchronously() catch {};
             return err;
         };

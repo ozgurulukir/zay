@@ -164,7 +164,7 @@ pub const Content = struct {
             const selected = match_idx == self.state.selection;
             const screen_row = viewport.screenRow(match_idx);
             var label_buf: [64]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch unreachable;
+            const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch label_buf[0..];
             try panel.commandLine(&surface, screen_row, label, ctx, selected, p);
             if (m.snippet.len > 0 and width > 24) {
                 const desc_style = if (selected) p.selected_item else p.thinking_body;
@@ -233,4 +233,26 @@ test "State.cycleHit wraps at both ends and formats n/m counter" {
 
     const h_wrap_back = state.cycleHit(false).?;
     try std.testing.expectEqual(@as(usize, 10), h_wrap_back.start);
+}
+
+test "search content handles long role without panicking" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var state: State = .{ .filter_empty = false };
+    defer state.deinit(gpa);
+    try state.matches.append(gpa, .{
+        .message_index = 1,
+        .role = "r" ** 80,
+        .snippet = try gpa.dupe(u8, "match"),
+    });
+    var content: Content = .{ .state = &state };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 80, .height = 5 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surface = try content.widget().draw(ctx);
+    try std.testing.expect(surface.size.height > 0);
 }

@@ -106,7 +106,12 @@ pub const ToastBus = struct {
         var item = &self.items[tail];
         item.* = .{};
         item.level = level;
-        const n = @min(msg.len, msg_capacity);
+        var n = @min(msg.len, msg_capacity);
+        if (n < msg.len) {
+            while (n > 0 and (msg[n] & 0b1100_0000) == 0b1000_0000) {
+                n -= 1;
+            }
+        }
         @memcpy(item.msg[0..n], msg[0..n]);
         item.len = @intCast(n);
         item.deadline_ms = now_ms + self.duration_ms;
@@ -761,4 +766,23 @@ test "Widget.draw wraps a message one cell past content width" {
     try std.testing.expectEqualStrings("│", surface.buffer[15 + 14].char.grapheme);
     // The 14th cell wraps to column 1 of the next content row.
     try std.testing.expectEqualStrings("x", surface.buffer[30 + 1].char.grapheme);
+}
+
+test "ToastBus.push truncates at msg_capacity on UTF-8 boundary" {
+    var bus: ToastBus = .{};
+    bus.init(std.testing.io);
+
+    // Fill 1022 ASCII bytes, then a 3-byte UTF-8 character ("ℹ" = E2 84 B9),
+    // so byte 1024 lands mid-codepoint.
+    var msg: [msg_capacity + 1]u8 = undefined;
+    @memset(msg[0 .. msg_capacity - 2], 'a');
+    @memcpy(msg[msg_capacity - 2 .. msg_capacity + 1], "ℹ");
+
+    bus.push(.info, &msg);
+    var out: [1]Item = undefined;
+    const count = bus.snapshot(&out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    const stored = out[0].message();
+    try std.testing.expectEqual(@as(usize, msg_capacity - 2), stored.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(stored));
 }
