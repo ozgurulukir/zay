@@ -127,6 +127,11 @@ jobs:
         shell: bash
         run: python3 scripts/check_boundaries.py
 
+      # Regression tests for the checker above; same pure-Python constraint.
+      - name: Boundary checker self-tests
+        shell: bash
+        run: python3 scripts/test_check_boundaries.py
+
       # Every store.json entry must match the bytes and version at its pinned
       # commit; on main, also require the catalog to match HEAD so package
       # updates cannot silently drift behind the remote store.
