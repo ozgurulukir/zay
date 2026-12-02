@@ -74,9 +74,10 @@ pub const SessionBackend = struct {
     d1: ?db.D1 = null,
     host_id: []const u8,
     /// Set by `migrateBackend` after the service health probe. Local SQLite and
-    /// the Turso/D1 HTTP backends stay `.sqlite`; a `remote_service` fronting
-    /// PostgreSQL switches to `.postgres`.
-    dialect: Dialect = .sqlite,
+    /// the Turso/D1 HTTP backends initialize to `.sqlite`; `remote_service`
+    /// starts as `null` until `migrateBackend` probes it and sets `.sqlite` or
+    /// `.postgres`.
+    dialect: ?Dialect = null,
 
     pub fn openLocal(gpa: std.mem.Allocator, conn: db.Connection, host_id: []const u8, path: []const u8) !SessionBackend {
         const owned_path = try gpa.dupe(u8, path);
@@ -90,6 +91,7 @@ pub const SessionBackend = struct {
             .turso = null,
             .d1 = null,
             .host_id = try gpa.dupe(u8, host_id),
+            .dialect = .sqlite,
         };
     }
 
@@ -110,6 +112,8 @@ pub const SessionBackend = struct {
             .turso = null,
             .d1 = null,
             .host_id = try gpa.dupe(u8, host_id),
+            // Left null until `migrateBackend` probes the service; a read
+            // before the probe must fail loudly, not silently send SQLite SQL.
         };
     }
 
@@ -131,6 +135,7 @@ pub const SessionBackend = struct {
             .turso = client,
             .d1 = null,
             .host_id = try gpa.dupe(u8, host_id),
+            .dialect = .sqlite,
         };
     }
 
@@ -152,6 +157,7 @@ pub const SessionBackend = struct {
             .turso = null,
             .d1 = client,
             .host_id = try gpa.dupe(u8, host_id),
+            .dialect = .sqlite,
         };
     }
 

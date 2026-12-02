@@ -153,31 +153,12 @@ const load_branch_sql_postgres = loadBranchSql("seq");
 const entries_sql = "select id, parent_id, kind, role, payload_json, created_at_ms, snapshot from session_entries where session_id = ? order by created_at_ms, rowid";
 const entries_sql_postgres = "select id, parent_id, kind, role, payload_json, created_at_ms, snapshot from session_entries where session_id = ? order by created_at_ms, seq";
 
-fn messageBranchProbeSqlFor(dialect: backend_mod.Dialect) []const u8 {
-    return switch (dialect) {
-        .sqlite => message_branch_probe_sql,
-        .postgres => message_branch_probe_sql_postgres,
-    };
-}
-
-fn messageBranchSuffixSqlFor(dialect: backend_mod.Dialect) []const u8 {
-    return switch (dialect) {
-        .sqlite => message_branch_suffix_sql,
-        .postgres => message_branch_suffix_sql_postgres,
-    };
-}
-
-fn loadBranchSqlFor(dialect: backend_mod.Dialect) []const u8 {
-    return switch (dialect) {
-        .sqlite => load_branch_sql,
-        .postgres => load_branch_sql_postgres,
-    };
-}
-
-fn entriesSqlFor(dialect: backend_mod.Dialect) []const u8 {
-    return switch (dialect) {
-        .sqlite => entries_sql,
-        .postgres => entries_sql_postgres,
+fn selectSql(dialect: ?backend_mod.Dialect, sqlite_sql: []const u8, postgres_sql: []const u8) []const u8 {
+    // Remote services must have their dialect probed by migrateBackend before any read.
+    const resolved = dialect orelse unreachable;
+    return switch (resolved) {
+        .sqlite => sqlite_sql,
+        .postgres => postgres_sql,
     };
 }
 
@@ -1517,7 +1498,7 @@ pub const Session = struct {
     /// are returned oldest-first by creation time so siblings keep a stable
     /// order. Caller owns the slice and each record.
     pub fn entries(self: *Session, gpa: std.mem.Allocator) Error![]EntryRecord {
-        const sql = entriesSqlFor(self.manager.backend.dialect);
+        const sql = selectSql(self.manager.backend.dialect, entries_sql, entries_sql_postgres);
         var qres = try self.manager.backend.query(self.manager.io, sql, &.{.{ .text = self.id.slice() }});
         defer qres.deinit();
 
@@ -1535,7 +1516,7 @@ pub const Session = struct {
     fn loadBranch(self: *Session, gpa: std.mem.Allocator) Error![]EntryRecord {
         const leaf_id = self.leaf_entry_id orelse return try gpa.alloc(EntryRecord, 0);
 
-        const sql = loadBranchSqlFor(self.manager.backend.dialect);
+        const sql = selectSql(self.manager.backend.dialect, load_branch_sql, load_branch_sql_postgres);
         var qres = try self.manager.backend.query(self.manager.io, sql, &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
@@ -1559,7 +1540,7 @@ pub const Session = struct {
     fn loadMessageProjection(self: *Session, gpa: std.mem.Allocator) Error!MessageProjection {
         const leaf_id = self.leaf_entry_id orelse return .{ .entries = try gpa.alloc(EntryRecord, 0) };
 
-        var probe = try self.manager.backend.query(self.manager.io, messageBranchProbeSqlFor(self.manager.backend.dialect), &.{
+        var probe = try self.manager.backend.query(self.manager.io, selectSql(self.manager.backend.dialect, message_branch_probe_sql, message_branch_probe_sql_postgres), &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
         });
@@ -1623,7 +1604,7 @@ pub const Session = struct {
         boundary_order: i64,
     ) Error!MessageProjection {
         const leaf_id = self.leaf_entry_id orelse return .{ .entries = try gpa.alloc(EntryRecord, 0) };
-        var qres = try self.manager.backend.query(self.manager.io, messageBranchSuffixSqlFor(self.manager.backend.dialect), &.{
+        var qres = try self.manager.backend.query(self.manager.io, selectSql(self.manager.backend.dialect, message_branch_suffix_sql, message_branch_suffix_sql_postgres), &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
             .{ .text = expected_summary_id[0..] },
@@ -2363,8 +2344,8 @@ test "postgres read SQL orders by seq and never references rowid" {
     // The SQLite path keeps its rowid tie-break.
     try std.testing.expect(std.mem.indexOf(u8, message_branch_probe_sql, "branch.rowid") != null);
     try std.testing.expect(std.mem.indexOf(u8, message_branch_suffix_sql, "and branch.rowid >= ?") != null);
-    try std.testing.expectEqualStrings(message_branch_probe_sql, messageBranchProbeSqlFor(.sqlite));
-    try std.testing.expectEqualStrings(probe, messageBranchProbeSqlFor(.postgres));
+    try std.testing.expectEqualStrings(message_branch_probe_sql, selectSql(.sqlite, message_branch_probe_sql, message_branch_probe_sql_postgres));
+    try std.testing.expectEqualStrings(probe, selectSql(.postgres, message_branch_probe_sql, message_branch_probe_sql_postgres));
 }
 
 test "session compaction boundary replaces summarized prefix" {
@@ -3622,7 +3603,7 @@ test "postgres companion reads branch trees through seq ordering" {
 
     var manager = try SessionManager.initRemote(gpa, std.testing.io, url, null, "postgres-test-host");
     defer manager.deinit();
-    try std.testing.expectEqual(backend_mod.Dialect.postgres, manager.backend.dialect);
+    try std.testing.expectEqual(@as(?backend_mod.Dialect, .postgres), manager.backend.dialect);
 
     manager.deleteSession(session_id) catch {};
     var session = try manager.create("/tmp/zay-pg-test", .{ .id = session_id });
