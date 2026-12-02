@@ -2360,7 +2360,7 @@ test "postgres read SQL orders by seq and never references rowid" {
     try std.testing.expect(std.mem.indexOf(u8, branch, "order by created_at_ms, seq") != null);
     try std.testing.expect(std.mem.indexOf(u8, entries, "order by created_at_ms, seq") != null);
 
-    // The SQLite path stays on its rowid tie-break, byte-for-byte.
+    // The SQLite path keeps its rowid tie-break.
     try std.testing.expect(std.mem.indexOf(u8, message_branch_probe_sql, "branch.rowid") != null);
     try std.testing.expect(std.mem.indexOf(u8, message_branch_suffix_sql, "and branch.rowid >= ?") != null);
     try std.testing.expectEqualStrings(message_branch_probe_sql, messageBranchProbeSqlFor(.sqlite));
