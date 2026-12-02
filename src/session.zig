@@ -76,52 +76,110 @@ fn checkBranchDepth(row: []const backend_mod.Value) Error!void {
     if (depth >= branch_depth_max) return error.CycleDetected;
 }
 
-const message_branch_probe_sql = std.fmt.comptimePrint(
-    \\with recursive branch(session_id, id, parent_id, kind, role, created_at_ms, snapshot, rowid, depth) as (
-    \\  select session_id, id, parent_id, kind, role, created_at_ms, snapshot, rowid, 0
-    \\    from session_entries where session_id = ? and id = ?
-    \\  union all
-    \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.created_at_ms, e.snapshot, e.rowid, branch.depth + 1
-    \\    from session_entries e join branch
-    \\      on e.session_id = branch.session_id and e.id = branch.parent_id
-    \\    where branch.parent_id is not null and branch.depth < {d}
-    \\)
-    \\select branch.id, branch.parent_id, branch.kind, branch.role,
-    \\       case
-    \\         when not exists (select 1 from branch where kind = 'compaction') then e.payload_json
-    \\         when branch.id = (
-    \\           select newest.id from branch newest where newest.kind = 'compaction'
-    \\           order by newest.created_at_ms desc, newest.rowid desc limit 1
-    \\         ) then e.payload_json
-    \\         else null
-    \\       end as payload_json,
-    \\       branch.created_at_ms, branch.snapshot, branch.rowid, branch.depth
-    \\  from branch join session_entries e
-    \\    on e.session_id = branch.session_id and e.id = branch.id
-    \\ order by branch.created_at_ms, branch.rowid
-, .{branch_depth_max});
+/// Build the branch probe SQL for one ordering column. SQLite has `rowid`;
+/// PostgreSQL uses the `seq` identity column added by remote migration v11.
+fn messageBranchProbeSql(comptime order_column: []const u8) []const u8 {
+    return std.fmt.comptimePrint(
+        \\with recursive branch(session_id, id, parent_id, kind, role, created_at_ms, snapshot, {s}, depth) as (
+        \\  select session_id, id, parent_id, kind, role, created_at_ms, snapshot, {s}, 0
+        \\    from session_entries where session_id = ? and id = ?
+        \\  union all
+        \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.created_at_ms, e.snapshot, e.{s}, branch.depth + 1
+        \\    from session_entries e join branch
+        \\      on e.session_id = branch.session_id and e.id = branch.parent_id
+        \\    where branch.parent_id is not null and branch.depth < {d}
+        \\)
+        \\select branch.id, branch.parent_id, branch.kind, branch.role,
+        \\       case
+        \\         when not exists (select 1 from branch where kind = 'compaction') then e.payload_json
+        \\         when branch.id = (
+        \\           select newest.id from branch newest where newest.kind = 'compaction'
+        \\           order by newest.created_at_ms desc, newest.{s} desc limit 1
+        \\         ) then e.payload_json
+        \\         else null
+        \\       end as payload_json,
+        \\       branch.created_at_ms, branch.snapshot, branch.{s}, branch.depth
+        \\  from branch join session_entries e
+        \\    on e.session_id = branch.session_id and e.id = branch.id
+        \\ order by branch.created_at_ms, branch.{s}
+    , .{ order_column, order_column, order_column, branch_depth_max, order_column, order_column, order_column });
+}
 
-const message_branch_suffix_sql = std.fmt.comptimePrint(
-    \\with recursive branch(session_id, id, parent_id, kind, role, created_at_ms, snapshot, rowid, depth) as (
-    \\  select session_id, id, parent_id, kind, role, created_at_ms, snapshot, rowid, 0
-    \\    from session_entries where session_id = ? and id = ?
-    \\  union all
-    \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.created_at_ms, e.snapshot, e.rowid, branch.depth + 1
-    \\    from session_entries e join branch
-    \\      on e.session_id = branch.session_id and e.id = branch.parent_id
-    \\    where branch.parent_id is not null and branch.depth < {d}
-    \\)
-    \\select branch.id, branch.parent_id, branch.kind, branch.role,
-    \\       case
-    \\         when branch.id = ? or branch.kind in ('message', 'branch_summary') then e.payload_json
-    \\         else null
-    \\       end as payload_json,
-    \\       branch.created_at_ms, branch.snapshot, branch.rowid, branch.depth
-    \\  from branch join session_entries e
-    \\    on e.session_id = branch.session_id and e.id = branch.id
-    \\ where branch.created_at_ms > ? or (branch.created_at_ms = ? and branch.rowid >= ?)
-    \\ order by branch.created_at_ms, branch.rowid
-, .{branch_depth_max});
+fn messageBranchSuffixSql(comptime order_column: []const u8) []const u8 {
+    return std.fmt.comptimePrint(
+        \\with recursive branch(session_id, id, parent_id, kind, role, created_at_ms, snapshot, {s}, depth) as (
+        \\  select session_id, id, parent_id, kind, role, created_at_ms, snapshot, {s}, 0
+        \\    from session_entries where session_id = ? and id = ?
+        \\  union all
+        \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.created_at_ms, e.snapshot, e.{s}, branch.depth + 1
+        \\    from session_entries e join branch
+        \\      on e.session_id = branch.session_id and e.id = branch.parent_id
+        \\    where branch.parent_id is not null and branch.depth < {d}
+        \\)
+        \\select branch.id, branch.parent_id, branch.kind, branch.role,
+        \\       case
+        \\         when branch.id = ? or branch.kind in ('message', 'branch_summary') then e.payload_json
+        \\         else null
+        \\       end as payload_json,
+        \\       branch.created_at_ms, branch.snapshot, branch.{s}, branch.depth
+        \\  from branch join session_entries e
+        \\    on e.session_id = branch.session_id and e.id = branch.id
+        \\ where branch.created_at_ms > ? or (branch.created_at_ms = ? and branch.{s} >= ?)
+        \\ order by branch.created_at_ms, branch.{s}
+    , .{ order_column, order_column, order_column, branch_depth_max, order_column, order_column, order_column });
+}
+
+fn loadBranchSql(comptime order_column: []const u8) []const u8 {
+    return std.fmt.comptimePrint(
+        \\with recursive branch(session_id, id, parent_id, kind, role, payload_json, created_at_ms, snapshot, {s}, depth) as (
+        \\  select session_id, id, parent_id, kind, role, payload_json, created_at_ms, snapshot, {s}, 0
+        \\    from session_entries where session_id = ? and id = ?
+        \\  union all
+        \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.payload_json, e.created_at_ms, e.snapshot, e.{s}, branch.depth + 1
+        \\    from session_entries e join branch
+        \\      on e.session_id = branch.session_id and e.id = branch.parent_id
+        \\    where branch.parent_id is not null and branch.depth < {d}
+        \\)
+        \\select id, parent_id, kind, role, payload_json, created_at_ms, snapshot, depth from branch order by created_at_ms, {s}
+    , .{ order_column, order_column, order_column, branch_depth_max, order_column });
+}
+
+const message_branch_probe_sql = messageBranchProbeSql("rowid");
+const message_branch_probe_sql_postgres = messageBranchProbeSql("seq");
+const message_branch_suffix_sql = messageBranchSuffixSql("rowid");
+const message_branch_suffix_sql_postgres = messageBranchSuffixSql("seq");
+const load_branch_sql = loadBranchSql("rowid");
+const load_branch_sql_postgres = loadBranchSql("seq");
+const entries_sql = "select id, parent_id, kind, role, payload_json, created_at_ms, snapshot from session_entries where session_id = ? order by created_at_ms, rowid";
+const entries_sql_postgres = "select id, parent_id, kind, role, payload_json, created_at_ms, snapshot from session_entries where session_id = ? order by created_at_ms, seq";
+
+fn messageBranchProbeSqlFor(dialect: backend_mod.Dialect) []const u8 {
+    return switch (dialect) {
+        .sqlite => message_branch_probe_sql,
+        .postgres => message_branch_probe_sql_postgres,
+    };
+}
+
+fn messageBranchSuffixSqlFor(dialect: backend_mod.Dialect) []const u8 {
+    return switch (dialect) {
+        .sqlite => message_branch_suffix_sql,
+        .postgres => message_branch_suffix_sql_postgres,
+    };
+}
+
+fn loadBranchSqlFor(dialect: backend_mod.Dialect) []const u8 {
+    return switch (dialect) {
+        .sqlite => load_branch_sql,
+        .postgres => load_branch_sql_postgres,
+    };
+}
+
+fn entriesSqlFor(dialect: backend_mod.Dialect) []const u8 {
+    return switch (dialect) {
+        .sqlite => entries_sql,
+        .postgres => entries_sql_postgres,
+    };
+}
 
 /// The backend selection a caller wants the session store to come from.
 /// Borrowed strings — a picker builds it from the live config right before
@@ -1459,7 +1517,7 @@ pub const Session = struct {
     /// are returned oldest-first by creation time so siblings keep a stable
     /// order. Caller owns the slice and each record.
     pub fn entries(self: *Session, gpa: std.mem.Allocator) Error![]EntryRecord {
-        const sql = "select id, parent_id, kind, role, payload_json, created_at_ms, snapshot from session_entries where session_id = ? order by created_at_ms, rowid";
+        const sql = entriesSqlFor(self.manager.backend.dialect);
         var qres = try self.manager.backend.query(self.manager.io, sql, &.{.{ .text = self.id.slice() }});
         defer qres.deinit();
 
@@ -1477,18 +1535,7 @@ pub const Session = struct {
     fn loadBranch(self: *Session, gpa: std.mem.Allocator) Error![]EntryRecord {
         const leaf_id = self.leaf_entry_id orelse return try gpa.alloc(EntryRecord, 0);
 
-        const sql = std.fmt.comptimePrint(
-            \\with recursive branch(session_id, id, parent_id, kind, role, payload_json, created_at_ms, snapshot, rowid, depth) as (
-            \\  select session_id, id, parent_id, kind, role, payload_json, created_at_ms, snapshot, rowid, 0
-            \\    from session_entries where session_id = ? and id = ?
-            \\  union all
-            \\  select e.session_id, e.id, e.parent_id, e.kind, e.role, e.payload_json, e.created_at_ms, e.snapshot, e.rowid, branch.depth + 1
-            \\    from session_entries e join branch
-            \\      on e.session_id = branch.session_id and e.id = branch.parent_id
-            \\    where branch.parent_id is not null and branch.depth < {d}
-            \\)
-            \\select id, parent_id, kind, role, payload_json, created_at_ms, snapshot, depth from branch order by created_at_ms, rowid
-        , .{branch_depth_max});
+        const sql = loadBranchSqlFor(self.manager.backend.dialect);
         var qres = try self.manager.backend.query(self.manager.io, sql, &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
@@ -1512,7 +1559,7 @@ pub const Session = struct {
     fn loadMessageProjection(self: *Session, gpa: std.mem.Allocator) Error!MessageProjection {
         const leaf_id = self.leaf_entry_id orelse return .{ .entries = try gpa.alloc(EntryRecord, 0) };
 
-        var probe = try self.manager.backend.query(self.manager.io, message_branch_probe_sql, &.{
+        var probe = try self.manager.backend.query(self.manager.io, messageBranchProbeSqlFor(self.manager.backend.dialect), &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
         });
@@ -1559,12 +1606,12 @@ pub const Session = struct {
             .int => |value| value,
             else => return .{ .entries = try self.loadBranch(gpa) },
         };
-        const boundary_rowid = switch (boundary_row[7]) {
+        const boundary_order = switch (boundary_row[7]) {
             .int => |value| value,
             else => return .{ .entries = try self.loadBranch(gpa) },
         };
         const summary_id = try readBranchProbeId(summary_row);
-        return try self.loadProjectedSuffix(gpa, first_kept_id, summary_id, boundary_created_at_ms, boundary_rowid);
+        return try self.loadProjectedSuffix(gpa, first_kept_id, summary_id, boundary_created_at_ms, boundary_order);
     }
 
     fn loadProjectedSuffix(
@@ -1573,16 +1620,16 @@ pub const Session = struct {
         first_kept_id: [entry_id_len]u8,
         expected_summary_id: [entry_id_len]u8,
         boundary_created_at_ms: i64,
-        boundary_rowid: i64,
+        boundary_order: i64,
     ) Error!MessageProjection {
         const leaf_id = self.leaf_entry_id orelse return .{ .entries = try gpa.alloc(EntryRecord, 0) };
-        var qres = try self.manager.backend.query(self.manager.io, message_branch_suffix_sql, &.{
+        var qres = try self.manager.backend.query(self.manager.io, messageBranchSuffixSqlFor(self.manager.backend.dialect), &.{
             .{ .text = self.id.slice() },
             .{ .text = leaf_id.slice() },
             .{ .text = expected_summary_id[0..] },
             .{ .int = boundary_created_at_ms },
             .{ .int = boundary_created_at_ms },
-            .{ .int = boundary_rowid },
+            .{ .int = boundary_order },
         });
         defer qres.deinit();
         if (qres.rows.len == 0) return .{ .entries = try self.loadBranch(gpa) };
@@ -2297,6 +2344,29 @@ test "findLatest and list match sessions across cwd spellings" {
     try std.testing.expectEqualStrings("/tmp/zay/", summaries[0].cwd);
 }
 
+test "postgres read SQL orders by seq and never references rowid" {
+    const probe = message_branch_probe_sql_postgres;
+    const suffix = message_branch_suffix_sql_postgres;
+    const branch = load_branch_sql_postgres;
+    const entries = entries_sql_postgres;
+
+    try std.testing.expect(std.mem.indexOf(u8, probe, "rowid") == null);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "rowid") == null);
+    try std.testing.expect(std.mem.indexOf(u8, branch, "rowid") == null);
+    try std.testing.expect(std.mem.indexOf(u8, entries, "rowid") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, probe, "order by branch.created_at_ms, branch.seq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "and branch.seq >= ?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, branch, "order by created_at_ms, seq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, entries, "order by created_at_ms, seq") != null);
+
+    // The SQLite path stays on its rowid tie-break, byte-for-byte.
+    try std.testing.expect(std.mem.indexOf(u8, message_branch_probe_sql, "branch.rowid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message_branch_suffix_sql, "and branch.rowid >= ?") != null);
+    try std.testing.expectEqualStrings(message_branch_probe_sql, messageBranchProbeSqlFor(.sqlite));
+    try std.testing.expectEqualStrings(probe, messageBranchProbeSqlFor(.postgres));
+}
+
 test "session compaction boundary replaces summarized prefix" {
     const gpa = std.testing.allocator;
     var manager = try SessionManager.init(gpa, std.testing.io, ":memory:");
@@ -2374,7 +2444,7 @@ test "session message queries omit compacted prefix payloads" {
     try std.testing.expectEqual(@as(usize, 5), probe.rows.len);
     var found_summary = false;
     var boundary_created_at_ms: ?i64 = null;
-    var boundary_rowid: ?i64 = null;
+    var boundary_order: ?i64 = null;
     for (probe.rows) |row| {
         const id = switch (row[0]) {
             .text => |text| text,
@@ -2385,7 +2455,7 @@ test "session message queries omit compacted prefix payloads" {
                 .int => |value| value,
                 else => return error.CorruptData,
             };
-            boundary_rowid = switch (row[7]) {
+            boundary_order = switch (row[7]) {
                 .int => |value| value,
                 else => return error.CorruptData,
             };
@@ -2409,7 +2479,7 @@ test "session message queries omit compacted prefix payloads" {
         .{ .text = id_compaction[0..] },
         .{ .int = boundary_created_at_ms orelse return error.CorruptData },
         .{ .int = boundary_created_at_ms orelse return error.CorruptData },
-        .{ .int = boundary_rowid orelse return error.CorruptData },
+        .{ .int = boundary_order orelse return error.CorruptData },
     });
     defer suffix.deinit();
     try std.testing.expectEqual(@as(usize, 3), suffix.rows.len);
@@ -3543,4 +3613,57 @@ test {
     // inline storage tests silently vanish from `zig build test`.
     _ = lane_manifest;
     _ = @import("session/backend.zig");
+}
+test "postgres companion reads branch trees through seq ordering" {
+    const raw_url = std.c.getenv("ZAY_TEST_POSTGRES_COMPANION_URL") orelse return error.SkipZigTest;
+    const url = std.mem.span(raw_url);
+    const gpa = std.testing.allocator;
+    const session_id = "0123456789abcdef0123456789abcdfe";
+
+    var manager = try SessionManager.initRemote(gpa, std.testing.io, url, null, "postgres-test-host");
+    defer manager.deinit();
+    try std.testing.expectEqual(backend_mod.Dialect.postgres, manager.backend.dialect);
+
+    manager.deleteSession(session_id) catch {};
+    var session = try manager.create("/tmp/zay-pg-test", .{ .id = session_id });
+
+    var id_old: [entry_id_len]u8 = undefined;
+    var id_kept: [entry_id_len]u8 = undefined;
+    var id_compaction: [entry_id_len]u8 = undefined;
+    var id_after: [entry_id_len]u8 = undefined;
+    try appendTextEntry(&session, gpa, .user, "old one", &id_old);
+    try appendTextEntry(&session, gpa, .user, "keep me", &id_kept);
+    try session.appendCompaction(id_kept[0..], "POSTGRES SUMMARY", &id_compaction);
+    try appendTextEntry(&session, gpa, .assistant, "after compaction", &id_after);
+
+    const messages = try session.messages(gpa);
+    try expectProjectionText(messages, gpa, .{ "POSTGRES SUMMARY", "keep me", "after compaction" });
+
+    const entries = try session.entries(gpa);
+    defer {
+        for (entries) |*entry| entry.deinit(gpa);
+        gpa.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+
+    // A fresh manager forces a fresh health probe and migration check; the
+    // resumed session must still read the tree through the Postgres seq path.
+    var resumed_manager = try SessionManager.initRemote(gpa, std.testing.io, url, null, "postgres-test-host");
+    defer resumed_manager.deinit();
+    var resumed = try resumed_manager.@"resume"(session_id);
+    const resumed_messages = try resumed.messages(gpa);
+    try expectProjectionText(resumed_messages, gpa, .{ "POSTGRES SUMMARY", "keep me", "after compaction" });
+
+    resumed_manager.deleteSession(session_id) catch {};
+}
+
+fn expectProjectionText(messages: []ai.ChatMessage, gpa: std.mem.Allocator, expected: [3][]const u8) !void {
+    defer {
+        for (messages) |*message| deinitMessage(gpa, message);
+        gpa.free(messages);
+    }
+    try std.testing.expectEqual(@as(usize, 3), messages.len);
+    for (messages, 0..) |*message, index| {
+        try std.testing.expectEqualStrings(expected[index], message.text());
+    }
 }
