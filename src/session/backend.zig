@@ -52,6 +52,11 @@ pub const BackendKind = enum {
     }
 };
 
+/// SQL dialect of a remote store. `.remote_service` can front either dialect
+/// (the companion service reports it from its health probe), so read SQL must
+/// select its ordering column from this field, not from the backend tag alone.
+pub const Dialect = enum { sqlite, postgres };
+
 pub const SqlParam = db.Value;
 pub const QueryResult = db.service.QueryResult;
 pub const Value = db.Value;
@@ -68,6 +73,10 @@ pub const SessionBackend = struct {
     turso: ?db.Turso = null,
     d1: ?db.D1 = null,
     host_id: []const u8,
+    /// Set by `migrateBackend` after the service health probe. Local SQLite and
+    /// the Turso/D1 HTTP backends stay `.sqlite`; a `remote_service` fronting
+    /// PostgreSQL switches to `.postgres`.
+    dialect: Dialect = .sqlite,
 
     pub fn openLocal(gpa: std.mem.Allocator, conn: db.Connection, host_id: []const u8, path: []const u8) !SessionBackend {
         const owned_path = try gpa.dupe(u8, path);
