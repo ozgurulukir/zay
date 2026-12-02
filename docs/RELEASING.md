@@ -35,7 +35,7 @@ panel's About tab.
    suffix in `.version` and its own changelog heading. (0.11.6 shipped the
    entry on main only, after the tag was published - this convention is what
    prevents a repeat.) Changelog entries are plain text: control characters
-   other than newline and tab are rejected by the `ci` workflow's docs job  - 
+   other than newline and tab are rejected by the `ci` workflow's docs job -
    raw control bytes once corrupted four words in the `0.11.10` entry and the
    damage is invisible in terminals and most viewers.
 3. Tag the commit you want to ship and push that tag. Remove the leading `v`
@@ -70,7 +70,7 @@ git push origin "$RELEASE_TAG"
 ## What the workflow produces
 
 - `zay-linux-x86_64` + `zay-linux-x86_64.sha256`
-- `zay-linux-x86_64.debug` + `zay-linux-x86_64.debug.sha256` (Linux debug sidecar  - 
+- `zay-linux-x86_64.debug` + `zay-linux-x86_64.debug.sha256` (Linux debug sidecar -
   the workflow splits ~24 MB of DWARF out of the stripped ELF via `objcopy`, with a
   `.gnu_debuglink` CRC pointing at the sidecar so crash traces stay symbolizable)
 - `zay-windows-x86_64.exe` + `zay-windows-x86_64.exe.sha256` (PE ships debug info in a

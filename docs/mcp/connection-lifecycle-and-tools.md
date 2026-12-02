@@ -45,7 +45,7 @@ message:
   Windows uses `PeekNamedPipe` in short slices, so a stalled or abruptly closed server
   cannot wedge the handshake worker.
 - Remote requests apply a socket-level send/recv timeout on POSIX
-  (`SO_RCVTIMEO`/`SO_SNDTIMEO`). Windows races the complete `std.http.Client` operation  - 
+  (`SO_RCVTIMEO`/`SO_SNDTIMEO`). Windows races the complete `std.http.Client` operation -
   connect, response head, JSON body or SSE stream - against the same deadline using
   `std.Io.Select`; session DELETE during teardown uses it too. A timeout cancels and joins
   the in-flight operation before its owned buffers are released.

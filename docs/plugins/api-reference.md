@@ -109,7 +109,7 @@ or `nil` when the plugin has no config entry or no settings.
 - Settings come from the plugin's `config.json` entry and are read once at
   App start (restart Zay to apply config changes). Both settings forms work
   (see `docs/config/README.md`): an escaped JSON string, or an inline JSON object.
-- `plugins.<name>.enabled: false` means the plugin is never loaded at all  - 
+- `plugins.<name>.enabled: false` means the plugin is never loaded at all -
   `get_config()` is moot for it.
 - Malformed or non-object settings (e.g. a JSON array) return
   `nil, "get_config: settings must be a JSON object"`.
@@ -209,7 +209,7 @@ Run all registered test suites. Returns `true` if all tests pass.
 | `zay.get_cwd()` | - | `string` | Effective cwd of the current dispatch/event callback - a lane worktree root, or a resumed session's cwd; outside dispatch (init.lua load) the process cwd |
 | `zay.get_project_root()` | - | `string` | Git root of the effective cwd (worktree root in a worktree, matching `git rev-parse --show-toplevel`) |
 
-**`opts.stdin`** (string): bytes written to the child's stdin, then closed  - 
+**`opts.stdin`** (string): bytes written to the child's stdin, then closed -
 e.g. `zay.run_bash("cat", { stdin = "hello" })` returns
 `{ stdout = "hello", code = 0 }`.
 
@@ -246,7 +246,7 @@ shell as a single inert word - this is the injection defense on the plugin
 path, and it keeps the *intended* command equal to the *classified* command.
 Always quote interpolated values instead of concatenating raw strings:
 
-- `"posix"` (default): wrap in `'...'`, escape embedded `'` as `'\''`  - 
+- `"posix"` (default): wrap in `'...'`, escape embedded `'` as `'\''` -
   correct for `run_bash` on both platforms (git-bash on Windows is a POSIX
   shell).
 - `"native"`: the `run_shell` interpreter's rule - identical to posix on

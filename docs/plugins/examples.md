@@ -127,7 +127,7 @@ end)
 
 The plugin also registers two tools: `file_stats` (reports the counters) and
 `track_file_op` (records a manual entry). Because the `tool_call_finished`
-payload carries only `name`/`call_id`/`success` - no args, no paths  - 
+payload carries only `name`/`call_id`/`success` - no args, no paths -
 event-driven tracking can only classify by the fully-qualified tool name.
 
 Key points:
@@ -254,7 +254,7 @@ Key points:
 
 **Location:** `plugins/packages/path-tools/`
 
-Registers `create_directory`, `copy_path`, `move_path`, and `delete_path`  - 
+Registers `create_directory`, `copy_path`, `move_path`, and `delete_path` -
 sandboxed alternatives to bash `cp`/`mv`/`rm`/`mkdir`. Every operation goes
 through Zay's path validator (`sanitizePath`), so traversal outside the
 active workspace is rejected. That is the point of the example: `zay.run_bash`
@@ -265,7 +265,7 @@ or classification burden at all.
 
 Key points:
 - Prefer dedicated path bridges over shell-outs for file operations
-- Confinement is the active workspace of the **effective cwd** (lane-aware  - 
+- Confinement is the active workspace of the **effective cwd** (lane-aware -
   see the [API reference](api-reference.md))
 - `delete_path` is recursive only via explicit `opts.recursive`
 
@@ -275,7 +275,7 @@ Key points:
 
 Registers `grep` (content search) and `glob` (filename search via
 `zay.find_files`). `grep` has two backends: literal substring search through
-Zay's built-in `zay.search_files` - self-contained, no external binary  - 
+Zay's built-in `zay.search_files` - self-contained, no external binary -
 and, with `regex = true`, ripgrep via `zay.run_shell` (or `zay.run_bash` fallback), because
 `search_files` is substring-only and Lua patterns are not PCRE. A literal
 search that finds nothing is retried as a regular expression when the pattern
