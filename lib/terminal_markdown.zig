@@ -906,26 +906,47 @@ fn computeTableLayout(gpa: std.mem.Allocator, table_rows: []const []const []cons
     return .{ .stacked = false, .widths = widths, .aligns = aligns };
 }
 
-/// Shrink the widest columns first until the total fits `content_total`, never
-/// going below `table_min_col_width`, then spread any leftover evenly so the
-/// borders still span the full row width.
+/// Cap every column at one shared width so the total fits `content_total`,
+/// then spread any leftover evenly so the borders still span the full row.
+/// Capping (rather than shrinking the single widest column to the minimum
+/// before touching the next) keeps long cells readable: the reduction is
+/// shared by all wide columns instead of crushing the longest ones down to
+/// `table_min_col_width` while shorter columns keep their natural width.
 fn fitColumnWidths(widths: []u16, sum: u32, content_total: u16) void {
     var total = sum;
-    while (total > content_total) {
-        var widest: usize = 0;
-        for (widths, 0..) |col, index| {
-            if (col > widths[widest]) widest = index;
+    if (total > content_total) {
+        // `table_min_col_width` is always a feasible cap because the caller
+        // falls back to a stacked table when the budget cannot fit that much.
+        std.debug.assert(cappedWidthSum(widths, table_min_col_width) <= content_total);
+        var low: u16 = table_min_col_width;
+        var high: u16 = 0;
+        for (widths) |col| high = @max(high, col);
+        while (low < high) {
+            // The predicate is monotone in `cap`; the upper mid guarantees
+            // progress when the bounds are one apart.
+            const mid = low + @divTrunc(high - low + 1, 2);
+            if (cappedWidthSum(widths, mid) <= content_total) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
         }
-        if (widths[widest] <= table_min_col_width) break;
-        const reduce: u32 = @min(@as(u32, widths[widest] - table_min_col_width), total - content_total);
-        widths[widest] -= @intCast(reduce);
-        total -= reduce;
+        for (widths) |*col| col.* = @min(col.*, low);
+        total = cappedWidthSum(widths, low);
     }
     if (total < content_total) {
         const extra: u16 = content_total - @as(u16, @intCast(total));
-        for (widths) |*col| col.* += extra / @as(u16, @intCast(widths.len));
+        const count: u16 = @intCast(widths.len);
+        for (widths) |*col| col.* += extra / count;
         for (widths[0 .. extra % widths.len]) |*col| col.* += 1;
     }
+}
+
+/// Sum of the columns after clamping each one to `cap`.
+fn cappedWidthSum(widths: []const u16, cap: u16) u32 {
+    var total: u32 = 0;
+    for (widths) |col| total += @min(col, cap);
+    return total;
 }
 
 /// A column's natural width: the widest cell's rendered inline width. Inline
@@ -3006,6 +3027,72 @@ test "tables size columns by content and honour alignment" {
     try std.testing.expect(data_row.len > 4);
     // Header cells right-aligned in column 2: "Description" starts after padding.
     try std.testing.expect(containsText(out.rows[1].spans, "Description"));
+}
+
+// A squeezed table must share the width reduction between its wide columns.
+// The previous fitter shrank the single widest column to `table_min_col_width`
+// before touching the next, so the longest cells were hard-wrapped into
+// single-word fragments while shorter columns kept their natural width.
+test "wide table columns share the shrink budget" {
+    const gpa = std.testing.allocator;
+    const table = "| # | Defect | Location | Proposed fix | Confidence |\n" ++
+        "| --- | --- | --- | --- | --- |\n" ++
+        "| 1 | Em/en has throughout 444 occurrences across 33 docfiles and every file in the tree which must be rewritten by hand | " ++
+        "33 files under the docs and workspace configuration directories | Use commas instead | High |";
+    const width: u16 = 80;
+    var out = try render(gpa, table, width);
+    defer out.deinit(gpa);
+
+    // The top border encodes each column as `width + 2` rule cells.
+    var widths: std.ArrayList(u16) = .empty;
+    defer widths.deinit(gpa);
+    var run: u16 = 0;
+    for (out.rows[0].spans) |span| {
+        if (std.mem.eql(u8, span.text, "─")) {
+            run += 1;
+        } else if (std.mem.eql(u8, span.text, "┬") or std.mem.eql(u8, span.text, "┐")) {
+            try widths.append(gpa, run -| 2);
+            run = 0;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), widths.items.len);
+
+    // Fitting must preserve the exact budget so borders span the full row.
+    var fitted_total: u16 = 0;
+    for (widths.items) |col| fitted_total += col;
+    try std.testing.expectEqual(tableContentWidth(widths.items.len, width), fitted_total);
+
+    // The two long columns get a comparable share, never the bare minimum.
+    try std.testing.expect(widths.items[1] >= 10);
+    try std.testing.expect(widths.items[2] >= 10);
+    try std.testing.expect(@abs(@as(i32, widths.items[1]) - @as(i32, widths.items[2])) <= 1);
+
+    // A long word survives intact instead of being hard-wrapped into fragments.
+    var intact = false;
+    for (out.rows) |row| {
+        if (containsText(row.spans, "throughout")) intact = true;
+    }
+    try std.testing.expect(intact);
+
+    try std.testing.expectEqual(@as(u16, @intCast(out.rows.len)), countRows(gpa, table, width));
+}
+
+test "fitColumnWidths shares the cap and preserves the budget" {
+    var squeezed = [_]u16{ 1, 196, 148, 136, 36 };
+    fitColumnWidths(&squeezed, 517, 164);
+    // Wide columns share one cap instead of the longest collapsing to the minimum.
+    try std.testing.expectEqual(@as(u16, 2), squeezed[0]);
+    try std.testing.expectEqual(@as(u16, 42), squeezed[1]);
+    try std.testing.expectEqual(@as(u16, 42), squeezed[2]);
+    try std.testing.expectEqual(@as(u16, 42), squeezed[3]);
+    try std.testing.expectEqual(@as(u16, 36), squeezed[4]);
+
+    // A table that already fits keeps its natural widths.
+    var natural = [_]u16{ 10, 20, 30 };
+    fitColumnWidths(&natural, 60, 60);
+    try std.testing.expectEqual(@as(u16, 10), natural[0]);
+    try std.testing.expectEqual(@as(u16, 20), natural[1]);
+    try std.testing.expectEqual(@as(u16, 30), natural[2]);
 }
 
 test "wide tables fall back to stacked key-value rows" {
