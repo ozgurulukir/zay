@@ -1,10 +1,10 @@
-# Zay Plugin Development Guide
+# Zay plugin development guide
 
 Zay supports extending its capabilities through Lua plugins. Plugins can register
 custom tools, subscribe to tool-call events, access the filesystem, run shell commands,
 interact with git, and store persistent state.
 
-## Quick Start
+## Quick start
 
 For a user-wide plugin, create a plugin directory with two files:
 
@@ -85,7 +85,7 @@ When the user asks to create a new file, use `write` with the full path.
 ```
 
 **How it works:** Zay scans `<home>/.config/zay/plugins/*/prompt.md` and
-`plugins/*/prompt.md` at session start (a pure text scan — no Lua state is
+`plugins/*/prompt.md` at session start (a pure text scan - no Lua state is
 created). The former `.zay/plugins/*/prompt.md` root is scanned as a legacy
 fallback, before the visible project root. Each non-empty body is wrapped in a
 `<plugin_prompts>` block in the system prompt:
@@ -100,7 +100,7 @@ fallback, before the visible project root. Each non-empty body is wrapped in a
 ```
 
 Notes:
-- A plugin with no `prompt.md` contributes nothing — only tools registered via
+- A plugin with no `prompt.md` contributes nothing - only tools registered via
   `zay.register_tool` are visible to the model.
 - A plugin with `prompt.md` but no `plugin.lua` still contributes prompt text.
 - A project plugin overrides a global plugin with the same manifest `name`

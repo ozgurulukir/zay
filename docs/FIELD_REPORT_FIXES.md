@@ -1,4 +1,4 @@
-# PR review field report fixes — 2026-10-09
+# PR review field report fixes - 2026-10-09
 
 The implementation addresses F-01 through F-08 in Zay and Seek. Session evidence
 was read from SQLite in read-only/query-only mode; no session records were changed.

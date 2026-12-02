@@ -1,4 +1,4 @@
-## 4. Dynamic Tool Discovery & Namespacing
+## 4. dynamic tool discovery & namespacing
 
 - On startup and whenever the MCP overlay is opened, `McpManager` connects each enabled
   server (spawning stdio subprocesses or POSTing to remote endpoints), performs the MCP
@@ -19,7 +19,7 @@
 
 ---
 
-## 5. Real-Time TUI Monitoring (`/mcp` Command)
+## 5. Real-Time TUI monitoring (`/mcp` command)
 
 Zay Agent includes a dedicated TUI monitoring screen:
 
@@ -47,7 +47,7 @@ or **Esc** to cancel. The server name is derived from the URL host.
 > [!NOTE]
 > **Persisted to global config**: a server added with `a` is appended to the live
 > `cached_config`, connected immediately, and written to the **global**
-> `config.json` — so it survives a restart and is available in future sessions.
+> `config.json` - so it survives a restart and is available in future sessions.
 > Only the single new entry is written, which keeps project- and env-scoped
 > servers from leaking into the global file. The write is best-effort: a failure
 > leaves the server live in the running session and logs `mcp.add.persist.failed`.
@@ -57,7 +57,7 @@ or **Esc** to cancel. The server name is derived from the URL host.
 
 ---
 
-## 6. Crash Isolation & Security
+## 6. crash isolation & security
 
 > [!IMPORTANT]
 > **Fault Isolation**: A server that fails to connect (or is explicitly disconnected) is
@@ -65,7 +65,7 @@ or **Esc** to cancel. The server name is derived from the URL host.
 > or terminates unexpectedly **after** a successful connect, or a remote server errors
 > or drops its session (a `404` is treated as an expired session), the failure surfaces
 > as an error on the individual tool call while the overlay badge keeps its last
-> lifecycle state — the agent loop and the rest of the app continue without
+> lifecycle state - the agent loop and the rest of the app continue without
 > interruption. Use the overlay's reconnect key (`Ctrl+R`/`r`) to relaunch a crashed
 > server.
 

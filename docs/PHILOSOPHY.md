@@ -1,4 +1,4 @@
-# Zay Philosophy
+# Zay philosophy
 
 Zay is built for the human driver of agents. The agent can execute ordinary
 shell commands directly; the human steers the work, reviews changes, and
@@ -6,7 +6,7 @@ makes the decisions. Commands classified as unsafe prompt for approval.
 Zay aims to make that work clear and manageable. For project overview and
 installation, see the [README](../README.md).
 
-## The Trifecta
+## The trifecta
 
 Bash. Worktrees. Tmux.
 
@@ -18,8 +18,8 @@ else is optional.
 ## Bash is enough
 
 Zay treats the shell as the substrate, not the fallback. A setup with only
-the core tools — `bash` and the built-in `lane` machinery for parallel
-worktrees — is a complete Zay, not a degraded one. The agent reads, edits,
+the core tools - `bash` and the built-in `lane` machinery for parallel
+worktrees - is a complete Zay, not a degraded one. The agent reads, edits,
 builds, searches, and ships using shell commands, and isolates or
 parallelizes work with lanes when needed. We deliberately keep no extension
 a prerequisite: if a task is best done with `rg`, `sed`, and a heredoc, that
@@ -30,7 +30,7 @@ auditable, and inside the terminal's native vocabulary.
 
 ## Tools are superpowers, not prerequisites
 
-When the shell is not the most natural fit, Zay grows with you — on your
+When the shell is not the most natural fit, Zay grows with you - on your
 terms.
 
 - **Lua plugins** are restricted tools you write yourself: filesystem
@@ -55,7 +55,7 @@ processes. Use an operating-system container or virtual machine when a
 stronger boundary is needed. See the [Safety & Classifier
 Guide](wiki/SAFETY_CLASSIFIER.md).
 
-## Local-first (with Roaming Options)
+## Local-first (with roaming options)
 
 Every session lives in a SQLite database on your machine by default. Your
 conversations, timeline, and history stay on disk and can be resumed. For

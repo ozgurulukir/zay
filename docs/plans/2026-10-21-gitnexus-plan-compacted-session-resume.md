@@ -1,47 +1,47 @@
-# GitNexus Engineering Plan
+# GitNexus engineering plan
 
 > Task: Resolve Zay issue #163 by excluding compacted-away session payloads from resume queries while preserving model-history projection.
 > Evidence verified at commit `74859397831bc554d25710c33ce5907d571bca01`; GitNexus `zay` index is 2 commits behind. An isolated `gitnexus analyze --index-only --pdg` run left only parse caches; `gitnexus status` reported `not-indexed`, so no fresh graph/PDG was available.
 > Evidence provenance schema 2; global dirty digest `0a9c85780067d9afcd0764f307b60891e3cee927ee11eaeb5ec7826d10fd82cd`; cited-path manifest 7 sorted entries; exact generated plan path excluded.
 
-## 1. Objective
+## 1. objective
 
 [verified] Keep `Session.messages` output identical while avoiding transfer and decoding of payloads for ancestors hidden by the active branch's latest compaction. Restrict the implementation to `src/session.zig` plus regression tests.
 
-## 2. Current Behaviour
+## 2. current behaviour
 
 [verified] `Session.messages` (`src/session.zig:1066-1088`) calls `loadBranch`, finds a compaction boundary in the returned root-to-leaf path, emits its summary, then projects entries starting at `first_kept_index`.
 [verified] `loadBranch` (`src/session.zig:1261-1292`) recursively selects `payload_json` for every active-branch entry before the projection discards the compacted prefix.
 [verified] `findCompactionBoundary` (`src/session.zig:1316-1341`) considers the newest compaction, parses its `first_kept_id`, and returns no boundary when that ID is absent from the active path or lies after its summary. `EntryId` is an opaque fixed-width 8-byte value (`src/session/types.zig:12-36`), so boundary matching belongs in Zig rather than SQL substring assumptions.
 [verified] `compactionFirstKeptId` (`src/session/serialize.zig:179-190`) rejects malformed JSON and invalid ID lengths; `Agent.reloadFromSession` projects before replacing live history (`src/agent.zig:1598-1624`).
 
-## 3. Relevant Architecture
+## 3. relevant architecture
 
 [verified] `SessionBackend.query` sends the SQL through local SQLite, the REST companion service, Turso, or D1 (`src/session/backend.zig:203-282`). The remote session backends use SQLite-compatible SQL; the companion can also use PostgreSQL (`docs/patterns/configuration-sessions-and-persistence.md:130-174`).
 [verified] `loadBranch` is also used by skill-context and compaction-cut paths. Keep its full-ancestry contract and add a message-specific read path.
 [verified] The agent swaps history only after the full conversation projection succeeds (`src/agent.zig:1602-1609`).
 
-## 4. GitNexus Findings
+## 4. GitNexus findings
 
 [graph] `context({repo:"zay", name:"messages", file_path:"src/session.zig", kind:"Method"})` resolved `Session.messages`; its outgoing calls include `loadBranch`, `findCompactionBoundary`, and `appendProjectedEntry`. The index reports 2 commits behind HEAD; source was checked at current HEAD.
 [graph] `impact({repo:"zay", target:"messages", file_path:"src/session.zig", direction:"upstream", maxDepth:3})` reports HIGH risk, 17 impacted symbols (d1=10, d2=4, d3=3), and a lower-bound result because 2 callers were unresolved. Direct dependents include the session projection tests, `SessionWriter.messages`, and `SessionWriter.conversation`; keep the public projection behavior unchanged.
 [graph] The same impact reports 2 affected execution flows: session skill-context projection and session-writer skill-context projection. This reinforces keeping `loadBranch` unchanged for ancestry consumers.
 [verified] `git diff 2df24f42955aa547716d57aa88f10f40288bc232..HEAD -- src/session.zig src/session/backend.zig src/session/serialize.zig src/agent.zig` is empty; the stale index's relevant source files match the pinned source, but graph completeness remains lower-bound.
 
-## 5. Statement-Level PDG Findings
+## 5. Statement-Level PDG findings
 
 [graph] The indexed repository has no PDG layer. The isolated `--pdg` refresh did not produce an index, so statement-level graph claims are unavailable.
 [verified] Source execution order is: query the active ancestry; determine the newest compaction boundary; build the summary and retained message list; return the completed projection; only then may the agent replace live history.
 [inferred] The hot-path cost is the remote result's discarded `payload_json` bytes and JSON decoding; excluding those rows should reduce transfer for compacted sessions. No benchmark has independently measured the reported 12.9-second / 2.38-MB case.
 
-## 6. Proposed Changes
+## 6. proposed changes
 
 - [verified] `src/session.zig`, `Session.messages` and a private message-projection loader: use a recursive metadata probe scoped by both `session_id` and entry `id`. When there is no compaction, return the full branch payloads in that query. When compacted, return all path IDs/kinds and only the newest compaction payload; validate it with the existing serializer.
 - [inferred] For a valid boundary, issue a second recursive query from the leaf that stops at `first_kept_id` and returns only `message` and `branch_summary` payloads from that suffix. Emit the newest summary before those entries. This leaves `loadBranch` intact for skill context and compaction-cut callers and avoids JSON SQL extensions.
 - [verified] For a malformed newest compaction payload, propagate the existing parse error. For an absent/off-path/after-summary boundary, use the existing full-branch read and projection behavior. Build results before callers replace live state.
 - [verified] Both recursive queries and the payload join must include `session_id` and entry ID so identical entry IDs in separate sessions cannot cross-contaminate.
 
-## 7. Implementation Sequence
+## 7. implementation sequence
 
 1. Add the message-specific branch probe and suffix projection in `src/session.zig`; preserve `loadBranch` and its other callers.
 2. Add focused coverage for no compaction, single and multiple compactions, omitted prefix payloads, post-compaction appends, branch switching/stale boundaries, and colliding IDs.
@@ -49,7 +49,7 @@
 4. Run `zig fmt src/session.zig`, `zig build test`, and `zig build test-plugin`; inspect the complete diff.
 5. Run GitNexus staged-change analysis and review the final diff, then commit, push to Zay's `origin`, and open a PR against Zay's `main`.
 
-## 8. Test Strategy
+## 8. test strategy
 
 - Existing `src/session.zig` tests already cover plain message loading, one compaction, entries appended after compaction, and IDs colliding across sessions.
 - Add a query-result regression that calls the message-specific loader and confirms compacted-away IDs/payloads are absent while the current summary and retained suffix remain.
@@ -58,21 +58,21 @@
 - Corrupt the newest compaction payload and expect the existing error; verify the method returns no partial projection. `Agent.reloadFromSession` remains project-first/swap-second.
 - Run repository-required verification: `zig fmt src/session.zig`; `zig build test`; `zig build test-plugin` (`docs/BUILDING.md:50-67`). Tests exercise the shared SQL on local SQLite; no live Turso, D1, or REST service credentials are available for integration runs.
 
-## 9. Risk and Impact Analysis
+## 9. risk and impact analysis
 
 [graph] `Session.messages` is HIGH blast radius with 10 direct dependents and 2 unresolved incoming call sites in the 2-commit-stale index. Keep its signature and output unchanged; review session and writer callers.
 [verified] The storage invariant is that failed database projections do not replace live history (`docs/patterns/configuration-sessions-and-persistence.md:136-147`; `src/agent.zig:1602-1609`). The new helper is read-only and returns an owned result only after both stages succeed.
 [inferred] A compacted read adds one remote query roundtrip. It should save payload bytes when the discarded prefix is large; measure remote latency before claiming a wall-clock improvement.
 [verified] Use common recursive CTE, CASE, EXISTS, and parameterized SQL constructs; do not add schema changes or backend-specific JSON operators. PostgreSQL companion behavior remains a compatibility concern because the current path query already orders by `rowid`; no new PostgreSQL-specific claim is made.
 
-## 10. Files Expected to Change
+## 10. files expected to change
 
 | File | Symbols | Reason |
 | ---- | ------- | ------ |
 | `src/session.zig` | `Session.messages`, private message projection loader, session tests | Exclude unprojected ancestor payloads and cover projection equivalence. |
 | `docs/plans/2026-10-21-gitnexus-plan-compacted-session-resume.md` | full plan | Preserve the evidence and implementation context required by the GitNexus workflow. |
 
-## 11. Reusable Implementation Context
+## 11. reusable implementation context
 
 ```json
 {
@@ -262,14 +262,14 @@
 }
 ```
 
-## 12. Assumptions and Open Questions
+## 12. assumptions and open questions
 
 - **Assumption:** The remote query adapters accept the existing SQLite-compatible recursive CTE and standard CASE/EXISTS constructs. Confirm with `zig build test` and preserve the current backend API.
 - **Open:** The reported 12.9-second and 2.38-MB performance numbers have not been reproduced. The code change proves result-shape reduction in local SQLite tests, not remote elapsed-time improvement.
 - **Open:** No live Turso, D1, or REST credentials are available for cross-provider integration checks.
 - **Open:** GitNexus PDG is unavailable because the MCP index has no PDG layer and the isolated refresh did not finalize an index; source reads remain authoritative.
 
-## 13. Definition of Done
+## 13. definition of done
 
 [verified] `Session.messages` keeps the same projection for no, one, or multiple compactions and for branch navigation, while valid compacted reads exclude discarded ancestor payloads from query results.
 [verified] Session scoping, malformed-boundary errors, missing-boundary fallback, and project-before-swap behavior remain covered.

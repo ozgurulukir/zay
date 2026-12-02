@@ -1,14 +1,14 @@
-# Shipped Plugins Walkthrough
+# Shipped plugins walkthrough
 
 > Plugin namespace: [overview](README.md) · [getting started](getting-started.md) · [permissions and runtime](permissions-and-runtime.md) · [testing and best practices](testing-and-best-practices.md)
 
 This guide walks through selected plugins included with Zay (the
-full set — `hello-world`, `file-tools`, `search-tools`, `path-tools`,
-`git-tools`, `todo`, `file-watcher`, `modular-demo`, `sitting-duck` — lives
+full set - `hello-world`, `file-tools`, `search-tools`, `path-tools`,
+`git-tools`, `todo`, `file-watcher`, `modular-demo`, `sitting-duck` - lives
 in `plugins/packages/`). Each demonstrates a different aspect of the plugin
 API.
 
-## 1. Hello World — Minimal Tool Plugin
+## 1. hello world - minimal tool plugin
 
 **Location:** `plugins/packages/hello-world/`
 
@@ -32,7 +32,7 @@ return {
 The manifest declares the plugin's identity and permissions. Since this plugin
 doesn't access the filesystem or network, all permissions are at their defaults.
 
-### init.lua (excerpt — the `greet` tool)
+### init.lua (excerpt - the `greet` tool)
 
 ```lua
 zay.register_tool({
@@ -52,13 +52,13 @@ zay.register_tool({
 ```
 
 The real `init.lua` registers a second tool, `current_time`
-(`os.date("%H:%M:%S")`), the same way at the bottom of the file — see
+(`os.date("%H:%M:%S")`), the same way at the bottom of the file - see
 `plugins/packages/hello-world/init.lua` for the complete source.
 
 Key points:
 - `zay.register_tool()` is the primary API for exposing functionality to the AI model
-- The `name` must be unique within the plugin by convention (duplicates are not rejected — the first registration wins, and the system prefixes it as `lua__<plugin>__<name>`)
-- `parameters` follows JSON Schema conventions — each key is a parameter name
+- The `name` must be unique within the plugin by convention (duplicates are not rejected - the first registration wins, and the system prefixes it as `lua__<plugin>__<name>`)
+- `parameters` follows JSON Schema conventions - each key is a parameter name
 - The `handler` receives a Lua table of parameter values (JSON parsed automatically) and returns a string
 - Parameters declared without `optional = true` are required
 
@@ -77,7 +77,7 @@ end)
 
 Run with: `zig build test-plugin`
 
-## 2. File Watcher — Event-Driven Plugin
+## 2. file watcher - Event-Driven plugin
 
 **Location:** `plugins/packages/file-watcher/`
 
@@ -94,7 +94,7 @@ permissions = {
 ```
 
 This plugin tracks file operations **by tool name** from the event stream, so
-it needs no `file_access` — there is no I/O of its own.
+it needs no `file_access` - there is no I/O of its own.
 
 ### init.lua
 
@@ -127,14 +127,14 @@ end)
 
 The plugin also registers two tools: `file_stats` (reports the counters) and
 `track_file_op` (records a manual entry). Because the `tool_call_finished`
-payload carries only `name`/`call_id`/`success` — no args, no paths —
+payload carries only `name`/`call_id`/`success` - no args, no paths  - 
 event-driven tracking can only classify by the fully-qualified tool name.
 
 Key points:
 - `zay.on()` registers callbacks for tool-call notifications
 - The callback receives a `data` table with event-specific fields
 - Multiple callbacks can subscribe to the same event
-- Events are dispatched synchronously — keep handlers fast
+- Events are dispatched synchronously - keep handlers fast
 
 Available events (only `tool_call_started` and `tool_call_finished` are
 currently emitted in production; the others are subscribable but not
@@ -150,14 +150,14 @@ currently emitted):
 | `plugin_loaded` | `{name}` | Plugin loaded *(not currently emitted)* |
 | `plugin_unloaded` | `{name}` | Plugin unloaded *(not currently emitted)* |
 
-## 3. Configurable Tool — authoring pattern
+## 3. configurable tool - authoring pattern
 
 This is an **authoring pattern**, not a shipped example directory. It shows
 how a plugin reads its configuration and applies defaults at runtime.
 
 ### plugin.lua
 
-The manifest can be minimal — permissions are advisory metadata (only the
+The manifest can be minimal - permissions are advisory metadata (only the
 `allow_*` keys gate runtime behavior; see the
 [development guide](permissions-and-runtime.md)), and this pattern needs none.
 
@@ -176,7 +176,7 @@ local settings = {
 Key points:
 - `plugin.get_config()` returns the plugin's settings as a fresh table
 - Both config forms work: an inline JSON object or an escaped JSON string
-- `plugin.get_config()` returns `nil` when unconfigured — apply defaults
+- `plugin.get_config()` returns `nil` when unconfigured - apply defaults
 - Settings are read once at App start (restart to apply changes)
 
 ### Configuring the plugin
@@ -195,10 +195,10 @@ shown; the escaped-string form also works):
 }
 ```
 
-Plugin configuration stays opaque to the config system — the plugin's Lua
+Plugin configuration stays opaque to the config system - the plugin's Lua
 code is responsible for validating its own settings and applying defaults.
 
-## 4. File Tools — the model's read/write/edit surface
+## 4. file tools - the model's read/write/edit surface
 
 **Location:** `plugins/packages/file-tools/`
 
@@ -206,7 +206,7 @@ The largest example: registers `read`, `write`, `edit`, and `list_directory`,
 mirroring the tool shapes models already know (numbered lines, continuation
 hints, grouped directory listings) so the model needs no re-training.
 
-### init.lua (excerpt — `read`)
+### init.lua (excerpt - `read`)
 
 ```lua
 zay.register_tool({
@@ -250,38 +250,38 @@ Key points:
   `replace_all`
 - `list_directory` returns grouped folders/files output
 
-## 5. Path Tools — sandboxed file operations
+## 5. path tools - sandboxed file operations
 
 **Location:** `plugins/packages/path-tools/`
 
-Registers `create_directory`, `copy_path`, `move_path`, and `delete_path` —
+Registers `create_directory`, `copy_path`, `move_path`, and `delete_path`  - 
 sandboxed alternatives to bash `cp`/`mv`/`rm`/`mkdir`. Every operation goes
 through Zay's path validator (`sanitizePath`), so traversal outside the
 active workspace is rejected. That is the point of the example: `zay.run_bash`
 commands do pass the shell-safety classifier, but that gate only blocks
-destructive patterns — it does not confine paths, so a plain `cp` could still
+destructive patterns - it does not confine paths, so a plain `cp` could still
 write outside the active workspace. The dedicated bridges carry no shell-quoting
 or classification burden at all.
 
 Key points:
 - Prefer dedicated path bridges over shell-outs for file operations
-- Confinement is the active workspace of the **effective cwd** (lane-aware —
+- Confinement is the active workspace of the **effective cwd** (lane-aware  - 
   see the [API reference](api-reference.md))
 - `delete_path` is recursive only via explicit `opts.recursive`
 
-## 6. Search Tools — grep with a ripgrep backend
+## 6. search tools - grep with a ripgrep backend
 
 **Location:** `plugins/packages/search-tools/`
 
 Registers `grep` (content search) and `glob` (filename search via
 `zay.find_files`). `grep` has two backends: literal substring search through
-Zay's built-in `zay.search_files` — self-contained, no external binary —
+Zay's built-in `zay.search_files` - self-contained, no external binary  - 
 and, with `regex = true`, ripgrep via `zay.run_shell` (or `zay.run_bash` fallback), because
 `search_files` is substring-only and Lua patterns are not PCRE. A literal
 search that finds nothing is retried as a regular expression when the pattern
 carries regex syntax (`a|b`, `foo.*bar`, `^import`) and `regex` was left unset.
 
-### init.lua (excerpt — `grep`)
+### init.lua (excerpt - `grep`)
 
 ```lua
 zay.register_tool({
@@ -300,9 +300,9 @@ zay.register_tool({
 ```
 
 Key points:
-- The default backend is pure Zig (`zay.search_files`) — no shell needed
+- The default backend is pure Zig (`zay.search_files`) - no shell needed
 - Regex mode shells out to `rg`, with every dynamic value on the command line
-  quoted through `zay.shell_quote` (dialect matched to the runner) — the
+  quoted through `zay.shell_quote` (dialect matched to the runner) - the
   injection defense
 - Scope differs by backend: ripgrep honors `.gitignore`; the native walker
   skips dotfiles but scans gitignored dirs (`vendor/`, `zig-cache/`)
@@ -321,11 +321,11 @@ Key points:
 - Native directory searches skip unreadable files and files larger than 1 MB;
   explicitly requested files report read errors. Use regex mode for larger files.
 
-## Testing Your Plugin
+## Testing your plugin
 
 1. Create a `test.lua` file in your plugin directory
 2. Use the `test_runner` global (pre-loaded by the test runner)
-3. Run with: `zig build test-plugin` — the build step runs every shipped
+3. Run with: `zig build test-plugin` - the build step runs every shipped
    example's `test.lua` (add a new plugin's file to the arg list in
    `build.zig`). Appending a path after `--` runs your file *in addition to*
    the shipped suite, not instead of it.
@@ -340,7 +340,7 @@ test.describe("my plugin", function()
 end)
 ```
 
-## Next Steps
+## Next steps
 
 - Read the full [API Reference](api-reference.md) for all available functions
 - See the [Plugin Development Guide](README.md) for setup and permissions

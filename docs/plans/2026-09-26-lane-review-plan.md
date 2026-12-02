@@ -1,12 +1,12 @@
-# Lane Review Feature Plan
+# Lane review feature plan
 
-## 1. Objective
+## 1. objective
 
 Add a deterministic review workflow for a completed lane's changes. A review runs in a fresh session, evaluates one immutable source snapshot, returns a structured report to the driver, and never applies findings or merges code automatically. The driver can send findings to the original worker session or start a fresh fixer session on the same worktree.
 
 Initial scope is committed changes only. The source lane must be idle and clean, and only one live runtime may use a given worktree at a time.
 
-## 2. User Flow
+## 2. user flow
 
 Proposed model-facing command:
 
@@ -24,7 +24,7 @@ lane review <lane-id> "Review correctness, regressions, and missing tests"
 
 The first version has no automatic fix, merge, approval, or release action.
 
-## 3. Existing Architecture and Integration Points
+## 3. existing architecture and integration points
 
 - `src/tools/lane.zig` defines the model-facing lane command surface and request fields.
 - `src/tools/lane_bridge.zig` transports lane requests to the UI thread and returns responses.
@@ -37,7 +37,7 @@ The first version has no automatic fix, merge, approval, or release action.
 
 The review flow should reuse the existing fresh-runtime/session creation path and lane park/wake lifecycle. It must not create a second concurrent writer against the same worktree.
 
-## 4. Invariants
+## 4. invariants
 
 1. **Snapshot identity:** every review names an immutable `base_oid..head_oid` range. Prompts, reports, retries, and status refer to that exact range.
 2. **Committed input:** v1 refuses dirty source worktrees, including staged, unstaged, and untracked changes. It does not silently omit those changes from the target.
@@ -50,7 +50,7 @@ The review flow should reuse the existing fresh-runtime/session creation path an
 9. **Historical runs:** rerunning the same range creates a new run ID; the previous report remains inspectable.
 10. **Explicit session routing:** the driver chooses whether to resume the source session or create a new fixer session; reviewer conversation is not silently appended to either.
 
-## 5. Data Model Sketch
+## 5. data model sketch
 
 Introduce a review-history record separate from the worktree-keyed lane manifest. Exact storage location and schema migration should be decided during implementation design.
 
@@ -90,7 +90,7 @@ const ReviewReport = struct {
 
 Review report parsing is a boundary: reject malformed or oversized reports, validate enum values and bounded paths/text, and preserve a clear failure state rather than accepting partial structured data as complete.
 
-## 6. State Machine and Recovery
+## 6. state machine and recovery
 
 ```text
 pending → running → completed
@@ -105,7 +105,7 @@ pending → running → completed
 - Before delivering a completed report as current, compare the lane's current head to the recorded `head_oid`; if different, mark/report it as stale.
 - Persistence errors must not be hidden behind a success response. Lane manifest writes remain best-effort for lane recovery, but review status/report durability is part of the feature contract.
 
-## 7. Reviewer Contract and Tool Permissions
+## 7. reviewer contract and tool permissions
 
 The reviewer should produce findings, not implement them. Its output schema must clearly distinguish:
 
@@ -118,7 +118,7 @@ The current normal worker runtime exposes powerful tools, including shell execut
 
 Avoid passing the complete source worker transcript. Include a bounded diff/context packet and let the reviewer inspect only the pinned snapshot. Set explicit input/output limits and report truncation as a review failure or incomplete review, never as a clean pass.
 
-## 8. Command/API Shape
+## 8. Command/API shape
 
 ### V1 operation
 
@@ -141,30 +141,30 @@ Keep v1 follow-ups explicit and narrow:
 
 Do not add broad approve/dismiss state until there is a concrete downstream behavior tied to it. Driver acceptance can initially remain a conversational decision.
 
-## 9. Implementation Phases
+## 9. implementation phases
 
-### Phase 1: Pin down the snapshot contract
+### Phase 1: pin down the snapshot contract
 
 - Confirm the base commit definition: lane fork point from the primary branch versus a recorded lane-creation base.
 - Confirm how branch renames and primary updates affect that base.
 - Define dirty-tree detection for v1 and the error shown for dirty lanes.
 - Define diff size and review context limits.
 
-### Phase 2: Add review record and persistence
+### Phase 2: add review record and persistence
 
 - Add `ReviewId`, review status, snapshot identity, report types, and storage operations.
 - Add schema migration and bounded serialization/deserialization.
 - Ensure writes are ordered so report data is durable before completion is visible.
 - Add recovery reconciliation for interrupted runs.
 
-### Phase 3: Enforce read-only reviewer capability
+### Phase 3: enforce read-only reviewer capability
 
 - Define a review-specific attach/tool plan, derived from the normal runtime configuration but with a narrow read-only surface.
 - Verify tools cannot write, spawn, merge, or alter global plugin/MCP state.
 - Ensure project/lane context reflects the pinned worktree and snapshot.
 - Preserve the existing invariant that one live runtime owns a worktree at a time.
 
-### Phase 4: Orchestrate `lane review`
+### Phase 4: orchestrate `lane review`
 
 - Add the bridge request and user-facing tool schema.
 - Validate target is a worker lane, idle, clean, and has a valid committed range.
@@ -172,20 +172,20 @@ Do not add broad approve/dismiss state until there is a concrete downstream beha
 - On completion, parse/validate the report, check staleness, persist the result, park the lane, and notify the driver.
 - Handle all startup/runtime/turn failures as durable failed runs with useful reasons.
 
-### Phase 5: Route findings to a fixer
+### Phase 5: route findings to a fixer
 
 - Add an explicit fresh-session option for reusing an idle worktree.
 - Ensure the new session is associated with the existing worktree without overwriting the prior session's history.
 - Pass the structured review report and pinned source head to the fixer.
 - Preserve the original worker session as a separate resume option.
 
-### Phase 6: Recovery and user experience
+### Phase 6: recovery and user experience
 
 - Expose review status and history through lane listing/detail or a focused review-read command.
 - Ensure startup recovery identifies abandoned `running` records and retains reports for older snapshots.
 - State clearly when a report is stale, incomplete, failed, or has no findings.
 
-## 10. Verification Plan
+## 10. verification plan
 
 Add focused tests for:
 
@@ -204,7 +204,7 @@ Add focused tests for:
 
 Run the relevant lane/session tests and formatting checks during implementation, followed by the repository's required Zig verification. This plan itself makes no code changes and runs no tests.
 
-## 11. Risks and Decisions
+## 11. risks and decisions
 
 | Risk / decision | Proposed direction |
 |---|---|
@@ -216,7 +216,7 @@ Run the relevant lane/session tests and formatting checks during implementation,
 | Review output may be large or malformed | Apply explicit caps and strict validation; never convert parse failure to an empty/clean report. |
 | Lane may be changed after review | Mark the report stale against the new head; do not mutate its original snapshot identity. |
 
-## 12. Definition of Done
+## 12. definition of done
 
 - `lane review` reviews one recorded commit range in a fresh reviewer session.
 - The reviewer cannot modify the reviewed worktree through the exposed tool surface.

@@ -1,4 +1,4 @@
-# Zay Documentation
+# Zay documentation
 
 > **Moved:** the documentation entry point is now [index.md](index.md). This file is kept as a
 > compatibility alias.

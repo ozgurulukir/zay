@@ -1,4 +1,4 @@
-# Database & Session Backends
+# Database & session backends
 
 Zay features a modular storage subsystem (`src/session/`) that decouples session persistence, timeline branches, prompt history, and lane manifests from local disk storage.
 
@@ -14,7 +14,7 @@ service is backed by PostgreSQL.
 
 ---
 
-## Backend Comparison Matrix
+## Backend comparison matrix
 
 | Feature | `local_sqlite` | `turso_http` | `d1_http` | `zay_service` |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,15 +28,15 @@ service is backed by PostgreSQL.
 
 ---
 
-## 1. Quickstart: Local Embedded SQLite (`local_sqlite`)
+## 1. quickstart: local embedded SQLite (`local_sqlite`)
 
 This is the default configuration. No extra configuration or setup is required.
 
-### Default Storage Paths
+### Default storage paths
 - **Windows:** `%APPDATA%\zay\sessions.sqlite`
 - **Linux & macOS:** `~/.config/zay/sessions.sqlite`
 
-### Custom Local Path
+### Custom local path
 To point Zay to a custom database file (e.g., in a synchronized folder or mounted volume):
 
 In `~/.config/zay/config.json`:
@@ -56,6 +56,6 @@ export ZAY_DATABASE_PATH="/path/to/custom_sessions.sqlite"
 
 ---
 
-## 2. Quickstart: Turso / LibSQL Cloud (`turso_http`)
+## 2. quickstart: Turso / LibSQL cloud (`turso_http`)
 
 The `turso_http` backend enables roaming between development machines (e.g., desktop, laptop, remote dev container) without running any background proxy or python daemon. Zay communicates directly with Turso's Hrana v2 pipeline endpoint over HTTPS.

@@ -1,4 +1,4 @@
-# Engineering Patterns
+# Engineering patterns
 
 This namespace is the canonical index for Zay's implementation patterns and invariants. Read the topic matching the subsystem you are changing; cross-link shared contracts rather than copying them.
 

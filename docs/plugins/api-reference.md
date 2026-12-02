@@ -1,8 +1,8 @@
-# Zay Plugin API Reference
+# Zay plugin API reference
 
 > Plugin namespace: [overview](README.md) · [getting started](getting-started.md) · [permissions and runtime](permissions-and-runtime.md) · [testing and best practices](testing-and-best-practices.md)
 
-## `zay` Global Table
+## `zay` global table
 
 The `zay` table is the primary API surface for plugins. It is injected into
 the plugin's sandboxed environment at load time.
@@ -19,10 +19,10 @@ for the tool registry.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | yes | Tool identifier. **Enforced:** ≤64 chars, first char a lowercase letter, remaining chars lowercase letters, digits, or `_` (hyphens are rejected). Duplicate names are **not** rejected — the first registration wins and later ones are unreachable, so keep names unique by convention. Exposed to the AI model as `lua__<plugin>__<name>`. |
+| `name` | string | yes | Tool identifier. **Enforced:** ≤64 chars, first char a lowercase letter, remaining chars lowercase letters, digits, or `_` (hyphens are rejected). Duplicate names are **not** rejected - the first registration wins and later ones are unreachable, so keep names unique by convention. Exposed to the AI model as `lua__<plugin>__<name>`. |
 | `description` | string | yes | Natural language description of what the tool does. The model uses this to decide when to call the tool. |
 | `parameters` | table | no | JSON Schema-like parameter definitions. Each key is a parameter name, each value is a parameter-schema table (below). Omitted or empty → the tool takes no parameters. |
-| `handler` | function | yes | Called with `(params)` when the model invokes the tool. `params` is a Lua table — JSON arguments from the model are automatically parsed. Return one string on success, or `nil, message` for an operational failure. |
+| `handler` | function | yes | Called with `(params)` when the model invokes the tool. `params` is a Lua table - JSON arguments from the model are automatically parsed. Return one string on success, or `nil, message` for an operational failure. |
 
 Handlers have a two-result contract:
 
@@ -81,7 +81,7 @@ reserved for future use.
 
 Only `tool_call_started` and `tool_call_finished` are currently emitted in
 production (by the agent around each tool dispatch). The other five are
-subscribable but not currently emitted — they stay in the allow-list for
+subscribable but not currently emitted - they stay in the allow-list for
 forward compatibility.
 
 | Event | Data Fields | Description |
@@ -96,10 +96,10 @@ forward compatibility.
 
 ---
 
-## `plugin` Global Table
+## `plugin` global table
 
 The `plugin` table provides access to plugin-specific functionality. `plugin`
-is a reserved global name for plugins — do not use it as a variable.
+is a reserved global name for plugins - do not use it as a variable.
 
 ### `plugin.get_config()`
 
@@ -109,7 +109,7 @@ or `nil` when the plugin has no config entry or no settings.
 - Settings come from the plugin's `config.json` entry and are read once at
   App start (restart Zay to apply config changes). Both settings forms work
   (see `docs/config/README.md`): an escaped JSON string, or an inline JSON object.
-- `plugins.<name>.enabled: false` means the plugin is never loaded at all —
+- `plugins.<name>.enabled: false` means the plugin is never loaded at all  - 
   `get_config()` is moot for it.
 - Malformed or non-object settings (e.g. a JSON array) return
   `nil, "get_config: settings must be a JSON object"`.
@@ -140,14 +140,14 @@ local theme = config and config.theme or "light"
 
 There is no `plugin.get_state()`/`plugin.set_state()` bridge. The reload flow
 calls the plugin's **top-level Lua globals** `get_state()`/`set_state(state)`
-(`PluginManager.reload`), and that state is in-memory only — it is lost when
+(`PluginManager.reload`), and that state is in-memory only - it is lost when
 Zay restarts. For durable state, write a file sidecar under the project
 (e.g. `.zay/<plugin>/state.json` via `zay.write_file`/`zay.json_encode`)
-— this is the blessed pattern; the `todo` example plugin uses it.
+ -  this is the blessed pattern; the `todo` example plugin uses it.
 
 ---
 
-## `test_runner` Module
+## `test_runner` module
 
 A minimal test framework for Lua plugins. See `docs/plugins/README.md` for usage.
 
@@ -180,13 +180,13 @@ Run all registered test suites. Returns `true` if all tests pass.
 
 ---
 
-## `zay` Bridge Functions
+## `zay` bridge functions
 
 ### Filesystem
 
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
-| `zay.read_file(path, opts?)` | `path`, `opts.start_line`, `opts.end_line`, `opts.max_size` | `{path, content, size, lines, total_lines, truncated, full_size, language, mime_type}` | Read file with metadata. `size`/`lines` describe `content`; `total_lines` counts the lines of the whole read body before a line range slices it (a trailing newline closes its line). `truncated` is `true` only when the read cap clipped the file — a line range alone never sets it |
+| `zay.read_file(path, opts?)` | `path`, `opts.start_line`, `opts.end_line`, `opts.max_size` | `{path, content, size, lines, total_lines, truncated, full_size, language, mime_type}` | Read file with metadata. `size`/`lines` describe `content`; `total_lines` counts the lines of the whole read body before a line range slices it (a trailing newline closes its line). `truncated` is `true` only when the read cap clipped the file - a line range alone never sets it |
 | `zay.write_file(path, content)` | `path`, `content` | `true` or `nil` | Atomic file write (temp + rename) |
 | `zay.edit_file(path, old, new)` | `path`, `old_string`, `new_string` | `true` or `nil` | Find-and-replace (first occurrence); refuses files over the 1 MB read cap (`nil, "…FileTooLarge…"`-class error) |
 | `zay.search_files(root, pattern, opts?)` | `root`, `pattern`, `opts.file_pattern`, `opts.case_sensitive`, `opts.max_results` | `{query, total_matches, results, truncated}` | Literal content search of an exact file or recursive directory; include globs (`*`, `**`, `?`) match basenames or root-relative paths; `max_results` default 50, hard cap 200 |
@@ -198,7 +198,7 @@ Run all registered test suites. Returns `true` if all tests pass.
 | `zay.move_path(src, dst)` | `src`, `dst` | `true` or `nil` | Move/rename file or directory *(requires `allow_os_remove`; `nil` otherwise)* |
 | `zay.delete_path(path, opts?)` | `path`, `opts.recursive` | `true` or `nil` | Delete file or directory safely *(requires `allow_os_remove`; `nil` otherwise)* |
 
-### Shell & Environment
+### Shell & environment
 
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
@@ -206,16 +206,16 @@ Run all registered test suites. Returns `true` if all tests pass.
 | `zay.run_bash(cmd, opts?)` | `cmd`, `opts.cwd`, `opts.timeout`, `opts.stdin` | `{stdout, stderr, code}` | Bash command execution (git-bash on Windows) *(requires `allow_os_execute`; `nil` otherwise)* |
 | `zay.shell_quote(s, dialect?)` | `s`, `dialect` (`"posix"` default, or `"native"`) | quoted `string` or `nil, err` | Quote one argument for a shell command line (see below) |
 | `zay.get_env(name)` | `name` | `string` or `nil, err` | Environment variable. Without the `allow_env` permission only a harmless allowlist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `SHELL`, `USER`, `TZ`) is readable; other names return `nil` plus a denial message |
-| `zay.get_cwd()` | — | `string` | Effective cwd of the current dispatch/event callback — a lane worktree root, or a resumed session's cwd; outside dispatch (init.lua load) the process cwd |
-| `zay.get_project_root()` | — | `string` | Git root of the effective cwd (worktree root in a worktree, matching `git rev-parse --show-toplevel`) |
+| `zay.get_cwd()` | - | `string` | Effective cwd of the current dispatch/event callback - a lane worktree root, or a resumed session's cwd; outside dispatch (init.lua load) the process cwd |
+| `zay.get_project_root()` | - | `string` | Git root of the effective cwd (worktree root in a worktree, matching `git rev-parse --show-toplevel`) |
 
-**`opts.stdin`** (string): bytes written to the child's stdin, then closed —
+**`opts.stdin`** (string): bytes written to the child's stdin, then closed  - 
 e.g. `zay.run_bash("cat", { stdin = "hello" })` returns
 `{ stdout = "hello", code = 0 }`.
 
 **`opts.timeout`** is in seconds: default 30, maximum 3600. Execution is also
 capped by the remaining Lua dispatch deadline, which is the manifest's
-`timeout_ms` (5 s unless the plugin raises it) — a larger `timeout` request is
+`timeout_ms` (5 s unless the plugin raises it) - a larger `timeout` request is
 silently clamped to it, so a plugin that shells out for longer must raise
 `timeout_ms`. Cancellation and deadline errors abort the dispatch even inside
 Lua protected calls.
@@ -224,32 +224,32 @@ Lua protected calls.
 the same shell-safety checker as the built-in `bash` tool *before* it runs.
 A rejected command returns
 `nil, "UnsafeShellBlocked: command rejected by Zay's shell safety classifier; use the built-in bash tool for destructive commands"`.
-There is no approval flow at the plugin bridge — the channel for destructive
+There is no approval flow at the plugin bridge - the channel for destructive
 work is the model-facing built-in `bash` tool, where the user can approve.
 When no remote classifier is reachable (or none is configured), an always-armed
 local pattern matcher still blocks obviously destructive forms (`rm -rf /`-
 class, fork bombs, and their PowerShell spellings); plugin shell calls made
 outside tool dispatch (e.g. during `init.lua` load, where no executor context
 exists) are classified by that local backstop only. A lone `rg`/`grep` search
-whose arguments are only search text is not flagged for that text — the
+whose arguments are only search text is not flagged for that text - the
 conditions are listed in [the classifier doc](../wiki/SAFETY_CLASSIFIER.md).
 An empty command string
 returns `nil, "command argument must not be empty"` before anything spawns.
 If the shell binary itself is missing, the call returns `nil, err` where `err` is
-the Zig error name for the failing backend — `"FileNotFound"` for `run_bash`, and
+the Zig error name for the failing backend - `"FileNotFound"` for `run_bash`, and
 `"pwsh executable not found in PATH; ensure PowerShell is installed"` for
 `run_shell` on Windows. Match on those strings, **not** on `ShellUnavailable`
 (that text survives only in an unreachable duplicate mapper in `plugin_api.zig`).
 
 **`zay.shell_quote(s, dialect?)`** quotes one argument so it reaches the
-shell as a single inert word — this is the injection defense on the plugin
+shell as a single inert word - this is the injection defense on the plugin
 path, and it keeps the *intended* command equal to the *classified* command.
 Always quote interpolated values instead of concatenating raw strings:
 
-- `"posix"` (default): wrap in `'...'`, escape embedded `'` as `'\''` —
+- `"posix"` (default): wrap in `'...'`, escape embedded `'` as `'\''`  - 
   correct for `run_bash` on both platforms (git-bash on Windows is a POSIX
   shell).
-- `"native"`: the `run_shell` interpreter's rule — identical to posix on
+- `"native"`: the `run_shell` interpreter's rule - identical to posix on
   POSIX; on Windows (PowerShell) escape `'` as `''`.
 - Any other dialect returns `nil, "shell_quote: dialect must be \"posix\" or \"native\""`.
 
@@ -262,33 +262,33 @@ local r = zay.run_bash("grep -c " .. q .. " src/*.zig")
 
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
-| `zay.git_status()` | — | `string` | Git status (porcelain) |
+| `zay.git_status()` | - | `string` | Git status (porcelain) |
 | `zay.git_diff(path?)` | `path` (optional) | `string` | Git diff |
 | `zay.git_log(n)` | `n` (default 10) | `string` | Recent commits |
-| `zay.git_branch()` | — | `string` | Current branch name |
+| `zay.git_branch()` | - | `string` | Current branch name |
 | `zay.git_add(files)` | `files` (string or array) | `{success, output}` | Stage specific files or patterns |
 | `zay.git_commit(msg, opts?)` | `msg`, `opts.files`, `opts.staged_only` | `{success, output}` | Create commit. `opts.files` → `git add -- <files> && git commit -F -`; `opts.staged_only = true` → `git commit -F -` (no add); **neither → `git add -A && git commit -F -` (staging everything is the default).** There is no `stage_all` option. The message is passed over stdin, so it never reaches the shell. |
 
-The git bridges bypass the shell safety classifier — they run fixed `git`
+The git bridges bypass the shell safety classifier - they run fixed `git`
 invocations without prompting; see [Permissions and runtime](permissions-and-runtime.md)
 for why that boundary is safe and the rules future git bridges must follow.
 
-**Result row shapes:** `search_files` rows are `{file, line, content}` (content truncated to 200 bytes per line); `find_files` rows are `{path, name}`; `list_dir`'s `files`/`directories` are **arrays of plain name strings**, not tables. On a mid-walk failure, `search_files`/`find_files` return partial data with an `error` string field plus the usual `total_matches`/`truncated` fields — check `result.error` before trusting `results`.
+**Result row shapes:** `search_files` rows are `{file, line, content}` (content truncated to 200 bytes per line); `find_files` rows are `{path, name}`; `list_dir`'s `files`/`directories` are **arrays of plain name strings**, not tables. On a mid-walk failure, `search_files`/`find_files` return partial data with an `error` string field plus the usual `total_matches`/`truncated` fields - check `result.error` before trusting `results`.
 
 **Paged reads.** `read_file` never returns more than 1 MB. To page a large file, ask the bridge for the window (`{ start_line = first, end_line = last }`) instead of splitting the whole body in Lua. Two details make paging exact:
 
 - A window that reaches the end of the file comes back without the newline after its last line, so a blank final line has no bytes left to return. Compare against `total_lines`: when the returned lines stop exactly one short of it, that line is the blank one.
-- Never rewrite a file from a read whose `truncated` is `true` — the content is only the first 1 MB. Check the flag before `write_file`, or use `edit_file`, which refuses oversized files itself.
+- Never rewrite a file from a read whose `truncated` is `true` - the content is only the first 1 MB. Check the flag before `write_file`, or use `edit_file`, which refuses oversized files itself.
 
 ### Lane & session awareness
 
 All filesystem bridges (`read_file`, `write_file`, `edit_file`, `search_files`,
 `find_files`, `list_dir`, `file_info`, `mkdir`, `copy_path`, `move_path`,
-`delete_path` — path confinement resolves against the effective cwd via
+`delete_path` - path confinement resolves against the effective cwd via
 `sanitizePath`) plus the git and shell bridges (`zay.git_status`,
 `zay.git_diff`, `zay.git_log`, `zay.git_branch`, `zay.git_add`,
 `zay.git_commit`, `zay.get_cwd`, `zay.get_project_root`, `zay.run_shell`,
-`zay.run_bash`) operate on the **effective cwd** automatically — no
+`zay.run_bash`) operate on the **effective cwd** automatically - no
 `git -C <path>` workarounds needed. The effective cwd is:
 
 - A **lane worktree root** when the call is made from a lane worker agent.
@@ -299,7 +299,7 @@ All filesystem bridges (`read_file`, `write_file`, `edit_file`, `search_files`,
 A lane/session descriptor table (id, branch, main-repo path) is a possible
 future addition.
 
-### Plugin System & Modular Code
+### Plugin system & modular code
 
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
@@ -321,9 +321,9 @@ parser or shelling out to `jq`. `json_decode` reuses Zay's `std.json` parser;
 
 ---
 
-## Platform Support Matrix
+## Platform support matrix
 
-Windows runtime support is in progress (tracked in issues #26–#29); the matrix
+Windows runtime support is in progress (tracked in upstream issues); the matrix
 below reflects the current state of the bridge.
 
 | Bridge | POSIX | Windows |
@@ -335,11 +335,11 @@ below reflects the current state of the bridge.
 | Shell safety gate | local matcher always armed; remote classifier when configured | same, and pwsh destructive patterns (`Remove-Item -Recurse -Force …`) are covered by the local matcher too |
 
 Note for command authors: flags like `-init /dev/null` must be spelled with
-`NUL` on Windows (`-init NUL`) — `/dev/null` does not exist there.
+`NUL` on Windows (`-init NUL`) - `/dev/null` does not exist there.
 
 ---
 
-## Testing Plugins
+## Testing plugins
 
 See `docs/plugins/README.md` for the `test.lua` convention and
 `zig build test-plugin`. When writing Zig-side tests for bridge behavior,

@@ -4,15 +4,15 @@ Skills are instruction files loaded at startup and injected into the system prom
 
 ## Layout
 
-- Standard form: `<name>/SKILL.md` — the directory name should match the frontmatter `name`.
+- Standard form: `<name>/SKILL.md` - the directory name should match the frontmatter `name`.
 - Roots: global `<home>/.agents/skills` and project `<cwd>/.agents/skills`; a project skill shadows a same-name global skill (remaining collisions: first wins, warned).
-- A loose root `*.md` file also loads (the file stem becomes the name), but this is **non-standard** — other agents ignore loose files, so `zay --strict` flags them. Prefer `<name>/SKILL.md`.
+- A loose root `*.md` file also loads (the file stem becomes the name), but this is **non-standard** - other agents ignore loose files, so `zay --strict` flags them. Prefer `<name>/SKILL.md`.
 
 ## Frontmatter
 
 | Field | Rules |
 |-------|-------|
-| `name` | Optional for loose files. Charset `[a-z0-9]+(-[a-z0-9]+)*` — lowercase letters, digits, single hyphens, no leading/trailing hyphen; max 64 bytes. For `SKILL.md` it should match the parent directory (case-insensitive); a mismatch loads but warns. |
+| `name` | Optional for loose files. Charset `[a-z0-9]+(-[a-z0-9]+)*` - lowercase letters, digits, single hyphens, no leading/trailing hyphen; max 64 bytes. For `SKILL.md` it should match the parent directory (case-insensitive); a mismatch loads but warns. |
 | `description` | Required. Max 1024 bytes. This is what the model matches tasks against. |
 | `disable-model-invocation` | `true` hides the skill from the model's prompt (user-only `$name` invocation). |
 
@@ -41,7 +41,7 @@ An invalid skill is skipped with a log warning; it never aborts loading. Reasons
   the workspace, using bash on POSIX and PowerShell on Windows. `ZAY_WORKSPACE_CWD`
   exposes the current lane/session workspace without changing the agent's cwd.
   Normal shell safety classification/approval, cancellation, capture limits, and
-  timeout handling apply (default 30 seconds, range 1–3600). Shell location changes
+  timeout handling apply (default 30 seconds, range 1-3600). Shell location changes
   are guarded against leaving the skill root; this is defense in depth, not an OS
   sandbox. Commands may read/write files just as ordinary shell commands do.
   `command` and `resource` are mutually exclusive; `timeout` requires `command`.
