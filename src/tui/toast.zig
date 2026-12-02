@@ -25,6 +25,7 @@ const vxfw = vaxis.vxfw;
 const tui_style = @import("style.zig");
 const text_fit = @import("text_fit.zig");
 const panel = @import("widgets/panel.zig");
+const tools_common = @import("../tools/common.zig");
 
 /// Severity of a toast; drives its accent color.
 pub const Level = enum { info, success, warn, err };
@@ -254,11 +255,16 @@ pub const Widget = struct {
         const show_hint = box_width >= 9;
 
         // Compute each toast's wrapped row count so the total surface height
-        // matches what we draw (no clipping, no wasted rows).
+        // matches what we draw (no clipping, no wasted rows). Messages are
+        // untrusted log text (HTTP bodies, provider errors): sanitize at the
+        // display boundary so raw ESC/control bytes cannot corrupt the terminal
+        // charset or attributes. `push` stays allocation-free for workers.
+        var clean: [max_items][]const u8 = undefined;
         var heights: [max_items]u16 = undefined;
         var total_height: u16 = 0;
         for (items[0..visible], 0..) |*item, i| {
-            const rows = wrappedRows(item.message(), content_width, ctx);
+            clean[i] = try tools_common.normalizeDisplayText(ctx.arena, item.message());
+            const rows = wrappedRows(clean[i], content_width, ctx);
             heights[i] = rows;
             total_height +|= 2 + rows;
         }
@@ -312,8 +318,8 @@ pub const Widget = struct {
                 surface.writeCell(box_width - 1, r, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
             }
 
-            // Content rows: soft-wrap the message, truncating past `max_wrap_rows`.
-            drawWrapped(&surface, item.message(), style, ctx, top_row + 1, content_width);
+            // Content rows: soft-wrap the sanitized message, truncating past `max_wrap_rows`.
+            drawWrapped(&surface, clean[i], style, ctx, top_row + 1, content_width);
 
             // Border bottom.
             surface.writeCell(0, bottom_row, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = style });
@@ -649,6 +655,34 @@ test "Widget.draw renders initialized bordered surface" {
     try std.testing.expectEqualStrings("E", surface.buffer[hint_start].char.grapheme);
     try std.testing.expectEqualStrings("s", surface.buffer[hint_start + 1].char.grapheme);
     try std.testing.expectEqualStrings("c", surface.buffer[hint_start + 2].char.grapheme);
+}
+
+test "Widget.draw strips escape and control bytes from toast messages" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var bus: ToastBus = .{};
+    bus.init(std.testing.io);
+    bus.push(.warn, "\x1b[31mred\x1b[0m\x1b]0;t\x07|lone\x1bX|ctrl\x00!");
+
+    var widget_instance: Widget = .{ .bus = &bus };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 10 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const surface = try widget_instance.widget().draw(ctx);
+    // Raw control bytes reaching the terminal switch its charset/attributes
+    // and garble the frame — the toast-overlay glitch this sanitizer prevents.
+    for (surface.buffer) |cell| {
+        for (cell.char.grapheme) |byte| {
+            try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+        }
+    }
+    var buf: [128]u8 = undefined;
+    const row = panel.readRow(&surface, 1, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, row, "│red|loneX|ctrl?!"));
 }
 
 test "Widget.draw truncates long toast with ellipsis and preserves borders" {
