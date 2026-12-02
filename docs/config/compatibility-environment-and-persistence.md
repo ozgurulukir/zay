@@ -1,4 +1,4 @@
-## Backward Compatibility (Schema v1 → v2)
+## Backward compatibility (schema v1 → v2)
 
 Configs written by older Zay versions (schema v1, snake_case keys, integer version) are fully readable:
 
@@ -23,7 +23,7 @@ When both camelCase and snake_case keys are present, **camelCase wins**.
 
 ---
 
-## Environment Variables
+## Environment variables
 
 | Variable                      | Description                           | Example                                  |
 | ----------------------------- | ------------------------------------- | ---------------------------------------- |
@@ -47,14 +47,14 @@ When both camelCase and snake_case keys are present, **camelCase wins**.
 
 ---
 
-## Persistence & Atomic Writes
+## Persistence & atomic writes
 
 1. **Atomic File Writes**: Config updates are written to a temporary file (`config.json.tmp`) before atomic renaming (`rename`), preventing corrupt configurations if process termination occurs mid-write.
 2. **Directory Auto-Creation**: Parent directories (`~/.config/zay` or `.zay`) are created automatically if missing.
 
 ---
 
-## Managing Configuration in TUI
+## Managing configuration in TUI
 
 You can view and edit settings directly inside Zay TUI:
 

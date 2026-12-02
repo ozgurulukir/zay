@@ -1,7 +1,7 @@
 # Releasing Zay
 
 Zay ships as a single Zig binary. Cutting a release is a one-command operation:
-tag the commit and push the tag — GitHub Actions does the rest.
+tag the commit and push the tag - GitHub Actions does the rest.
 
 ## Versioning
 
@@ -19,7 +19,7 @@ panel's About tab.
 
 ## Cutting a release
 
-1. Make sure `main` is green — the `ci` workflow (`.github/workflows/ci.yml`)
+1. Make sure `main` is green - the `ci` workflow (`.github/workflows/ci.yml`)
    runs `zig build test`, `zig build test-plugin`, `zig fmt --check`, and the
    docs checks on every push and pull request, so a green `main` badge is the
    same gate as the manual procedure below.
@@ -33,9 +33,9 @@ panel's About tab.
    no section for the release version, so neither can drift from the release.
    A pre-release tag with a suffix such as `vX.Y.Z-beta.1` needs the matching
    suffix in `.version` and its own changelog heading. (0.11.6 shipped the
-   entry on main only, after the tag was published — this convention is what
+   entry on main only, after the tag was published - this convention is what
    prevents a repeat.) Changelog entries are plain text: control characters
-   other than newline and tab are rejected by the `ci` workflow's docs job —
+   other than newline and tab are rejected by the `ci` workflow's docs job -
    raw control bytes once corrupted four words in the `0.11.10` entry and the
    damage is invisible in terminals and most viewers.
 3. Tag the commit you want to ship and push that tag. Remove the leading `v`
@@ -48,7 +48,7 @@ panel's About tab.
    ```
 
 4. The `release` workflow builds `ReleaseFast` binaries for **Linux**,
-   **Windows**, and **macOS** on native runners — the Linux and Windows entries
+   **Windows**, and **macOS** on native runners - the Linux and Windows entries
    are cross-targeted to `x86_64-linux-musl` and `x86_64-windows`, while macOS
    builds for its own host triple. Each build embeds the tag as the version,
    computes SHA-256 checksums, and creates a GitHub Release with all three
@@ -70,13 +70,13 @@ git push origin "$RELEASE_TAG"
 ## What the workflow produces
 
 - `zay-linux-x86_64` + `zay-linux-x86_64.sha256`
-- `zay-linux-x86_64.debug` + `zay-linux-x86_64.debug.sha256` (Linux debug sidecar —
+- `zay-linux-x86_64.debug` + `zay-linux-x86_64.debug.sha256` (Linux debug sidecar -
   the workflow splits ~24 MB of DWARF out of the stripped ELF via `objcopy`, with a
   `.gnu_debuglink` CRC pointing at the sidecar so crash traces stay symbolizable)
 - `zay-windows-x86_64.exe` + `zay-windows-x86_64.exe.sha256` (PE ships debug info in a
   sidecar natively)
 - `zay-macos-aarch64` + `zay-macos-aarch64.sha256` (Apple Silicon; built on `macos-latest`)
-- `api.json` + `api.json.sha256` (offline registry seed — the vendored
+- `api.json` + `api.json.sha256` (offline registry seed - the vendored
   models.dev snapshot `vendor/models.dev/api.json`, staged from the Linux
   build's `dist/share/zay/api.json` and published once per release; the
   installers place it at the runtime's lookup path, see below)
@@ -91,20 +91,20 @@ sha256sum -c zay-linux-x86_64.sha256
 Every `.sha256` file records the **bare basename** of its asset, so
 `sha256sum -c` works on a plain download directory with no path fixups. The
 workflow writes all of them from a single step, from inside `dist/`, because
-`sha256sum` records the path it was handed — running it on `dist/<asset>` from
+`sha256sum` records the path it was handed - running it on `dist/<asset>` from
 the repo root would bake that build-machine path into the file and make
 verification fail on a good download. (Releases up to and including v0.11.3
 shipped `zay-linux-x86_64.debug.sha256` with a stale `dist/` prefix; strip it,
 or verify with `sed 's|dist/||' zay-linux-x86_64.debug.sha256 | sha256sum -c -`.)
 
-## One-Line Installers
+## One-Line installers
 
 Users can install the latest release directly via the root installer scripts:
 
 - **Linux / macOS:** `curl -fsSL https://raw.githubusercontent.com/ozgurulukir/zay/main/install.sh | bash`
 - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/ozgurulukir/zay/main/install.ps1 | iex`
 
-The scripts automatically download the platform binary, verify the SHA256 checksum, place it in the user's PATH, and make it executable. Both `install.sh` and `install.ps1` are **fail-closed on verification failure**: they abort on a checksum mismatch, an empty or unparseable checksum file, or an unavailable checksum sidecar (and `install.sh` also aborts when no `sha256sum`/`shasum` tool exists). `ZAY_SKIP_CHECKSUM=1` (`$env:ZAY_SKIP_CHECKSUM = "1"` in PowerShell) is the explicit opt-out only when verification cannot be performed (missing sidecar or checksum tool) — it never bypasses a failed checksum verification. They also fetch `api.json` into the runtime's seed location — `<install-root>/share/zay/api.json`, the parent of the binary directory (e.g. `~/.local/share/zay/api.json` on Linux, `%LOCALAPPDATA%\Programs\share\zay\api.json` on Windows) — so offline first runs can still resolve models. That fetch is best-effort: a failure warns and continues, and an unverified seed is never installed.
+The scripts automatically download the platform binary, verify the SHA256 checksum, place it in the user's PATH, and make it executable. Both `install.sh` and `install.ps1` are **fail-closed on verification failure**: they abort on a checksum mismatch, an empty or unparseable checksum file, or an unavailable checksum sidecar (and `install.sh` also aborts when no `sha256sum`/`shasum` tool exists). `ZAY_SKIP_CHECKSUM=1` (`$env:ZAY_SKIP_CHECKSUM = "1"` in PowerShell) is the explicit opt-out only when verification cannot be performed (missing sidecar or checksum tool) - it never bypasses a failed checksum verification. They also fetch `api.json` into the runtime's seed location - `<install-root>/share/zay/api.json`, the parent of the binary directory (e.g. `~/.local/share/zay/api.json` on Linux, `%LOCALAPPDATA%\Programs\share\zay\api.json` on Windows) - so offline first runs can still resolve models. That fetch is best-effort: a failure warns and continues, and an unverified seed is never installed.
 
 ## Notes
 
@@ -122,4 +122,4 @@ The scripts automatically download the platform binary, verify the SHA256 checks
 
 ## Portability checks before tagging
 
-- **Release CI builds macOS and Windows — verify portability before tagging.** `release.yml` publishes on any `v*` tag push, so a POSIX-portability slip breaks the release after the fact (2026-09-12: `std.posix.kill(pid, 0)` in `src/os.zig` — a `comptime_int` does not coerce to libc's translated `SIG` enum on macOS; invisible in native builds because the non-Linux arm is never analyzed on Linux). Before tagging changes to OS-layer code (`src/os.zig` etc.), force cross-target semantic analysis: `zig test -target aarch64-macos -lc --test-no-exec src/<file>.zig` and `zig test -target x86_64-windows --test-no-exec src/<file>.zig` (plain `zig build-obj` is NOT enough — lazy analysis skips everything). `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast` full-graph cross-compiles locally, but macOS cannot link locally (no SDK frameworks) — only analysis checks are possible there. If a release run fails before publishing, re-point the tag (`git push origin :refs/tags/vX.Y.Z`, delete local, re-tag at the fix, push) rather than re-running the workflow. See [Cutting a release](#cutting-a-release) for the tagging process.
+- **Release CI builds macOS and Windows - verify portability before tagging.** `release.yml` publishes on any `v*` tag push, so a POSIX-portability slip breaks the release after the fact (2026-09-12: `std.posix.kill(pid, 0)` in `src/os.zig` - a `comptime_int` does not coerce to libc's translated `SIG` enum on macOS; invisible in native builds because the non-Linux arm is never analyzed on Linux). Before tagging changes to OS-layer code (`src/os.zig` etc.), force cross-target semantic analysis: `zig test -target aarch64-macos -lc --test-no-exec src/<file>.zig` and `zig test -target x86_64-windows --test-no-exec src/<file>.zig` (plain `zig build-obj` is NOT enough - lazy analysis skips everything). `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast` full-graph cross-compiles locally, but macOS cannot link locally (no SDK frameworks) - only analysis checks are possible there. If a release run fails before publishing, re-point the tag (`git push origin :refs/tags/vX.Y.Z`, delete local, re-tag at the fix, push) rather than re-running the workflow. See [Cutting a release](#cutting-a-release) for the tagging process.

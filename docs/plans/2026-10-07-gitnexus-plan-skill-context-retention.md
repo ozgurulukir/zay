@@ -1,9 +1,9 @@
-# GitNexus Engineering Plan
+# GitNexus engineering plan
 
 > Task: Stop Zay from repeatedly loading skill bodies by making skill context explicit, durable, and idempotent across turns, pruning, compaction, and resume.
 > Evidence version: commit `4d6031c754e564b7fd3d7c58617f1f511f81ce9c`; GitNexus 1.6.12 index is up to date at that commit; working tree has unrelated dirty paths recorded in §11.
 
-## 1. Objective
+## 1. objective
 
 Make a skill activation a conversation-scoped fact rather than an ordinary, repeatedly reloaded tool result. A skill requested by `$name` or the model's `skill` tool must be available in full for the remainder of the active branch, must not be injected twice, must survive request-time tool pruning and compaction/resume, and must preserve the provider protocol requirement that every assistant tool call receives one tool result. Existing sessions and old serialized messages must continue to load.
 
@@ -16,13 +16,13 @@ Acceptance criteria:
 - Tool-call/result wire ordering and session serialization remain valid for all providers.
 - Tests cover OOM/failure rollback and no-source/legacy fallback paths.
 
-## 2. Current Behaviour
+## 2. current behaviour
 
 `Skill.body` is loaded once during discovery and the system prompt only publishes skill metadata (`src/skill.zig:159-185`). `$name` expansion is performed in `Agent.addUserPrompt` / `prependSkillBlocks` (`src/agent.zig:329-415`) and the expanded user message is persisted. The model-facing `skill` tool returns the complete cached body (`src/tools/skill.zig:61-108`); `Agent.run` executes a tool batch and `takeToolResults` appends each result as an ordinary `.tool` message (`src/agent.zig:542-724,1293-1319`). Each request reuses the complete cached history, but `pruneHistoricalToolResultsViewsCached` truncates old `.tool` messages (`src/context/assembly.zig:431-489,905-943`) after four tool-result turns by default (`src/context/assembly.zig:76-82`, `src/config/config.zig:149-164`). There is no activated-skill ledger or repeated-call guard.
 
 On resume/runtime reload, persisted messages are projected back into the in-memory `ContextManager` (`src/runtime.zig:320-325,549-559`, `src/context/manager.zig:54-123`); system messages are replaced separately and are not persisted. Session message JSON currently stores only role, call id, display label, failure, and content (`src/session/serialize.zig:17-68`), so a rehydrated tool message does not retain `ToolResult.name`.
 
-## 3. Relevant Architecture
+## 3. relevant architecture
 
 - `Agent` owns the live model loop, skill slice, context manager, pruning cache, and compaction callbacks. It is the narrow runtime owner for activation state, but state must be rebuilt at every projection boundary.
 - `ContextManager` owns the cached message projection and dual-writes admitted conversation messages through `SessionWriter`; session history is the durable source of truth.
@@ -30,7 +30,7 @@ On resume/runtime reload, persisted messages are projected back into the in-memo
 - `ToolResult` still carries the tool name until `takeToolResults`; this is the safest current recognition seam and avoids immediately widening `ChatMessage.tool`, which would affect all serializers/providers.
 - Generic request views are intentionally borrowed except for pruned historical tool copies. Skill context needs a dedicated retention path, not a larger global cap.
 
-## 4. GitNexus Findings
+## 4. GitNexus findings
 
 - `[graph] impact(takeToolResults, upstream, depth=3)` reports 12 impacted symbols, CRITICAL risk, 9 affected processes, and TUI/agent consumers. Edit only with focused tests and rerun detect-changes.
 - `[graph] impact(appendPersisted, upstream, depth=3)` reports 35 impacted symbols, CRITICAL risk, 12 affected processes, and six affected modules. Do not change its ordering or persistence-before-cache contract casually.
@@ -40,13 +40,13 @@ On resume/runtime reload, persisted messages are projected back into the in-memo
 - `[graph] context(Agent.run)` shows the loop builds pruned request views immediately before each provider prompt, so retention must be applied there or in the view builder, not by mutating durable messages.
 - `[graph] context(AgentRuntime.reloadMessages)` shows project-first / swap-second rehydration; ledger rebuild must follow the same failure-safe ordering.
 
-## 5. Statement-Level PDG Findings
+## 5. Statement-Level PDG findings
 
 No PDG layer is present in the pinned GitNexus index. `pdg_query` for `Agent.run` and `takeToolResults` returned `no PDG layer`; no statement-level control/data claims are used. Re-run `node .gitnexus/run.cjs analyze --index-only --pdg --repo .` before implementation if branch-sensitive statement evidence is required.
 
-## 6. Proposed Changes
+## 6. proposed changes
 
-### 6.1 Add a dedicated skill-context ledger module
+### 6.1 add a dedicated skill-context ledger module
 
 Create `src/context/skill_context.zig` as a deep module with a small interface:
 
@@ -58,7 +58,7 @@ Create `src/context/skill_context.zig` as a deep module with a small interface:
 
 Use the existing `skill.Skill` slice as the canonical source for new activations. Store an owned body copy in the ledger so later discovery refreshes or project switches cannot invalidate an active conversation.
 
-### 6.2 Persist activation state as branch-scoped session metadata
+### 6.2 persist activation state as branch-scoped session metadata
 
 Add a `skill_context` entry kind to the session layer rather than adding `tool_name` to `ai.ChatMessage.tool` initially:
 
@@ -70,7 +70,7 @@ Add a `skill_context` entry kind to the session layer rather than adding `tool_n
 
 Persist the full body, not only the name/path: a resume must work when the skill file is renamed/deleted, while the persisted payload remains bounded by the existing skill-file cap. Define a ledger byte cap and deterministic oldest-entry policy if the project can activate many skills; never silently exceed the cap.
 
-### 6.3 Make model and inline activation idempotent
+### 6.3 make model and inline activation idempotent
 
 At the `Agent` seam:
 
@@ -80,7 +80,7 @@ At the `Agent` seam:
 - Keep one `.tool` message per assistant call. Do not drop or merge repeated tool calls, because providers require call/result pairing and assistant history must remain replayable.
 - Add a model-visible loaded-skill inventory to the base system prompt only if it is generated from the ledger at request time without duplicating bodies; otherwise the deterministic already-loaded observation is sufficient.
 
-### 6.4 Make request assembly and compaction skill-aware
+### 6.4 make request assembly and compaction skill-aware
 
 - Extend the request-view builder in `src/context/assembly.zig` with an optional skill ledger/recognizer. Ordinary `.tool` messages keep the existing cap and cache behavior.
 - For a historical skill result, return either the original full body or a ledger-owned full replacement with the same tool identity/content shape. It must be released safely by `freePrunedViews`, and it must not mutate `ContextManager` history.
@@ -88,24 +88,24 @@ At the `Agent` seam:
 - Update `context/compaction.zig` serialization so a compaction summary records that a skill was activated and where its durable ledger entry lives, but does not duplicate every large body into the summary. The skill-context entry remains the source of full instructions.
 - Do not change global defaults merely to mask this bug. `keepRecentToolTurns` and `historicalToolCapBytes` remain normal-tool controls.
 
-### 6.5 Legacy and failure compatibility
+### 6.5 legacy and failure compatibility
 
 - On old sessions without `skill_context`, rebuild a best-effort ledger by scanning active-path user text for `<skill name="...">` markers and scanning adjacent assistant tool calls/results where the tool name can be inferred from persisted display labels or the returned body. Resolve names against current loaded skills; use persisted body text only when a safe marker/body pair exists.
 - If reconstruction is ambiguous, leave the legacy messages untouched and let the model call the skill once; never fabricate a skill name from arbitrary tool output.
 - If skill-context persistence fails after the message is admitted, surface the session write failure using existing writer error behavior and keep the in-memory ledger consistent with the admitted conversation. Avoid a half-activated state by persisting metadata before the user/tool message only when the writer contract can roll back; otherwise mark metadata dirty and retry at the next safe boundary.
 - Branch switches and compaction swaps must atomically replace message history and ledger state from the same active projection. A failed rebuild leaves both old projections intact.
 
-## 7. Implementation Sequence
+## 7. implementation sequence
 
 1. **Ledger seam and pure tests.** Add `src/context/skill_context.zig`; define ownership, case-insensitive names, deterministic ordering, byte cap, idempotent activation, repeated notice, serialization, and malformed-payload behavior. Do not touch provider code yet.
 2. **Session metadata contract.** Add `skill_context` entry kind, serializer/parser, `SessionWriter.appendSkillContext`, active-path projection, and runtime initialization/reload plumbing. Add old-payload and branch-isolation tests before Agent integration.
 3. **Agent activation.** Add the ledger to `Agent`; thread a stable skill-context pointer through `addUserPrompt`, `takeToolResults`, `takeMessage`, `clearNonSystemMessages`, and reload/compaction paths. Preserve persistence-before-cache ordering. This step has CRITICAL impact at `takeToolResults`; stop and inspect failures before proceeding.
-4. **Tool-call correlation.** Add a narrow helper that maps a completed `skill` ToolResult to its requested name using the assistant tool call in the active batch. If correlation is not reliable, extend only the persisted metadata path—not `ChatMessage.tool`—and retain current tool output rather than guessing.
+4. **Tool-call correlation.** Add a narrow helper that maps a completed `skill` ToolResult to its requested name using the assistant tool call in the active batch. If correlation is not reliable, extend only the persisted metadata path - not `ChatMessage.tool` - and retain current tool output rather than guessing.
 5. **Request/compaction retention.** Make `pruneHistoricalToolResultsViewsCached` and `estimatePrunedTokensRange` ledger-aware. Add retained skill views without changing ordinary tool behavior, cache invalidation, or provider serializer contracts. Include the ledger in compaction/reload tests.
 6. **Inline `$skill` behavior and UI.** Ensure prompt-prefix generation accepts a set of already-activated names and does not duplicate bodies. Keep `collectInjectedSkillNames` and transcript reconstruction compatible; add a test that repeated resume rebuilds exactly one visible skill row per intended injection.
 7. **Full verification and change gate.** Run `zig fmt` on changed Zig files, `zig build test`, focused tests if available, `node .gitnexus/run.cjs detect-changes --scope all --repo .`, and inspect every changed symbol/risk. Do not modify or stage the user’s unrelated dirty paths.
 
-## 8. Test Strategy
+## 8. test strategy
 
 Update/add tests in the nearest existing files:
 
@@ -119,36 +119,36 @@ Update/add tests in the nearest existing files:
 - `src/runtime.zig`, `src/tui/session_switcher.zig`, and `src/tui/transcript_lifecycle.zig`: resume/branch switch restores ledger and existing transcript rows; no duplicate skill UI rows.
 - Failure paths: missing skill file, malformed old metadata, session writer error, OOM during activation/persistence, and provider cancellation all preserve protocol-valid history and do not falsely mark a skill active.
 
-## 9. Risk and Impact Analysis
+## 9. risk and impact analysis
 
-- `takeToolResults` — `[graph]` CRITICAL, 12 impacted symbols, nine processes. Direct consumers include the turn loop and tool-result event/history path; verify ownership and error cleanup after every change.
-- `appendPersisted` — `[graph]` CRITICAL, 35 impacted symbols, 12 processes. Preserve writer-first admission and cache update ordering; do not make metadata writes bypass this contract.
-- `messageToJson` / `jsonToMessage` — `[graph]` HIGH, 27 / 16 impacted symbols. Prefer a separate metadata payload; if message schema changes become unavoidable, add optional fields and backward-compatible parsing tests.
-- `prependSkillBlocks` / `addUserPrompt` — `[graph]` HIGH / CRITICAL. Keep raw prompt, file expansion, and ownership behavior unchanged except for deduplication of skill blocks.
-- `pruneSingleToolMessage` — `[graph]` CRITICAL. Avoid modifying its generic head/tail policy; add a narrow skill-aware branch in the view builder and test both categories.
+- `takeToolResults` - `[graph]` CRITICAL, 12 impacted symbols, nine processes. Direct consumers include the turn loop and tool-result event/history path; verify ownership and error cleanup after every change.
+- `appendPersisted` - `[graph]` CRITICAL, 35 impacted symbols, 12 processes. Preserve writer-first admission and cache update ordering; do not make metadata writes bypass this contract.
+- `messageToJson` / `jsonToMessage` - `[graph]` HIGH, 27 / 16 impacted symbols. Prefer a separate metadata payload; if message schema changes become unavoidable, add optional fields and backward-compatible parsing tests.
+- `prependSkillBlocks` / `addUserPrompt` - `[graph]` HIGH / CRITICAL. Keep raw prompt, file expansion, and ownership behavior unchanged except for deduplication of skill blocks.
+- `pruneSingleToolMessage` - `[graph]` CRITICAL. Avoid modifying its generic head/tail policy; add a narrow skill-aware branch in the view builder and test both categories.
 - Existing working tree changes are unrelated (`AGENTS.md` and four `docs/plugins/*.md` files); the implementation must not overwrite, format, or include them in feature commits.
 - Current index has no PDG layer, so branch/data-flow constraints are not statement-proven. The plan explicitly requires conservative source-level ownership and a post-change graph check.
 
-## 10. Files Expected to Change
+## 10. files expected to change
 
-- `src/context/skill_context.zig` — new ledger, activation, serialization, request-retention helpers, and pure tests.
-- `src/agent.zig` — Agent-owned ledger, inline/model activation, repeated notices, rebuild/reset hooks, and request-view integration.
-- `src/skill.zig` — expose a safe canonical-name/body lookup and allow prompt-prefix generation to skip already active names.
-- `src/tools/skill.zig` — add a bounded, stable already-loaded response contract only if Agent-side replacement cannot preserve output ownership; keep tool API/schema unchanged.
-- `src/context/assembly.zig` — optional ledger-aware view retention and token estimation; preserve generic pruning cache.
-- `src/context/compaction.zig` — summary/ledger boundary accounting without body duplication.
-- `src/context/manager.zig` — projection/reset seam if ledger state is kept alongside the message cache.
-- `src/runtime.zig` — load/reload ledger with messages and refresh it after project/session switches.
-- `src/session/types.zig` — add metadata entry kind/record helper only if needed by the selected session API.
-- `src/session/serialize.zig` — metadata payload round-trip helpers; message payload remains backward-compatible.
-- `src/session.zig` — active-path `skill_context` projection and branch/compaction semantics.
-- `src/session/writer.zig` — enqueue durable skill-context metadata with existing failure/quiesce semantics.
-- `src/ai.zig` — only if request-view metadata needs a new explicit view variant; prefer no change.
-- `src/tui/session_switcher.zig`, `src/tui/transcript_lifecycle.zig`, `src/tui/queue.zig` — only where reload/inline activation needs explicit ledger reset or duplicate-row tests; avoid UI behavior changes.
-- `src/agent/compactor.zig`, `src/context/auto_compactor.zig` — only if compaction result needs explicit ledger transfer; prefer existing `swapHistory` seam.
-- `docs/SKILLS.md`, `docs/config/ui-and-context.md`, and `docs/PATTERNS.md` — document idempotence, retention, persistence, and the distinction between normal tool pruning and skill context after implementation.
+- `src/context/skill_context.zig` - new ledger, activation, serialization, request-retention helpers, and pure tests.
+- `src/agent.zig` - Agent-owned ledger, inline/model activation, repeated notices, rebuild/reset hooks, and request-view integration.
+- `src/skill.zig` - expose a safe canonical-name/body lookup and allow prompt-prefix generation to skip already active names.
+- `src/tools/skill.zig` - add a bounded, stable already-loaded response contract only if Agent-side replacement cannot preserve output ownership; keep tool API/schema unchanged.
+- `src/context/assembly.zig` - optional ledger-aware view retention and token estimation; preserve generic pruning cache.
+- `src/context/compaction.zig` - summary/ledger boundary accounting without body duplication.
+- `src/context/manager.zig` - projection/reset seam if ledger state is kept alongside the message cache.
+- `src/runtime.zig` - load/reload ledger with messages and refresh it after project/session switches.
+- `src/session/types.zig` - add metadata entry kind/record helper only if needed by the selected session API.
+- `src/session/serialize.zig` - metadata payload round-trip helpers; message payload remains backward-compatible.
+- `src/session.zig` - active-path `skill_context` projection and branch/compaction semantics.
+- `src/session/writer.zig` - enqueue durable skill-context metadata with existing failure/quiesce semantics.
+- `src/ai.zig` - only if request-view metadata needs a new explicit view variant; prefer no change.
+- `src/tui/session_switcher.zig`, `src/tui/transcript_lifecycle.zig`, `src/tui/queue.zig` - only where reload/inline activation needs explicit ledger reset or duplicate-row tests; avoid UI behavior changes.
+- `src/agent/compactor.zig`, `src/context/auto_compactor.zig` - only if compaction result needs explicit ledger transfer; prefer existing `swapHistory` seam.
+- `docs/SKILLS.md`, `docs/config/ui-and-context.md`, and `docs/PATTERNS.md` - document idempotence, retention, persistence, and the distinction between normal tool pruning and skill context after implementation.
 
-## 11. Reusable Implementation Context
+## 11. reusable implementation context
 
 ```yaml
 implementation_context:
@@ -668,7 +668,7 @@ implementation_context:
   generated_plan_path: docs/plans/2026-10-07-gitnexus-plan-skill-context-retention.md
 ```
 
-## 12. Assumptions and Open Questions
+## 12. assumptions and open questions
 
 Assumptions:
 
@@ -683,7 +683,7 @@ Open questions:
 - Can legacy model-loaded skills be inferred safely? Only explicit inline markers and strongly correlated `skill` calls should activate; ambiguous historical tool text must not.
 - Should metadata persistence happen before or after the corresponding message? The existing writer is asynchronous and append-only, so implementation must define a recovery order and test writer failure rather than assuming rollback.
 
-## 13. Definition of Done
+## 13. definition of done
 
 - [ ] Ledger module and tests exist with explicit ownership, cap, idempotence, and serialization contracts.
 - [ ] New and resumed sessions persist/project skill context branch-locally.

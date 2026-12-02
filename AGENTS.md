@@ -30,5 +30,5 @@ Wiki shorthand: `[[NAME]]` means `docs/NAME.md`; `[[NAME#Section]]` means the he
 <!-- gitnexus:start -->
 ## GitNexus
 
-Before code edits or commits, read and follow [GitNexus graph checks](docs/CODE_INTELLIGENCE.md#gitnexus--code-intelligence). This includes impact analysis, change analysis, and handling HIGH/CRITICAL/UNKNOWN risk. Refresh a stale index with `node .gitnexus/run.cjs analyze --index-only`.
+Before code edits or commits, read and follow [GitNexus graph checks](docs/CODE_INTELLIGENCE.md#gitnexus-code-intelligence). This includes impact analysis, change analysis, and handling HIGH/CRITICAL/UNKNOWN risk. Refresh a stale index with `node .gitnexus/run.cjs analyze --index-only`.
 <!-- gitnexus:end -->

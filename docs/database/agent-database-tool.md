@@ -1,4 +1,4 @@
-### Supported Actions:
+### Supported actions:
 - **`health`**: Checks connectivity and reports the backend engine (`turso (libsql)`, `postgres`, or `sqlite`) and status.
 - **`schema`**: Discovers table structures, column types, nullable flags, and primary keys.
 - **`query`**: Runs read-only `SELECT` queries (formatted as Markdown tables). Select only needed columns and use `LIMIT` or keyset pagination when exploring large tables.
@@ -10,7 +10,7 @@ The executor applies `context.compaction.toolOutputCapBytes` to every model-faci
 
 Artifact tables are private and cannot be accessed through arbitrary SQL. Reads are scoped to the active session, while rows carry the project key so maintenance can enforce per-project quotas. Each result is limited to 10 MiB, split into 64 KiB chunks, retained for seven days, and pruned to at most 128 results or 32 MiB per project. Incomplete writes older than 24 hours are removed. Session startup and new writes run expiry maintenance, and deleting a session removes its result artifacts. The same schema migration and parameterized backend API are used for SQLite, Turso/D1, and the companion service's SQLite/PostgreSQL backends.
 
-### Example User Prompts:
+### Example user prompts:
 ```text
 "What tables exist in our sessions database?"
 "Show me the last 5 sessions recorded in the database using the database tool."

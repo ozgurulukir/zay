@@ -1,4 +1,4 @@
-# Shell Command Safety and Classifier
+# Shell command safety and classifier
 
 Zay classifies shell commands (`bash` on Linux and macOS, `pwsh` on Windows)
 and `skill` command-mode calls before execution. Classification is a
@@ -37,9 +37,9 @@ followed by no-op dot components (`C:\.`, `C:\..`)), critical
 system-file redirects (matched wherever a `>` introduces one of the
 dangerous targets, with or without whitespace, a quote, or the
 force-clobber `|` between the redirect and the target), shell
-fork-bomb forms — including the PowerShell `while ($true)` loop
+fork-bomb forms - including the PowerShell `while ($true)` loop
 spawning `Start-Job` or `Start-Process`, and the
-`ForEach-Object -Parallel` + `Start-ThreadJob` construct — and privileged
+`ForEach-Object -Parallel` + `Start-ThreadJob` construct - and privileged
 package-management commands (Unix managers
 and the Windows installers `winget`, `choco`, and `scoop`). It does not
 parse arbitrary commands into a complete security policy and cannot detect
@@ -49,7 +49,7 @@ an approval prompt.
 The one exception to matching inside quotes is a **lone search command**:
 `rg`, `grep`, `egrep` or `fgrep` on its own, whose arguments are text to
 search for rather than code. `rg -e 'sudo'` searches for a word and cannot
-run it, so its arguments are ignored by the rules — before this, searching
+run it, so its arguments are ignored by the rules - before this, searching
 for `sudo`, `apt` or `:()` was blocked outright. The exception fails closed.
 It applies only when all of the following hold; otherwise the command is
 classified exactly like any other:
@@ -57,7 +57,7 @@ classified exactly like any other:
 - it is a single simple command with no separator, redirect, substitution,
   environment prefix or path qualifier (`sudo rg`, `rg ...; apt install`
   and `rg ... > /etc/passwd` are not lone search commands);
-- outside single quotes it contains only inert ASCII — no `$`, backticks,
+- outside single quotes it contains only inert ASCII - no `$`, backticks,
   double quotes, braces, backslashes, `@`, or non-ASCII bytes (PowerShell
   reads several Unicode characters as quotes or newlines);
 - every option before `--` is on a short allowlist of options that only
@@ -77,7 +77,7 @@ when untrusted code needs a stronger boundary.
 ## What is classified (and what is not)
 
 - **Classified:** model-facing `bash`/`pwsh` tool calls and `skill`
-  command-mode calls — all go through the executor's approval gate
+  command-mode calls - all go through the executor's approval gate
   (`executor_safety.shouldRejectUnsafeShell`) before dispatch. Lua
   `zay.run_bash` / `zay.run_shell` (only exposed when `allow_os_execute = true`,
   along with `os.execute` which dispatches through `zay.run_shell`) classify
@@ -85,27 +85,27 @@ when untrusted code needs a stronger boundary.
   (`spawnClassifiedShell` in `src/lua/bridges/shell.zig`):
   `bash_safety.classify` → hard-block `unsafe` verdicts → spawn, with the
   raw backend spawn calls private to that helper so a new bridge entry
-  point cannot reach execution without classification (#315). Plugins
+  point cannot reach execution without classification. Plugins
   cannot show the interactive approval prompt, so the block is a hard
   error (`UnsafeShellBlocked`) rather than a prompt.
-- **Not classified — safe by construction:** the Lua git bridges
+- **Not classified - safe by construction:** the Lua git bridges
   (`zay.git_status` / `git_diff` / `git_log` / `git_branch` / `git_add` /
   `git_commit`). Each builds a fixed `git <subcommand>` invocation; plugin
   values reach it only through `quoteShellArg` or stdin, and injection has
   regression tests. Mutations are additionally gated by the manifest
   permission system. See [Plugin permissions and runtime](../plugins/permissions-and-runtime.md).
-- **Not classified — classified by the caller:** `runContained` /
+- **Not classified - classified by the caller:** `runContained` /
   `runContainedWithCancellation` (`src/tools/shell.zig`) never classify
   themselves. The executor gate is the sole classification point for
   contained execution: the runners require a `bash_safety.ClassifiedCommand`
   token minted by the gate (`executor_safety.mintClassified`), and the
   executor's contained path refuses a missing token at runtime
-  (`error.UnclassifiedContainedRun`) (#295). The `skill` tool's command mode
+  (`error.UnclassifiedContainedRun`). The `skill` tool's command mode
   is gated the same way: the gate's mint travels through the tool context
   (`ToolContext.shell_gate_mint`, set per dispatch by the executor and
   cleared after), and an ungated caller is refused
   (`error.UnclassifiedSkillCommandRun`). Any new caller must route through
-  the executor — minting by hand is the bypass the token exists to expose.
+  the executor - minting by hand is the bypass the token exists to expose.
   This is stated in the function docs in `shell.zig` and `skill.zig`.
 
 ### External classifier failures and timing

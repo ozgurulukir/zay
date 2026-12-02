@@ -1,4 +1,4 @@
-# Zay Documentation
+# Zay documentation
 
 Zay is a fast, single-binary terminal coding agent. This documentation is organized as a
 **wiki**: each topic lives in exactly **one** document. Where a concept is relevant to
@@ -7,11 +7,11 @@ more than one document, it is **crosslinked** rather than restated.
 Start here, then follow the links. For project overview, installation, and features see the
 [root README](../README.md).
 
-## Document Index
+## Document index
 
 | Document | Owns | Read it for |
 |---|---|---|
-| [Philosophy](PHILOSOPHY.md) | Design philosophy | Why Zay is built the way it is — human-in-the-loop, the Trifecta (Bash, Worktrees, Tmux). |
+| [Philosophy](PHILOSOPHY.md) | Design philosophy | Why Zay is built the way it is - human-in-the-loop, the Trifecta (Bash, Worktrees, Tmux). |
 | [Architecture](ARCHITECTURE.md) | High-level architecture | LLM Gateway, agent tools (`bash`/`lane`), steering, timeline, parallel lanes, bash auto-review, safety. |
 | [Configuration namespace](config/README.md) | Configuration | Layered config system, setting references, environment variables, persistence, troubleshooting. |
 | [Response Classification](RESPONSE_CLASSIFICATION.md) | Inbound LLM semantics | Answer/reasoning classification, provider/model policy overrides, structured content and Responses item routing. |
@@ -26,7 +26,7 @@ Start here, then follow the links. For project overview, installation, and featu
 | [Building](BUILDING.md) | Source builds | Clone, fetch dependencies, build, test, install. |
 | [Releasing](RELEASING.md) | Release process | Tags, GitHub Actions artifacts, `zay --version`. |
 
-## Task-Based Reading Routes
+## Task-Based reading routes
 
 - **Change a subsystem:** start with [Patterns](patterns/README.md), then its topic page.
 - **Change configuration:** use the [Configuration namespace](config/README.md).

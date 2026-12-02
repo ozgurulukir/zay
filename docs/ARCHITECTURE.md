@@ -1,4 +1,4 @@
-# Zay Architecture
+# Zay architecture
 
 High-level architecture of Zay. For project overview and installation, see the
 [README](../README.md). For implementation patterns and invariants, see
@@ -6,25 +6,25 @@ High-level architecture of Zay. For project overview and installation, see the
 [Configuration](config/README.md). For MCP internals, see [MCP](mcp/README.md).
 For plugin development, see [Plugins](plugins/README.md).
 
-## Platform Abstraction
+## Platform abstraction
 
 `lib/platform.zig` centralizes OS-adaptive behavior so the rest of the codebase stays clean of `builtin.os.tag` switches. It provides portable helpers for the operations that differ between POSIX and Windows:
 
-- `writeToFd` — raw file-descriptor writes (replaces `std.c.write`)
-- `realtimeNowNs` / `monotonicNowNs` — clock reads (replace `std.c.clock_gettime`)
-- `getEnvMap` — environment access (replaces raw `std.c.environ` reads)
+- `writeToFd` - raw file-descriptor writes (replaces `std.c.write`)
+- `realtimeNowNs` / `monotonicNowNs` - clock reads (replace `std.c.clock_gettime`)
+- `getEnvMap` - environment access (replaces raw `std.c.environ` reads)
 
 POSIX-only syscalls (`std.posix.kill`, `std.posix.poll`, `setsockopt`, `std.c.realpath`) are guarded behind `if (!os.is_windows)` at their call sites. This is what lets the app compile on Windows while leaving Linux behavior unchanged.
 
 This is distinct from `src/os.zig`, which resolves the host OS once at comptime (`tag`, `is_windows`, `label`) *and* owns the POSIX child-process-tree teardown helpers built on that identification (`terminateChildBounded`, `termCode`). `lib/platform.zig` is the narrower portable-syscall layer (fd writes, clocks, environment).
 
-## LLM Gateway
+## LLM gateway
 
 Zay accepts any OpenAI-compatible endpoint (either `/completions` or `/responses`).
 
 We try to normalise the request to a shape that is most compatible with the target provider.
 
-## Agent Tools
+## Agent tools
 
 Zay exposes five builtin tools:
 
@@ -32,13 +32,13 @@ Zay exposes five builtin tools:
 - `lane`
 - `background`
 - `skill`
-- `database` — query and inspect the active session-database backend (always advertised; it reports "not configured" when no endpoint is set — see [DATABASE.md](DATABASE.md))
+- `database` - query and inspect the active session-database backend (always advertised; it reports "not configured" when no endpoint is set - see [DATABASE.md](DATABASE.md))
 
 When configured, Zay also exposes tools from Lua plugins as `lua__<plugin>__<tool>` and tools from connected MCP servers as `mcp__<server>__<tool>`. The canonical builtin registry lives in `src/tools/registry.zig`.
 
 `bash` has some middleware written for it that makes it friendlier for agent use. For example, large outputs from a `cat` command are written to a temp file and the agent is told the full is in that file if needed. See [Shell Safety & Auto-Review](#shell-safety--auto-review) below.
 
-`lane` gives the model first-class access to Zay's parallel-lane substrate: isolated git worktrees the TUI tiles side-by-side. It is a *bridge* tool — the tool runs on the lane's worker thread, so every action is posted across a `LaneBridge` (`src/tools/lane_bridge.zig`) and resolved by the UI on its tick. The model-facing surface is orchestration-only: `list`, `spawn`, `resume`, `review`, `review_read`, `read`, `await`, `steer`, `cancel`, `merge`, and `delete`.
+`lane` gives the model first-class access to Zay's parallel-lane substrate: isolated git worktrees the TUI tiles side-by-side. It is a *bridge* tool - the tool runs on the lane's worker thread, so every action is posted across a `LaneBridge` (`src/tools/lane_bridge.zig`) and resolved by the UI on its tick. The model-facing surface is orchestration-only: `list`, `spawn`, `resume`, `review`, `review_read`, `read`, `await`, `steer`, `cancel`, `merge`, and `delete`.
 
 The primary driver remains rooted in the repository and supervises independent
 worker agents. Workers run concurrently on their own threads; completion is
@@ -48,7 +48,7 @@ state (`Agent.workspace` and executor `effectiveCwd` re-rooting) remains for
 compatibility with lifecycle code and tests, but model commands cannot reach it.
 
 Only the primary driver may supervise workers or integrate their branches; a
-worker gets `list`/`read` only. The cap is **4 threads total — the primary
+worker gets `list`/`read` only. The cap is **4 threads total - the primary
 driver plus at most 3 worker lanes** (the legacy 2x2 grid), because that is the
 empirical limit for the mental load required to manage all agents effectively.
 See [Parallel](#parallel) for the user-facing lane model.
@@ -78,11 +78,11 @@ Steering is done by enqueuing messages into a bounded queue. By default, the fro
 
 User's can branch off at any point in their conversation to pursue different paths and try different approaches. These are saved into the session and are resumable. When a branch occurs, we actually revert the entire project state to that point in time, not just the conversation. This is achieved via git shadow snapshots. User messages, assistant messages and even tool calls are all valid branching points. Once you're happy with a certain branch, you can `/save` it to commit to the working tree.
 
-## Session Persistence
+## Session persistence
 
 The session store (`sessions.sqlite`) records the active `model_provider`,
 `model_id`, and `reasoning_effort` on every turn and on every mid-session model
-switch, and resumes correctly across restarts — including cross-project
+switch, and resumes correctly across restarts - including cross-project
 resumes. The store defaults to a local `sessions.sqlite`, but the backend is
 pluggable: the active backends are `local`, `zay_service`, `turso_http`
 (LibSQL/Turso), and `d1_http` (Cloudflare D1). PostgreSQL is supported through
@@ -105,13 +105,13 @@ each tile a `lane`. In `grid` or `tab` mode the selected lane receives user
 prompts; `dual` keeps the primary as the input target. `/close` parks the
 selected lane, while the user can open the UI merge flow from an idle lane or
 the primary driver can merge/delete it by lane id. The maximum number of lanes
-that can be active is 3, because the cap is on **threads** — the driver occupies
-one of the 4 total slots — and 3 workers is the empirical limit for the mental
+that can be active is 3, because the cap is on **threads** - the driver occupies
+one of the 4 total slots - and 3 workers is the empirical limit for the mental
 load required to manage all agents effectively.
 
 A lane starts on a random `zay/<hex>` branch. On its first prompt, the session's own model is asked (in parallel with the turn) for a descriptive branch name based on that prompt and the last few messages of the parent lane. When the answer lands, the branch is renamed in place (`zay/<name>`) and becomes the lane's label. If the request fails or the name is unusable, the hex branch simply stays.
 
-## Shell Safety & Auto-Review
+## Shell safety & Auto-Review
 
 Before a shell command or a `skill` command-mode call runs, Zay classifies
 it. With no external URL, the built-in pattern matcher supplies the verdict.
@@ -135,7 +135,7 @@ and limits.
 
 Temporary log files use unpredictable names (`zay-bg_<id>-<hex>.log` via `bytesToHex`, plus an exclusive `O_EXCL` create at the call site) rather than predictable sequential ids, so a local user cannot pre-plant a symlink at the next log path. The `namedTempPath` public API asserts that the provided name contains no path separators.
 
-## Lua Plugin System
+## Lua plugin system
 
 Zay supports extending its capabilities through Lua 5.4 plugins. The plugin
 system lives in `src/lua/` and provides a restricted runtime, plugin lifecycle,
@@ -145,7 +145,7 @@ The full plugin development guide, API reference, and examples live in
 [Plugins](plugins/README.md). Internal wiring patterns (tool dispatch, event
 wiring, bridge functions, two-store state) live in [Patterns](patterns/README.md).
 
-## Type System Discipline
+## Type system discipline
 
 Zay uses `union(enum)` instead of flat structs with optional fields wherever a value can be in one of several mutually-exclusive states. This makes illegal combinations unrepresentable at compile time.
 
