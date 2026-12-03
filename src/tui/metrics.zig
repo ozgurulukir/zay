@@ -88,7 +88,7 @@ pub fn messageContentRows(message: *transcript_mod.Message, width: u16, pres: Pr
         .skill => |m| textRows(m.title, width -| 2) + if (m.expanded and m.body.len > 0) textRows(m.body, width) else 0,
         .logo => blackhole.intro_block_rows,
         .thinking => |m| if (m.expanded)
-            1 + textRows(m.body, width -| 2)
+            1 + thinkingBodyRows(m.body, width -| 2, m.body_expanded_in_place)
         else
             1,
         .status => 1,
@@ -205,6 +205,19 @@ pub fn unseenMessageCount(messages_len: usize, selected: ?u32, scroll_top: usize
 pub fn newOutputPillText(buf: []u8, unseen: usize) []const u8 {
     if (unseen > 0) return std.fmt.bufPrint(buf, " ↓ {d} new ", .{unseen}) catch " ↓ new output ";
     return " ↓ new output ";
+}
+
+/// Row count for a thinking body: the full wrapped body, or head + footer + tail
+/// when it is collapsed (#745). Mirrors the thinking draw path so the ListView
+/// height matches the rendered rows. The footer is counted as one row, matching
+/// the tool-output collapse approximation.
+fn thinkingBodyRows(body: []const u8, width: u16, expanded_in_place: bool) u16 {
+    if (splitToolBodyHeadTail(body, expanded_in_place)) |ht| {
+        var fbuf: [96]u8 = undefined;
+        const footer = formatTruncationFooter(&fbuf, ht.omitted_lines);
+        return textRows(ht.head, width) +| textRows(footer, width) +| textRows(ht.tail, width);
+    }
+    return textRows(body, width);
 }
 
 pub fn formatGroupItemRow(buf: []u8, item: transcript_mod.GroupItem) []const u8 {
@@ -436,6 +449,7 @@ test "splitToolBodyHeadTail truncates long output and expands in place" {
     try std.testing.expectEqual(@as(u16, 51), expanded_rows);
 }
 
+<<<<<<< HEAD
 test "unseenMessageCount counts messages below the anchor" {
     // No selection: anchor is the top visible message.
     try std.testing.expectEqual(@as(usize, 4), unseenMessageCount(5, null, 0));
@@ -453,4 +467,25 @@ test "newOutputPillText includes the unseen count only when non-zero" {
     try std.testing.expectEqualStrings(" ↓ new output ", newOutputPillText(&buf, 0));
     try std.testing.expectEqualStrings(" ↓ 3 new ", newOutputPillText(&buf, 3));
     try std.testing.expectEqualStrings(" ↓ 12 new ", newOutputPillText(&buf, 12));
+=======
+test "thinking body rows collapse to head+tail and expand in place" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+
+    const long_body = "line\n" ** 50; // 51 lines
+    _ = try transcript.append(gpa, .thinking, "thinking", long_body);
+    const msg = &transcript.messages.items[0];
+    msg.thinking.expanded = true;
+    msg.thinking.body_expanded_in_place = false;
+    const collapsed = messageContentRows(msg, 80, .{});
+
+    msg.thinking.body_expanded_in_place = true;
+    const expanded = messageContentRows(msg, 80, .{});
+
+    // Collapsed is shorter than the full body, and the in-place expansion equals
+    // the full wrapped body plus the title row.
+    try std.testing.expect(expanded > collapsed);
+    try std.testing.expectEqual(@as(u16, 1 + textRows(long_body, 78)), expanded);
+>>>>>>> 39d34a08 (fix(tui): collapse long thinking bodies and expand-all in place)
 }
