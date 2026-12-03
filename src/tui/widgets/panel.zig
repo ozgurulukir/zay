@@ -177,7 +177,7 @@ pub fn fillBackground(surface: *vxfw.Surface, p: *const tui_style.Palette) void 
 
 /// True when `text` exceeds `max_width` terminal cells and would be ellipsized.
 pub fn isTruncated(text: []const u8, max_width: u16) bool {
-    return vaxis.gwidth.gwidth(text, .unicode) > max_width;
+    return text_fit.measure(text) > max_width;
 }
 
 /// Render a one-line detail footer for a truncated highlighted picker row (#506).

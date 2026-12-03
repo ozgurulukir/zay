@@ -374,3 +374,27 @@ test "wrappedLineEnd and textRows handle multi-byte and wide graphemes" {
     try std.testing.expectEqual(@as(u16, 2), textRows("日本語", 4));
     try std.testing.expectEqual(@as(u16, 2), textRows("🦎🦎", 3));
 }
+
+// Table-driven width audit (issue #741): the single measurement path must
+// agree with the unicode width method for wide (CJK/emoji), combining-mark,
+// ZWJ-sequence, variation-selector and ambiguous-width inputs. Any widget
+// that bypasses `measure` risks disagreeing with the renderer on these.
+test "measure agrees with the unicode width method across glyph classes" {
+    const cases = [_]struct { text: []const u8, width: u16 }{
+        .{ .text = "", .width = 0 },
+        .{ .text = "hello", .width = 5 },
+        .{ .text = "日本語", .width = 6 }, // three wide (CJK) graphemes
+        .{ .text = "🦎", .width = 2 }, // single wide emoji
+        .{ .text = "👨‍👩‍👧‍👦", .width = 2 }, // ZWJ family stays one grapheme
+        .{ .text = "a\u{0301}", .width = 1 }, // combining acute rides 'a'
+        .{ .text = "\u{0301}", .width = 0 }, // lone combining mark is zero-width
+        .{ .text = "±", .width = 1 }, // ambiguous width resolves to 1 (unicode)
+        .{ .text = "→", .width = 1 }, // ambiguous arrow resolves to 1 (unicode)
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.width, measure(c.text));
+        // The width method must never report more than the byte length for the
+        // single-byte-prefix cases (a coarse sanity bound against runaway widths).
+        try std.testing.expect(measure(c.text) <= @as(u16, @intCast(c.text.len * 2 + 1)));
+    }
+}
