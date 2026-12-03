@@ -188,11 +188,16 @@ pub fn captureEvent(
         },
         .focus_in => {
             app.is_focused = true;
+            // Resume toast expiry that was paused while unfocused (#748).
+            toast.global.setPaused(false);
             ctx.consumeEvent();
         },
         .focus_out => {
             app.is_focused = false;
             app.nav.mouse_drag_active = false;
+            // Pause toast expiry while unfocused so toasts do not silently
+            // expire in a background terminal (#748).
+            toast.global.setPaused(true);
             ctx.consumeEvent();
         },
         else => {},
