@@ -22,7 +22,6 @@ Start here, then follow the links. For project overview, installation, and featu
 | [Skills](SKILLS.md) | Skill discovery | Skill name charset, `SKILL.md` convention, invocation, conformance scanning. |
 | [Database namespace](database/README.md) | Storage and roaming | SQLite, cloud backends, PostgreSQL service, multi-host roaming, fallback. |
 | [Development](DEVELOPMENT.md) | Zig development | Style, ownership, Zig 0.16 API recipes, optimized-build debugging. |
-| [Code Discovery](CODE_INTELLIGENCE.md) | Graph tooling | Codebase Memory identity, GitNexus impact/change checks, CLI routing. |
 | [Building](BUILDING.md) | Source builds | Clone, fetch dependencies, build, test, install. |
 | [Releasing](RELEASING.md) | Release process | Tags, GitHub Actions artifacts, `zay --version`. |
 
@@ -46,7 +45,6 @@ Start here, then follow the links. For project overview, installation, and featu
 | Skill name rules / `--strict` scan | [Skills](SKILLS.md) |
 | How to build Zay from source | [Building](BUILDING.md) |
 | Zig conventions, API examples, memory safety | [Development](DEVELOPMENT.md) |
-| Graph discovery / impact analysis | [Code Discovery](CODE_INTELLIGENCE.md) |
 | Plugin `zay.*` bridge functions | [Plugins API reference](plugins/api-reference.md) |
 | Session persistence / reasoning-effort lifecycle | [Patterns](patterns/README.md) |
 | Parallel lanes, timeline, bash safety | [Architecture](ARCHITECTURE.md) |

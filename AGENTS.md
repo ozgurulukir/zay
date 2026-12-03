@@ -3,7 +3,6 @@
 ## Working in this repository
 
 - This project uses Zig 0.16. Read the `tigerstyle` skill and [Development guide](docs/DEVELOPMENT.md) before writing Zig code.
-- Use graph tools for code discovery; the codebase-memory project id is `home-aristo-Projects-zay`. Read [Code discovery](docs/CODE_INTELLIGENCE.md) before exploring or changing code.
 - Read the relevant [Engineering patterns](docs/patterns/README.md) section before changing a subsystem. Keep detailed contracts and regression history in the wiki, with pointers here.
 - After code changes, follow [Build verification](docs/BUILDING.md#verifying). When changing tests, read its test-runner quirks before interpreting results.
 
@@ -26,9 +25,3 @@ The [wiki index](docs/index.md) lists each document’s scope. Read the linked s
 | Version bump, tags, release assets or portability checks | [Releasing](docs/RELEASING.md) |
 
 Wiki shorthand: `[[NAME]]` means `docs/NAME.md`; `[[NAME#Section]]` means the heading beginning with `Section` there. A wiki target that is not a documentation page is a repository-root path.
-
-<!-- gitnexus:start -->
-## GitNexus
-
-Before code edits or commits, read and follow [GitNexus graph checks](docs/CODE_INTELLIGENCE.md#gitnexus-code-intelligence). This includes impact analysis, change analysis, and handling HIGH/CRITICAL/UNKNOWN risk. Refresh a stale index with `node .gitnexus/run.cjs analyze --index-only`.
-<!-- gitnexus:end -->
