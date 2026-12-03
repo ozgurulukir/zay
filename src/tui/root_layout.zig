@@ -503,7 +503,8 @@ pub fn drawRoot(app: *App, root_widget: vxfw.Widget, ctx: vxfw.DrawContext) std.
         app.frame_geometry = frame_geometry.computeFrameGeometry(app, ctx, max_width, max_height, "");
         var surface = try vxfw.Surface.init(ctx.arena, root_widget, .{ .width = max_width, .height = max_height });
         @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} });
-        const warning = "Terminal too small";
+        var warn_buf: [96]u8 = undefined;
+        const warning = root_layout.tooSmallWarningText(&warn_buf, max_width, max_height);
         const write_len = @min(max_width, @as(u16, @intCast(warning.len)));
         var col: u16 = 0;
         while (col < write_len) : (col += 1) {
