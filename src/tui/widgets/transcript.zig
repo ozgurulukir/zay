@@ -143,7 +143,11 @@ pub const TranscriptWidget = struct {
 
         // 2. "↓ new output" pill when auto-scroll is paused and unseen/new messages exist
         const is_last = if (self.selected) |sel| sel + 1 >= messages.len else true;
-        const pill_text = " ↓ new output ";
+        // Unseen count below the anchor (selected message, or top visible when
+        // none is selected); mirrors frame_geometry so the click rect matches.
+        const unseen = tui_metrics.unseenMessageCount(messages.len, self.selected, self.transcript_list.scroll.top);
+        var pill_buf: [32]u8 = undefined;
+        const pill_text = tui_metrics.newOutputPillText(&pill_buf, unseen);
         const pill_len: u16 = @intCast(pill_text.len);
         const needs_pill = !self.auto_scroll and (self.transcript_list.scroll.has_more or !is_last) and view_width > pill_len + 4 and view_height > 2;
 
