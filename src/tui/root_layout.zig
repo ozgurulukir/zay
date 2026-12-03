@@ -409,6 +409,7 @@ fn buildOverlayChildren(
         var permission_view: permission.PermissionWidget = .{
             .snapshot = snapshot,
             .scroll = app.thread.permission_scroll,
+            .expanded = app.thread.permission_expanded,
             .label = label,
             .palette = &app.palette,
         };

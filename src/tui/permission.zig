@@ -60,6 +60,12 @@ pub fn handlePermissionKey(app: *App, key: vaxis.Key) !bool {
         app.thread.permission_scroll += 1;
         return true;
     }
+    // Toggle the full-command view for long commands (#750).
+    if (key.matches('e', .{})) {
+        app.thread.permission_expanded = !app.thread.permission_expanded;
+        app.thread.permission_scroll = 0;
+        return true;
+    }
     if (key.matches(vaxis.Key.enter, .{})) {
         const decision: agent_worker.ApprovalDecision = switch (app.thread.permission_selection) {
             .approve => .approve,
@@ -97,6 +103,7 @@ pub fn resolvePermission(app: *App, decision: agent_worker.ApprovalDecision) !vo
     // overlay's rendering, whichever lane owns the resolved gate.
     app.thread.permission_scroll = 0;
     app.thread.permission_selection = .approve;
+    app.thread.permission_expanded = false;
 }
 
 // ── Tests ──
