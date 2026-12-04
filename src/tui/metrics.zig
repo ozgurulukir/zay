@@ -140,6 +140,7 @@ pub const HeadTailView = struct {
     head: []const u8,
     omitted_lines: usize,
     tail: []const u8,
+    tail_start: usize,
 };
 
 /// Split long tool output into head + tail when it exceeds `tool_line_budget`
@@ -182,6 +183,7 @@ pub fn splitToolBodyHeadTail(text: []const u8, expanded_in_place: bool) ?HeadTai
         .head = text[0..head_end],
         .omitted_lines = omitted,
         .tail = text[tail_start..],
+        .tail_start = tail_start,
     };
 }
 
@@ -209,8 +211,7 @@ pub fn newOutputPillText(buf: []u8, unseen: usize) []const u8 {
 
 /// Row count for a thinking body: the full wrapped body, or head + footer + tail
 /// when it is collapsed (#745). Mirrors the thinking draw path so the ListView
-/// height matches the rendered rows. The footer is counted as one row, matching
-/// the tool-output collapse approximation.
+/// height matches the rendered rows, including wrapping the footer at `width`.
 fn thinkingBodyRows(body: []const u8, width: u16, expanded_in_place: bool) u16 {
     if (splitToolBodyHeadTail(body, expanded_in_place)) |ht| {
         var fbuf: [96]u8 = undefined;

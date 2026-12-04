@@ -949,8 +949,9 @@ pub const Transcript = struct {
             switch (message.*) {
                 .thinking => |*m| {
                     m.expanded = target_expanded;
-                    // Expand-all also expands truncated bodies in place (#745).
-                    if (target_expanded) m.body_expanded_in_place = true;
+                    // Expand-all also expands truncated bodies in place (#745),
+                    // and collapse-all resets in-place expansion.
+                    m.body_expanded_in_place = target_expanded;
                     message.invalidateRowCache();
                 },
                 .tool => |*t| {
