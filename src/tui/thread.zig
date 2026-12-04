@@ -84,6 +84,9 @@ turn_future: ?std.Io.Future(void) = null,
 cancel_job: ?*turn_cancel.TurnCancelJob = null,
 permission_selection: agent_worker.ApprovalChoice = .approve,
 permission_scroll: u32 = 0,
+/// When true, the permission overlay shows the full command instead of the
+/// scroll-windowed head (#750). Toggled with `e`.
+permission_expanded: bool = false,
 /// The turn-driving handle: enqueue user input, start turns, read messages.
 /// Orthogonal to `engine` — in production it points into the live runtime's
 /// agent, but it's a borrowed handle (never freed here), and it can be present

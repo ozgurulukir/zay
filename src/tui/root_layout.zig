@@ -403,12 +403,14 @@ fn buildOverlayChildren(
             }
         } else "Tool Approval Request";
 
-        const panel_height: u16 = @min(@as(u16, 12), @max(@as(u16, 5), layout.input_row));
+        const cmd = if (snapshot) |s| s.command else "";
+        const panel_height = permission.panelHeight(layout.input_row, cmd, app.thread.permission_expanded);
         const panel_row = layout.input_row -| panel_height;
 
         var permission_view: permission.PermissionWidget = .{
             .snapshot = snapshot,
             .scroll = app.thread.permission_scroll,
+            .expanded = app.thread.permission_expanded,
             .label = label,
             .palette = &app.palette,
         };
