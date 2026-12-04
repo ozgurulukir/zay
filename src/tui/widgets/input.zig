@@ -18,6 +18,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
+const text_fit = @import("../text_fit.zig");
 
 const tui_style = @import("../style.zig");
 const status_bar = @import("status_bar.zig");
@@ -327,10 +328,11 @@ const WrappedInputDraw = struct {
     width: u16,
 };
 
-/// Cell width of a string under the unicode width method — the same metric the
-/// renderer uses (`DrawContext.stringWidth` is a static wrapper over this).
+/// Cell width of a string under the unicode width method — routed through the
+/// shared `text_fit.measure` so the input editor and the transcript renderer
+/// share one measurement path (issue #741).
 fn gw(s: []const u8) u16 {
-    return @intCast(@min(vaxis.gwidth.gwidth(s, .unicode), std.math.maxInt(u16)));
+    return text_fit.measure(s);
 }
 
 pub fn wrappedTextRows(ctx: vxfw.DrawContext, text: []const u8, width: u16) u16 {

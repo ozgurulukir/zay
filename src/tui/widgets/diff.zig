@@ -14,6 +14,7 @@ const tui_style = @import("../style.zig");
 const overlay = @import("overlay.zig");
 const panel = @import("panel.zig");
 const diff_viewer = @import("../diff_viewer.zig");
+const text_fit = @import("../text_fit.zig");
 
 // Left-margin columns: [0..3] line number, [4] diff sign, [5] comment bracket,
 // [6..] content.
@@ -117,7 +118,7 @@ fn displayWidth(text: []const u8) usize {
     var cols: usize = 0;
     var iter = vaxis.unicode.graphemeIterator(text);
     while (iter.next()) |g| {
-        cols += vaxis.gwidth.gwidth(g.bytes(text), .unicode);
+        cols += text_fit.measure(g.bytes(text));
     }
     return cols;
 }
@@ -285,7 +286,7 @@ fn sliceFromDisplayCol(text: []const u8, start_col: u16) []const u8 {
     while (iter.next()) |grapheme| {
         if (col >= start_col) break;
         const bytes = grapheme.bytes(text);
-        const w = vaxis.gwidth.gwidth(bytes, .unicode);
+        const w = text_fit.measure(bytes);
         col +|= w;
         byte_idx += bytes.len;
     }
