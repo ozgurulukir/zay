@@ -90,7 +90,7 @@ pub const tokyo_night: Theme = .{
     .accent_orange = .{ 255, 158, 100 }, // orange
     .skill_purple = .{ 187, 154, 247 }, // magenta
     .lane_pink = .{ 255, 0, 124 }, // magenta2
-    .muted_gray = .{ 86, 95, 137 }, // comment
+    .muted_gray = .{ 120, 130, 175 }, // comment (lightened for >=3:1 dim contrast)
     .selection_bg = .{ 41, 46, 66 }, // bg_highlight
     .amber_yellow = .{ 224, 175, 104 }, // yellow
     .white = .{ 192, 202, 245 }, // fg
@@ -136,7 +136,7 @@ pub const nord: Theme = .{
     .accent_orange = .{ 208, 135, 112 }, // nord12 aurora orange
     .skill_purple = .{ 180, 142, 173 }, // nord15 aurora purple
     .lane_pink = .{ 207, 138, 155 }, // derived rose (no nord pink)
-    .muted_gray = .{ 76, 86, 106 }, // nord3
+    .muted_gray = .{ 128, 138, 158 }, // nord3 lightened for >=3:1 dim contrast
     .selection_bg = .{ 67, 76, 94 }, // nord2
     .amber_yellow = .{ 235, 203, 139 }, // nord13 aurora yellow
     .white = .{ 236, 239, 244 }, // nord6 snow storm
@@ -227,7 +227,7 @@ pub const tokyo_night_day: Theme = .{
     .accent_orange = .{ 177, 92, 0 }, // orange #b15c00
     .skill_purple = .{ 152, 84, 241 }, // purple #9854f1
     .lane_pink = .{ 210, 0, 101 }, // pink #d20065
-    .muted_gray = .{ 132, 137, 155 }, // comment #84899b
+    .muted_gray = .{ 98, 103, 124 }, // comment #84899b darkened for >=3:1 dim contrast
     .selection_bg = .{ 180, 181, 185 },
     .amber_yellow = .{ 140, 108, 62 },
     .white = .{ 52, 59, 88 }, // text #343b58
@@ -772,6 +772,17 @@ test "every theme's body/background stays readable (WCAG contrast and channel de
         const p = buildPalette(t);
         try std.testing.expect(contrastRatio(p.background_badge.fg.rgb, p.background_badge.bg.rgb) >= 4.5);
         try std.testing.expect(contrastRatio(p.lanes_badge.fg.rgb, p.lanes_badge.bg.rgb) >= 4.5);
+    }
+}
+
+test "every theme's dim/thinking text meets a documented minimum contrast" {
+    // Dim/thinking text is intentionally muted secondary text. WCAG AA exempts
+    // incidental/disabled text from the 4.5:1 body rule; the documented minimum
+    // for this secondary tier is 3.0:1 (the AA large-text / UI-component
+    // threshold). Every built-in theme's `muted_gray` (the `thinking_body` fg)
+    // must clear it against the theme background (#743).
+    for (themes) |t| {
+        try std.testing.expect(contrastRatio(t.muted_gray, t.background) >= 3.0);
     }
 }
 
