@@ -12,6 +12,7 @@ const app_state = @import("app_state.zig");
 const layout_mod = @import("layout.zig");
 const input_mod = @import("widgets/input.zig");
 const overlay_mod = @import("widgets/overlay.zig");
+const permission_widget = @import("widgets/permission.zig");
 const agent_worker = @import("agent_worker.zig");
 const tui_metrics = @import("metrics.zig");
 
@@ -152,7 +153,8 @@ pub fn computeFrameGeometry(
 
     const permission_visible = app.permissionPending() and !overlay_visible;
     if (permission_visible) {
-        const panel_height: u16 = @min(@as(u16, 12), @max(@as(u16, 5), root_lay.input_row));
+        const cmd = if (app.cached_approval) |snap| snap.command else "";
+        const panel_height = permission_widget.panelHeight(root_lay.input_row, cmd, app.thread.permission_expanded);
         const panel_row = root_lay.input_row -| panel_height;
         geom.permission_panel_rect = .{
             .row = panel_row,

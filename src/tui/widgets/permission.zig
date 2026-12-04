@@ -103,7 +103,7 @@ const PermissionInner = struct {
         drawPermissionCommand(&surface, ctx, self.snapshot.command, effective_scroll, body_rows, 2, p);
         if (!self.expanded) {
             drawScrollHint(&surface, ctx, self.snapshot.command, self.scroll, body_rows, height, p);
-        } else if (commandLineCount(self.snapshot.command) > body_rows) {
+        } else if (body_rows > 0 and commandLineCount(self.snapshot.command) > @as(usize, body_rows)) {
             drawExpandedHint(&surface, ctx, height, p);
         }
         drawPermissionActions(&surface, ctx, height -| 1, self.snapshot.selected, p);
@@ -138,9 +138,9 @@ fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
 /// security boundary (the classifier is), just a scannable warning.
 fn isDestructiveCommand(command: []const u8) bool {
     const patterns = [_][]const u8{
-        "rm -rf",      "rm -fr",   "rm -r ",   "mkfs",    "dd if=",   "dd of=",
-        ":(){:|:&};:", "chmod -r", "chmod -R", "> /dev/", "of=/dev/", "shutdown",
-        "reboot",      "halt ",    "wipefs",
+        "rm -rf",      "rm -fr",   "rm -r ",  "mkfs",     "dd if=",   "dd of=",
+        ":(){:|:&};:", "chmod -R", "> /dev/", "of=/dev/", "shutdown", "reboot",
+        "halt ",       "wipefs",
     };
     for (patterns) |pat| {
         if (std.ascii.indexOfIgnoreCase(command, pat) != null) return true;
@@ -148,8 +148,19 @@ fn isDestructiveCommand(command: []const u8) bool {
     return false;
 }
 
-fn commandLineCount(command: []const u8) u16 {
-    return @intCast(std.mem.count(u8, command, "\n") + 1);
+/// Compute the permission panel height, growing up to `input_row` when
+/// `expanded` is true so long commands actually reveal more lines (#750).
+/// Shared by `root_layout.drawRoot` and `frame_geometry.computeFrameGeometry`.
+pub fn panelHeight(input_row: u16, command: []const u8, expanded: bool) u16 {
+    const collapsed: u16 = @min(@as(u16, 12), @max(@as(u16, 5), input_row));
+    if (!expanded) return collapsed;
+    const lines: u16 = @intCast(@min(commandLineCount(command), @as(usize, std.math.maxInt(u16))));
+    // 2 outer border rows + 4 inner chrome rows (header, risk, hint, actions).
+    return @max(collapsed, @min(input_row, lines +| 6));
+}
+
+fn commandLineCount(command: []const u8) usize {
+    return std.mem.count(u8, command, "\n") + 1;
 }
 
 fn drawExpandedHint(surface: *vxfw.Surface, ctx: vxfw.DrawContext, height: u16, p: *const tui_style.Palette) void {
@@ -192,7 +203,7 @@ fn scrollHintText(arena: std.mem.Allocator, command: []const u8, scroll: u32, bo
     const eff = @min(scroll, max_scroll);
     const first = eff + 1;
     const last = eff + @as(u32, body_rows);
-    return std.fmt.allocPrint(arena, " {s} lines {d}-{d} of {d} {s} ", .{
+    return std.fmt.allocPrint(arena, " {s} lines {d}-{d} of {d} {s} · [E] expand ", .{
         if (eff > 0) "↑" else " ",
         first,
         last,
@@ -297,6 +308,12 @@ test "riskSummary classifies the tool and flags destructive commands" {
 }
 
 test "commandLineCount counts newlines plus one" {
-    try std.testing.expectEqual(@as(u16, 1), commandLineCount("one"));
-    try std.testing.expectEqual(@as(u16, 3), commandLineCount("a\nb\nc"));
+    try std.testing.expectEqual(@as(usize, 1), commandLineCount("one"));
+    try std.testing.expectEqual(@as(usize, 3), commandLineCount("a\nb\nc"));
+}
+
+test "panelHeight expands up to input_row for long commands" {
+    try std.testing.expectEqual(@as(u16, 12), panelHeight(40, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no", false));
+    try std.testing.expectEqual(@as(u16, 21), panelHeight(40, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15", true));
+    try std.testing.expectEqual(@as(u16, 16), panelHeight(16, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15", true));
 }

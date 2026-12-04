@@ -251,3 +251,33 @@ test "reject_with_reason records rejection explanation" {
     try std.testing.expectEqual(false, outcome.approved.?);
     try std.testing.expectEqualStrings(reason, worker.approval.last_rejection_reason.?);
 }
+
+test "handlePermissionKey toggles expand and resolvePermission resets it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    const lane = try addLaneWithWorker(gpa, &app, io, "expand1");
+    const worker = &lane.worker_context.?;
+
+    var outcome = GateOutcome{};
+    const thread = try std.Thread.spawn(.{}, gateRequestWorker, .{ worker, &outcome });
+    var spins: u32 = 0;
+    while (!pendingOn(lane) and spins < 10_000) : (spins += 1) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(pendingOn(lane));
+
+    app.thread.permission_scroll = 3;
+    try std.testing.expect(try handlePermissionKey(&app, .{ .codepoint = 'e' }));
+    try std.testing.expect(app.thread.permission_expanded);
+    try std.testing.expectEqual(@as(u32, 0), app.thread.permission_scroll);
+
+    try resolvePermission(&app, .approve);
+    thread.join();
+    try std.testing.expectEqual(true, outcome.approved.?);
+    try std.testing.expect(!app.thread.permission_expanded);
+}
