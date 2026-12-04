@@ -21,6 +21,18 @@ pub const loading_status_rows: u16 = 2;
 pub const min_usable_width: u16 = 20;
 pub const min_usable_height: u16 = 5;
 
+/// One-line warning shown when the terminal is below the minimum usable size:
+/// the current dimensions and the required minimum, so the user knows how much
+/// to grow the window (#747). Caller supplies the backing buffer.
+pub fn tooSmallWarningText(buf: []u8, width: u16, height: u16) []const u8 {
+    return std.fmt.bufPrint(buf, "Terminal too small: {d}x{d} (need {d}x{d})", .{ width, height, min_usable_width, min_usable_height }) catch "Terminal too small";
+}
+
+/// Compact fallback when the terminal is both narrow and short (#747).
+pub fn tooSmallCompactText(buf: []u8, width: u16, height: u16) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}x{d}<{d}x{d}", .{ width, height, min_usable_width, min_usable_height }) catch "too small";
+}
+
 /// Rows reserved around the content: top border + bottom border + one
 /// hint/diff-counts row.
 const root_chrome_rows: u16 = 3;
@@ -234,4 +246,19 @@ test "rootLayout table-driven across heights 5..80 and input sizes" {
             try std.testing.expect(res.transcript_height > 0);
         }
     }
+}
+
+test "tooSmallWarningText reports current and required dimensions" {
+    var buf: [96]u8 = undefined;
+    const text = tooSmallWarningText(&buf, 12, 4);
+    try std.testing.expectEqualStrings(
+        "Terminal too small: 12x4 (need 20x5)",
+        text,
+    );
+    // The required minimum is always present so the user knows the target size.
+    try std.testing.expect(std.mem.indexOf(u8, text, "20x5") != null);
+
+    var compact_buf: [48]u8 = undefined;
+    const compact = tooSmallCompactText(&compact_buf, 12, 1);
+    try std.testing.expectEqualStrings("12x1<20x5", compact);
 }

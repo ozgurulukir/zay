@@ -503,14 +503,27 @@ pub fn drawRoot(app: *App, root_widget: vxfw.Widget, ctx: vxfw.DrawContext) std.
         app.frame_geometry = frame_geometry.computeFrameGeometry(app, ctx, max_width, max_height, "");
         var surface = try vxfw.Surface.init(ctx.arena, root_widget, .{ .width = max_width, .height = max_height });
         @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} });
-        const warning = "Terminal too small";
-        const write_len = @min(max_width, @as(u16, @intCast(warning.len)));
-        var col: u16 = 0;
-        while (col < write_len) : (col += 1) {
-            surface.writeCell(col, 0, .{
-                .char = .{ .grapheme = warning[col .. col + 1], .width = 1 },
-                .style = app.palette.notice,
-            });
+        var warn_buf: [96]u8 = undefined;
+        const full_warning = root_layout.tooSmallWarningText(&warn_buf, max_width, max_height);
+        const total_cells: usize = @as(usize, max_width) * @as(usize, max_height);
+        var compact_buf: [48]u8 = undefined;
+        const warning = if (full_warning.len <= total_cells)
+            full_warning
+        else
+            root_layout.tooSmallCompactText(&compact_buf, max_width, max_height);
+        var row: u16 = 0;
+        var offset: usize = 0;
+        while (row < max_height and offset < warning.len) : (row += 1) {
+            const line_len: u16 = @intCast(@min(@as(usize, max_width), warning.len - offset));
+            var col: u16 = 0;
+            while (col < line_len) : (col += 1) {
+                const idx = offset + col;
+                surface.writeCell(col, row, .{
+                    .char = .{ .grapheme = warning[idx .. idx + 1], .width = 1 },
+                    .style = app.palette.notice,
+                });
+            }
+            offset += line_len;
         }
         try materializeBlankCells(ctx.arena, &surface);
         return surface;
