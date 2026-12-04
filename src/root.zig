@@ -755,6 +755,7 @@ test {
     _ = @import("tui/lanes/recovery.zig");
     _ = @import("tui/bounded_list.zig");
     _ = @import("tui/style.zig");
+    _ = @import("tui/text_fit.zig");
     _ = @import("tui/widgets/status_bar.zig");
     _ = @import("tui/widgets/message.zig");
     _ = @import("tui/widgets/transcript.zig");

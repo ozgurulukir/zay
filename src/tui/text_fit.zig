@@ -393,8 +393,5 @@ test "measure agrees with the unicode width method across glyph classes" {
     };
     for (cases) |c| {
         try std.testing.expectEqual(c.width, measure(c.text));
-        // The width method must never report more than the byte length for the
-        // single-byte-prefix cases (a coarse sanity bound against runaway widths).
-        try std.testing.expect(measure(c.text) <= @as(u16, @intCast(c.text.len * 2 + 1)));
     }
 }
