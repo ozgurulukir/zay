@@ -450,7 +450,6 @@ test "splitToolBodyHeadTail truncates long output and expands in place" {
     try std.testing.expectEqual(@as(u16, 51), expanded_rows);
 }
 
-<<<<<<< HEAD
 test "unseenMessageCount counts messages below the anchor" {
     // No selection: anchor is the top visible message.
     try std.testing.expectEqual(@as(usize, 4), unseenMessageCount(5, null, 0));
@@ -468,7 +467,8 @@ test "newOutputPillText includes the unseen count only when non-zero" {
     try std.testing.expectEqualStrings(" ↓ new output ", newOutputPillText(&buf, 0));
     try std.testing.expectEqualStrings(" ↓ 3 new ", newOutputPillText(&buf, 3));
     try std.testing.expectEqualStrings(" ↓ 12 new ", newOutputPillText(&buf, 12));
-=======
+}
+
 test "thinking body rows collapse to head+tail and expand in place" {
     const gpa = std.testing.allocator;
     var transcript: transcript_mod.Transcript = .{};
@@ -488,5 +488,4 @@ test "thinking body rows collapse to head+tail and expand in place" {
     // the full wrapped body plus the title row.
     try std.testing.expect(expanded > collapsed);
     try std.testing.expectEqual(@as(u16, 1 + textRows(long_body, 78)), expanded);
->>>>>>> 39d34a08 (fix(tui): collapse long thinking bodies and expand-all in place)
 }
