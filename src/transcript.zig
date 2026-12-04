@@ -141,6 +141,9 @@ pub const Basic = struct {
     body: []u8,
     expanded: bool = true,
     failed: bool = false,
+    /// When true, a long body renders in full instead of head+tail (#745).
+    /// Only meaningful for `.thinking` (other variants ignore it).
+    body_expanded_in_place: bool = false,
     /// Wall-clock seconds when the message was appended (0 when unknown).
     timestamp_s: i64 = 0,
     row_cache: RowCache = .{},
@@ -944,8 +947,16 @@ pub const Transcript = struct {
         const target_expanded = has_collapsed;
         for (self.messages.items) |*message| {
             switch (message.*) {
-                .thinking, .tool => {
-                    message.expandedPtr().* = target_expanded;
+                .thinking => |*m| {
+                    m.expanded = target_expanded;
+                    // Expand-all also expands truncated bodies in place (#745),
+                    // and collapse-all resets in-place expansion.
+                    m.body_expanded_in_place = target_expanded;
+                    message.invalidateRowCache();
+                },
+                .tool => |*t| {
+                    t.expanded = target_expanded;
+                    if (target_expanded) t.body_expanded_in_place = true;
                     message.invalidateRowCache();
                 },
                 .skill => if (message.skill.body.len > 0) {
@@ -1377,4 +1388,20 @@ test "mergeConsecutiveTool groups consecutive collapsed same-tool same-outcome c
     try std.testing.expectEqual(@as(usize, 2), tv.group_items.len);
     try std.testing.expectEqual(@as(u32, 300), tv.duration_ms);
     try std.testing.expect(std.mem.indexOf(u8, tv.title, "2 calls") != null);
+}
+
+test "toggleAll expands truncated bodies in place when expanding" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{};
+    defer transcript.deinit(gpa);
+
+    _ = try transcript.append(gpa, .thinking, "thinking", "a\nb\nc");
+    // Thinking is appended collapsed; ensure a known starting state.
+    transcript.messages.items[0].thinking.expanded = false;
+    transcript.messages.items[0].thinking.body_expanded_in_place = false;
+
+    // Expanding all also expands truncated bodies in place (#745).
+    transcript.toggleAll();
+    try std.testing.expect(transcript.messages.items[0].thinking.expanded);
+    try std.testing.expect(transcript.messages.items[0].thinking.body_expanded_in_place);
 }

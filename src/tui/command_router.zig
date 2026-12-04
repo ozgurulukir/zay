@@ -599,12 +599,24 @@ pub const BlockNav = struct {
             }
             if (isEnterKey(key)) {
                 if (app.thread.transcript.selected) |sel| {
-                    if (sel < app.thread.transcript.messages.items.len and app.thread.transcript.messages.items[sel] == .tool) {
+                    if (sel < app.thread.transcript.messages.items.len) {
                         const msg = &app.thread.transcript.messages.items[sel];
-                        if (msg.tool.expanded) {
-                            msg.tool.body_expanded_in_place = !msg.tool.body_expanded_in_place;
-                            msg.invalidateRowCache();
-                            return true;
+                        switch (msg.*) {
+                            .tool => |*t| {
+                                if (t.expanded) {
+                                    t.body_expanded_in_place = !t.body_expanded_in_place;
+                                    msg.invalidateRowCache();
+                                    return true;
+                                }
+                            },
+                            .thinking => |*t| {
+                                if (t.expanded) {
+                                    t.body_expanded_in_place = !t.body_expanded_in_place;
+                                    msg.invalidateRowCache();
+                                    return true;
+                                }
+                            },
+                            else => {},
                         }
                     }
                 }

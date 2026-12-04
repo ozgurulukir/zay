@@ -211,6 +211,45 @@ pub const MessageWidget = struct {
         drawWrapped(surface, text, style, selected, row, ctx, indent, bar_style, p, max_content_width);
     }
 
+    fn sliceRangeForSegment(range: ?[2]usize, seg_start: usize, seg_len: usize) ?[2]usize {
+        const r = range orelse return null;
+        const seg_end = seg_start + seg_len;
+        const start = @max(r[0], seg_start);
+        const end = @min(r[1], seg_end);
+        if (start >= end) return null;
+        return .{ start - seg_start, end - seg_start };
+    }
+
+    /// Draw a thinking body, collapsing it to head + footer + tail when it is
+    /// long and not expanded in place (#745). Mirrors `metrics.thinkingBodyRows`.
+    fn drawThinkingBody(
+        self: *MessageWidget,
+        surface: *vxfw.Surface,
+        m: *const transcript_mod.Basic,
+        selected: bool,
+        row: *u16,
+        ctx: vxfw.DrawContext,
+        p: *const tui_style.Palette,
+    ) void {
+        const max_w = self.presentation.max_content_width;
+        if (tui_metrics.splitToolBodyHeadTail(m.body, m.body_expanded_in_place)) |ht| {
+            var fbuf: [96]u8 = undefined;
+            const formatted_footer = tui_metrics.formatTruncationFooter(&fbuf, ht.omitted_lines);
+            const footer = ctx.arena.dupe(u8, formatted_footer) catch "… more lines · Enter to expand in place";
+            const head_search = sliceRangeForSegment(self.active_search_range, 0, ht.head.len);
+            const head_sel = sliceRangeForSegment(self.selection_range, 0, ht.head.len);
+            const tail_search = sliceRangeForSegment(self.active_search_range, ht.tail_start, ht.tail.len);
+            const tail_sel = sliceRangeForSegment(self.selection_range, ht.tail_start, ht.tail.len);
+            const head_tokens = token_scan.scanPathLineTokens(ctx.arena, ht.head, 64) catch &.{};
+            const tail_tokens = token_scan.scanPathLineTokens(ctx.arena, ht.tail, 64) catch &.{};
+            drawBodyText(surface, ht.head, p.thinking_body, selected, row, ctx, 2, p.thinking_bar, self.search_query, head_search, head_sel, head_tokens, p, max_w);
+            drawWrapped(surface, footer, .{ .fg = p.thinking_body.fg, .dim = true }, selected, row, ctx, 2, p.thinking_bar, p, max_w);
+            drawBodyText(surface, ht.tail, p.thinking_body, selected, row, ctx, 2, p.thinking_bar, self.search_query, tail_search, tail_sel, tail_tokens, p, max_w);
+            return;
+        }
+        drawBodyText(surface, m.body, p.thinking_body, selected, row, ctx, 2, p.thinking_bar, self.search_query, self.active_search_range, self.selection_range, self.message.scanCachePtr().cachedPathTokens(ctx.arena, m.body), p, max_w);
+    }
+
     fn formatTurnAnchor(arena: std.mem.Allocator, ts_s: i64) []const u8 {
         if (ts_s <= 0) return "────────────────";
         const epoch_secs: u64 = @intCast(ts_s);
@@ -264,9 +303,9 @@ pub const MessageWidget = struct {
                 try drawToolTitle(surface, m, title_style, styled_as_selected, self.loading_frame, self.now_ms, &row, ctx, p, self.presentation.max_content_width);
                 if (m.expanded) try drawToolBody(surface, m, self.message.scanCachePtr(), styled_as_selected, &row, ctx, self.search_query, self.selection_range, p, self.presentation.max_content_width);
             },
-            .thinking => |m| {
+            .thinking => |*m| {
                 drawLine(surface, m.title, p.thinking_label, styled_as_selected, &row, ctx, 2, p.thinking_bar, p);
-                if (m.expanded) drawBodyText(surface, m.body, p.thinking_body, styled_as_selected, &row, ctx, 2, p.thinking_bar, self.search_query, self.active_search_range, self.selection_range, self.message.scanCachePtr().cachedPathTokens(ctx.arena, m.body), p, self.presentation.max_content_width);
+                if (m.expanded) self.drawThinkingBody(surface, m, styled_as_selected, &row, ctx, p);
             },
             .status => |m| drawLoading(surface, m.title, self.loading_frame, &row, ctx, p),
         }
