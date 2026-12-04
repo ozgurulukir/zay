@@ -6,6 +6,17 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-04
+
+### Fixed
+- TUI: grow permission panel when expanded, fix usize line count and hint guards (#750); add risk summary and expand toggle to permission prompt (#750); clip search/selection ranges on collapsed thinking body and reset in-place expansion (#745); collapse long thinking bodies and expand-all in place (#745); improve too-small terminal state and narrow-width layouts (#747); show required vs current dimensions when terminal is too small (#747); show unseen message count on the new-output pill (#740); enforce dim-text contrast and fix low-contrast themes (#743); persist error toasts and pause expiry when unfocused (#748); anchor paused toast deadlines, avoid idle ticks for persistent toasts, exercise expiry in tests (#748); unify text measurement on text_fit and audit glyph widths (#741); render index-only fallback label instead of uninitialized memory; correct prompt wrap overflow and row-count drift; count marker-prefixed notice rows and saturate row movement; align lane lifecycle, re-tasking delivery, and regression tests (#672-680); clear orphaned worktree jobs and align lane teardown gates (#646-647); harden lane lifecycle, re-tasking delivery, and regression tests (#672-679-680).
+- Security/auth: guard credential blob writes and bind OAuth listener first (#652-653); re-check only file identity on keyring-save fallback (#650); check blob identity before keychain mutations (#650); keychain credential writes are last-writer-wins (#673).
+- Session/db: synchronize leaf reads, retry entry-id PK collisions, degrade local_cwd OOM (#649-657); make remote write retries safe and read cells lossless (#649); leave remote dialect unset until migrateBackend probes it (#718); read Postgres session trees via a seq identity column (#713); harden remote dialect selection and dedupe read-SQL dispatch (#718); harden error handling, child reaping, and UTF-8 truncation (#719-729).
+- Lua/plugins/mcp: snapshot plugin names before emitting plugin_loaded (#651); emit all lifecycle events and harden event/shell/prompt budgets (#683-684); guard std.c.realpath on Windows so test suite links (#701); harden gitCommit, plugin loader/store, Lua sandbox/JSON, and MCP client; restore Lua stack on pushJsonValue error, lock lifecycle uncancelably, reject empty store URL host; clear stale tools on reconcile, bound stdio request deadline, harden lifecycle (#674-676).
+- Shell/tools: harden contained-run cd-guard bypass scan and clean up failed pwsh temp scripts (#677-678); recursive-rm and escalator coverage; contained cache and pwsh exit check (#660-645); harden db_server TLS/auth/SQLite and classifier Python services; encode API keys as UTF-8 for hmac.compare_digest; harden error handling, child reaping, and UTF-8 truncation (#719-729).
+- Config/agent/runtime: enforce module boundaries with import and purity checks (#712-715); guard keychain writes, preserve tui settings, sync isIndexing and scrub parsed tokens (#673-685-686); harden queue drain, workspace mutex, errdefer cleanup, and model switching; correct steer targeting, snapshot dedup and stream id reuse (#658-659); broaden fuzz corpus seeds, enforce OOM bounds, and cache CI fuzz builds (#716); add self-tests for scripts/check_boundaries.py (#717).
+- Build/CI: gate tags on tests, fix running-binary update, drop mock from release graph (#661); add release concurrency group and Zig toolchain/package caching (#687); pin ZIG_INSTALL_DIR to match toolchain cache path across OSes (#704); run boundary checker self-tests in docs hygiene job; re-trigger workflow run (branch push produced no checks).
+- Docs: apply house style, add ADRs, and clarify code-discovery tooling (#720-722); remove CODE_INTELLIGENCE.md and GitNexus directions.
 ## [0.12.4] - 2026-11-28
 
 ### Changed
@@ -253,7 +264,8 @@ See the [GitHub releases](https://github.com/ozgurulukir/zay/releases) and git
 history for prior changes. Older entries are not yet backfilled in this file
 (TODO: backfill from release notes).
 
-[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.12.4...HEAD
+[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.12.5...HEAD
+[0.12.5]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.5
 [0.12.4]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.4
 [0.12.3]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.3
 [0.12.2]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.2
