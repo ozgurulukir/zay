@@ -13,6 +13,7 @@ const layout_mod = @import("layout.zig");
 const input_mod = @import("widgets/input.zig");
 const overlay_mod = @import("widgets/overlay.zig");
 const agent_worker = @import("agent_worker.zig");
+const tui_metrics = @import("metrics.zig");
 
 const App = tui.App;
 
@@ -164,7 +165,13 @@ pub fn computeFrameGeometry(
 
     const messages = app.thread.transcript.messages.items;
     const is_last = if (app.thread.transcript.selected) |sel| sel + 1 >= messages.len else true;
-    const pill_len: u16 = @intCast(" ↓ new output ".len);
+    // The pill shows how many messages are unseen below the anchor (#740); the
+    // same text/width is reproduced by the transcript widget, so the hit rect
+    // and the drawn pill stay aligned.
+    const unseen = tui_metrics.unseenMessageCount(messages.len, app.thread.transcript.selected, app.thread.transcript_list.scroll.top);
+    var pill_buf: [32]u8 = undefined;
+    const pill_text = tui_metrics.newOutputPillText(&pill_buf, unseen);
+    const pill_len: u16 = @intCast(pill_text.len);
     const needs_pill = !split and
         !overlay_visible and
         !permission_visible and

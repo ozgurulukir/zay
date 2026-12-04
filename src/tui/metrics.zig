@@ -189,6 +189,24 @@ pub fn formatTruncationFooter(buf: []u8, omitted_lines: usize) []const u8 {
     return std.fmt.bufPrint(buf, "… {d} more lines · Enter to expand in place", .{omitted_lines}) catch "… more lines · Enter to expand in place";
 }
 
+/// Number of transcript messages below the current anchor: the selected message
+/// when one is set, otherwise the top visible message. Drives the unseen-output
+/// count on the "new output" pill (#740). Returns 0 when the anchor is at or past
+/// the last message (the count resets once the user reaches the bottom).
+pub fn unseenMessageCount(messages_len: usize, selected: ?u32, scroll_top: usize) usize {
+    const anchor: usize = if (selected) |sel| @intCast(sel) else scroll_top;
+    if (anchor >= messages_len) return 0;
+    return messages_len - (anchor + 1);
+}
+
+/// Format the "new output" pill text, appending the unseen count when non-zero.
+/// Shared by the frame-geometry hit-test and the transcript widget so the
+/// clickable rect and the drawn pill always agree on width (#740).
+pub fn newOutputPillText(buf: []u8, unseen: usize) []const u8 {
+    if (unseen > 0) return std.fmt.bufPrint(buf, " ↓ {d} new ", .{unseen}) catch " ↓ new output ";
+    return " ↓ new output ";
+}
+
 pub fn formatGroupItemRow(buf: []u8, item: transcript_mod.GroupItem) []const u8 {
     const marker: []const u8 = if (item.failed) "✗ " else "✓ ";
     const base = toolCommandTitle(item.title);
@@ -416,4 +434,23 @@ test "splitToolBodyHeadTail truncates long output and expands in place" {
     tv.body_expanded_in_place = true;
     const expanded_rows = toolBodyRows(tv, 80);
     try std.testing.expectEqual(@as(u16, 51), expanded_rows);
+}
+
+test "unseenMessageCount counts messages below the anchor" {
+    // No selection: anchor is the top visible message.
+    try std.testing.expectEqual(@as(usize, 4), unseenMessageCount(5, null, 0));
+    try std.testing.expectEqual(@as(usize, 0), unseenMessageCount(5, null, 4));
+    // Selected message anchors the count.
+    try std.testing.expectEqual(@as(usize, 2), unseenMessageCount(5, 2, 0));
+    try std.testing.expectEqual(@as(usize, 0), unseenMessageCount(5, 4, 0));
+    // Anchor past the end (defensive) yields 0, never underflow.
+    try std.testing.expectEqual(@as(usize, 0), unseenMessageCount(3, 9, 0));
+    try std.testing.expectEqual(@as(usize, 0), unseenMessageCount(0, null, 0));
+}
+
+test "newOutputPillText includes the unseen count only when non-zero" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(" ↓ new output ", newOutputPillText(&buf, 0));
+    try std.testing.expectEqualStrings(" ↓ 3 new ", newOutputPillText(&buf, 3));
+    try std.testing.expectEqualStrings(" ↓ 12 new ", newOutputPillText(&buf, 12));
 }
