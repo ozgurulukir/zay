@@ -47,6 +47,8 @@ pub const Item = struct {
     len: u16 = 0,
     /// Monotonic deadline (ms) after which the toast auto-dismisses.
     deadline_ms: i64 = 0,
+    /// True for error toasts that persist until explicitly dismissed (#748).
+    persistent: bool = false,
 
     pub fn message(self: *const Item) []const u8 {
         return self.msg[0..self.len];
@@ -86,6 +88,7 @@ pub const ToastBus = struct {
 
     pub fn init(self: *ToastBus, io: std.Io) void {
         self.io = io;
+        self.paused_at_ms = if (self.paused) std.Io.Clock.now(.awake, io).toMilliseconds() else 0;
         self.initialized.store(true, .release);
     }
 
@@ -118,9 +121,12 @@ pub const ToastBus = struct {
         }
         @memcpy(item.msg[0..n], msg[0..n]);
         item.len = @intCast(n);
-        // Errors persist until dismissed (deadline 0 = never auto-expires); all
-        // other levels auto-dismiss after `duration_ms` (#748).
-        item.deadline_ms = if (level == .err) 0 else now_ms + self.duration_ms;
+        // Errors persist until dismissed; all other levels auto-dismiss after
+        // `duration_ms` (#748). Anchor to `paused_at_ms` while paused so resume
+        // does not double-count unfocused time.
+        const base_ms = if (self.paused) self.paused_at_ms else now_ms;
+        item.persistent = (level == .err);
+        item.deadline_ms = if (item.persistent) 0 else base_ms + self.duration_ms;
         if (self.count < max_items) {
             self.count += 1;
         } else {
@@ -145,8 +151,7 @@ pub const ToastBus = struct {
         var i: u8 = 0;
         while (i < self.count) : (i += 1) {
             const idx = (self.head + i) % max_items;
-            // deadline 0 marks a persistent (error) toast that never expires.
-            if (self.items[idx].deadline_ms != 0 and self.items[idx].deadline_ms <= now_ms) continue; // expired
+            if (!self.items[idx].persistent and self.items[idx].deadline_ms <= now_ms) continue; // expired
             if (write != i) self.items[(self.head + write) % max_items] = self.items[idx];
             write += 1;
         }
@@ -176,7 +181,7 @@ pub const ToastBus = struct {
                 var i: u8 = 0;
                 while (i < self.count) : (i += 1) {
                     const idx = (self.head + i) % max_items;
-                    if (self.items[idx].deadline_ms != 0) self.items[idx].deadline_ms += delta;
+                    if (!self.items[idx].persistent) self.items[idx].deadline_ms += delta;
                 }
             }
             self.paused = false;
@@ -263,6 +268,22 @@ pub const ToastBus = struct {
         self.mutex.lock(self.io) catch return false;
         defer self.mutex.unlock(self.io);
         return self.enabled and self.count > 0;
+    }
+
+    /// True when expiry ticks are needed (enabled, unpaused, and at least one
+    /// non-persistent toast is active). Persistent error toasts and paused
+    /// toasts do not need periodic expiry ticks (#748).
+    pub fn hasExpiringToasts(self: *ToastBus) bool {
+        if (!self.isInitialized()) return false;
+        self.mutex.lock(self.io) catch return false;
+        defer self.mutex.unlock(self.io);
+        if (!self.enabled or self.paused or self.count == 0) return false;
+        var i: u8 = 0;
+        while (i < self.count) : (i += 1) {
+            const idx = (self.head + i) % max_items;
+            if (!self.items[idx].persistent) return true;
+        }
+        return false;
     }
 };
 
@@ -826,9 +847,10 @@ test "ToastBus.push truncates at msg_capacity on UTF-8 boundary" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(stored));
 }
 
-test "error toasts persist (zero deadline) while info toasts auto-expire" {
+test "error toasts persist while info toasts auto-expire" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
+    bus.setDurationMs(0);
 
     bus.push(.err, "boom");
     bus.push(.info, "hello");
@@ -836,23 +858,30 @@ test "error toasts persist (zero deadline) while info toasts auto-expire" {
     var out: [2]Item = undefined;
     const count = bus.snapshot(&out);
     try std.testing.expectEqual(@as(usize, 2), count);
-    // Oldest-first: the error was pushed first.
-    try std.testing.expectEqual(@as(i64, 0), out[0].deadline_ms);
-    try std.testing.expect(out[1].deadline_ms != 0);
+    try std.testing.expect(out[0].persistent);
+    try std.testing.expect(!out[1].persistent);
+
+    _ = bus.expire();
+    try std.testing.expectEqual(@as(usize, 1), bus.snapshot(&out));
+    try std.testing.expectEqualStrings("boom", out[0].message());
+    try std.testing.expect(!bus.hasExpiringToasts());
 }
 
 test "expire is suspended while paused and resumes after" {
     var bus: ToastBus = .{};
     bus.init(std.testing.io);
+    bus.setDurationMs(0);
 
-    bus.push(.info, "hello");
     bus.setPaused(true);
+    bus.push(.info, "hello");
+    try std.testing.expect(!bus.hasExpiringToasts());
     // No time-based expiry happens while paused; the toast remains.
     _ = bus.expire();
     var out: [1]Item = undefined;
     try std.testing.expectEqual(@as(usize, 1), bus.snapshot(&out));
 
     bus.setPaused(false);
+    try std.testing.expect(bus.hasExpiringToasts());
     _ = bus.expire();
-    try std.testing.expectEqual(@as(usize, 1), bus.snapshot(&out));
+    try std.testing.expectEqual(@as(usize, 0), bus.snapshot(&out));
 }

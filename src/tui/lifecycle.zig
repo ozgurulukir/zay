@@ -555,7 +555,7 @@ pub fn decideShouldTick(root: *RootWidget) bool {
     const mcp_connect_pending = root.app.mcp_manager.hasPendingConnects();
     const mcp_refresh_pending = root.app.mcp_manager.hasPendingRefreshes();
     const manual_compact_active = compaction_lifecycle.manualCompactActive(root.app);
-    const toasts_visible = toast.global.hasToasts();
+    const toasts_visible = toast.global.hasExpiringToasts();
 
     const at_search_active = atSearchActive(root.app);
     const quit_active = root.app.quit_gate.isActive();
@@ -808,7 +808,7 @@ pub fn decideTickIntervalMs(root: *RootWidget) u32 {
         root.app.mcp_manager.hasPendingRefreshes() or
         root.app.mcp_manager.hasPendingDestroys() or
         compaction_lifecycle.manualCompactActive(root.app) or
-        toast.global.hasToasts() or
+        toast.global.hasExpiringToasts() or
         atSearchActive(root.app);
     if (!fast_reason and root.app.backgroundActive()) {
         return @max(base_interval, 250);
