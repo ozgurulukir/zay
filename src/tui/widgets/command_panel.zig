@@ -51,35 +51,46 @@ pub const Content = struct {
         defer matching_entries.deinit(ctx.arena);
         try collectAndSortEntries(ctx.arena, self.entries, self.filter, &matching_entries);
 
-        const total_matches: u32 = @intCast(matching_entries.items.len);
-        if (total_matches == 0) {
-            try panel.lineStyledAt(surface, 0, "  No matching commands", ctx, 1, p.muted);
-            return;
-        }
+        const rows = MatchRows{
+            .entries = self.entries,
+            .matches = matching_entries.items,
+            .filter = self.filter,
+            .highlight_enabled = self.highlight_enabled,
+            .highlight_style = self.highlight_style,
+            .palette = p,
+        };
+        _ = try panel.drawFlatPickerList(MatchRows, &rows, surface, ctx, .{
+            .total_matches = @intCast(matching_entries.items.len),
+            .selection = self.selection,
+            .scroll_top = self.scroll_top,
+            .empty_message = "  No matching commands",
+        }, p);
+    }
+};
 
-        // 2. Viewport window calculation for smooth scrolling.
-        const viewport = panel.ViewportWindow.computeWithScroll(self.selection, total_matches, height, self.scroll_top);
+/// Row renderer handed to `panel.drawFlatPickerList`: maps a sorted match
+/// index back to its entry and draws the fuzzy-highlighted palette row.
+const MatchRows = struct {
+    entries: []const Entry,
+    matches: []const ScoredEntry,
+    filter: []const u8,
+    highlight_enabled: bool,
+    highlight_style: config_mod.FuzzyHighlightStyle,
+    palette: *const tui_style.Palette,
 
-        var match_idx = viewport.start_index;
-        while (match_idx < viewport.end_index) : (match_idx += 1) {
-            const entry_idx = matching_entries.items[match_idx].idx;
-            const entry = self.entries[entry_idx];
-            const selected = match_idx == self.selection;
-            const screen_row = viewport.screenRow(match_idx);
-
-            try panel.drawFuzzyListRow(surface, screen_row, ctx, .{
-                .prefix = "  /",
-                .text = entry.name,
-                .query = self.filter,
-                .selected = selected,
-                .start_col = 1,
-                .trailing_mark = if (entry.description.len > 0 and surface.size.width > 24) entry.description else null,
-                .highlight_enabled = self.highlight_enabled,
-                .highlight_style = self.highlight_style,
-                .palette = p,
-            });
-        }
-        panel.drawViewportScrollbar(surface, viewport, total_matches, p);
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+        const entry = self.entries[self.matches[match_idx].idx];
+        try panel.drawFuzzyListRow(surface, screen_row, ctx, .{
+            .prefix = "  /",
+            .text = entry.name,
+            .query = self.filter,
+            .selected = selected,
+            .start_col = 1,
+            .trailing_mark = if (entry.description.len > 0 and surface.size.width > 24) entry.description else null,
+            .highlight_enabled = self.highlight_enabled,
+            .highlight_style = self.highlight_style,
+            .palette = self.palette,
+        });
     }
 };
 

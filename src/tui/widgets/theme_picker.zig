@@ -65,47 +65,63 @@ pub const Content = struct {
             try matching_themes.append(ctx.arena, .{ .idx = self.themes.len, .score = s });
         }
 
-        const total_matches: u32 = @intCast(matching_themes.items.len);
-        if (total_matches == 0) {
-            try panel.lineStyledAt(surface, 0, "  No matching themes", ctx, 1, p.muted);
-            return;
-        }
-
         std.mem.sort(ScoredTheme, matching_themes.items, {}, ScoredTheme.lessThan);
 
-        const viewport = panel.ViewportWindow.computeWithScroll(self.selection, total_matches, height, self.scroll_top);
-        var match_idx = viewport.start_index;
-        while (match_idx < viewport.end_index) : (match_idx += 1) {
-            const theme_idx = matching_themes.items[match_idx].idx;
-            const selected = match_idx == self.selection;
-            const screen_row = viewport.screenRow(match_idx);
+        const rows = MatchRows{
+            .themes = self.themes,
+            .matches = matching_themes.items,
+            .active_name = self.active_name,
+            .filter = self.filter,
+            .highlight_enabled = self.highlight_enabled,
+            .highlight_style = self.highlight_style,
+            .palette = p,
+        };
+        _ = try panel.drawFlatPickerList(MatchRows, &rows, surface, ctx, .{
+            .total_matches = @intCast(matching_themes.items.len),
+            .selection = self.selection,
+            .scroll_top = self.scroll_top,
+            .empty_message = "  No matching themes",
+        }, p);
+    }
+};
 
-            const is_auto = theme_idx == self.themes.len;
-            const name: []const u8 = if (is_auto) auto_name else self.themes[theme_idx].name;
-            const mark: ?[]const u8 = if (is_auto)
-                (if (std.ascii.eqlIgnoreCase(self.active_name, auto_name)) "  [auto]  ✓ current" else "  [auto]")
-            else blk: {
-                const theme = self.themes[theme_idx];
-                break :blk if (std.mem.eql(u8, theme.name, self.active_name))
-                    (if (tui_style.isLight(theme)) "  [light]  ✓ current" else "  [dark]  ✓ current")
-                else
-                    (if (tui_style.isLight(theme)) "  [light]" else "  [dark]");
-            };
+/// Row renderer handed to `panel.drawFlatPickerList`: resolves a sorted match
+/// index (including the virtual `auto` entry) to its theme row.
+const MatchRows = struct {
+    themes: []const tui_style.Theme,
+    matches: []const ScoredTheme,
+    active_name: []const u8,
+    filter: []const u8,
+    highlight_enabled: bool,
+    highlight_style: config_mod.FuzzyHighlightStyle,
+    palette: *const tui_style.Palette,
 
-            try panel.drawFuzzyListRow(surface, screen_row, ctx, .{
-                .prefix = "  ./",
-                .text = name,
-                .query = self.filter,
-                .selected = selected,
-                .start_col = 1,
-                // Mark the currently-active theme and its light/dark mode.
-                .trailing_mark = mark,
-                .highlight_enabled = self.highlight_enabled,
-                .highlight_style = self.highlight_style,
-                .palette = p,
-            });
-        }
-        panel.drawViewportScrollbar(surface, viewport, total_matches, p);
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+        const theme_idx = self.matches[match_idx].idx;
+        const is_auto = theme_idx == self.themes.len;
+        const name: []const u8 = if (is_auto) auto_name else self.themes[theme_idx].name;
+        const mark: ?[]const u8 = if (is_auto)
+            (if (std.ascii.eqlIgnoreCase(self.active_name, auto_name)) "  [auto]  ✓ current" else "  [auto]")
+        else blk: {
+            const theme = self.themes[theme_idx];
+            break :blk if (std.mem.eql(u8, theme.name, self.active_name))
+                (if (tui_style.isLight(theme)) "  [light]  ✓ current" else "  [dark]  ✓ current")
+            else
+                (if (tui_style.isLight(theme)) "  [light]" else "  [dark]");
+        };
+
+        try panel.drawFuzzyListRow(surface, screen_row, ctx, .{
+            .prefix = "  ./",
+            .text = name,
+            .query = self.filter,
+            .selected = selected,
+            .start_col = 1,
+            // Mark the currently-active theme and its light/dark mode.
+            .trailing_mark = mark,
+            .highlight_enabled = self.highlight_enabled,
+            .highlight_style = self.highlight_style,
+            .palette = self.palette,
+        });
     }
 };
 
