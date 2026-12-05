@@ -34,14 +34,36 @@ const panel = @import("widgets/panel.zig");
 const root_layout = @import("root_layout.zig");
 const theme_lifecycle = @import("theme_lifecycle.zig");
 const theme_picker = @import("widgets/theme_picker.zig");
+const merge_flow = @import("lanes/merge_flow.zig");
 const tui_style = @import("style.zig");
 const toast = @import("toast.zig");
 
-/// Map a mouse click inside `overlay_panel_rect` to the corresponding list row
-/// and update the active overlay's selection before submission. Returns true
-/// only when a valid list row was hit.
-fn selectOverlayRowAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) bool {
-    if (mouse_row < 0) return false;
+/// The overlay row a screen row maps to, per mode — expressed in the same
+/// index space as the mode's selection state. Shared by click activation
+/// (`selectOverlayRowAt`) and passive hover (issue #739) so the two can never
+/// disagree with what the picker draws.
+const OverlayTarget = union(enum) {
+    command: u32,
+    theme: u32,
+    search: u32,
+    links: u32,
+    provider: u32,
+    models: u32,
+    session: u32,
+    tree: u32,
+    lanes: u32,
+
+    fn index(self: OverlayTarget) u32 {
+        return switch (self) {
+            inline else => |value| value,
+        };
+    }
+};
+
+/// Resolve the overlay list target for a screen row, or null when the row is
+/// chrome / out of range / the mode has no selectable rows.
+fn overlayTargetAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) ?OverlayTarget {
+    if (mouse_row < 0) return null;
     const m_row: u16 = @intCast(mouse_row);
     const mode = app.getMode();
     const full_panel = (mode == .provider_picker and app.pickers.provider.stage == .form) or
@@ -53,8 +75,8 @@ fn selectOverlayRowAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) b
     // list rows directly at +1 (chrome_rows = 2).
     const header_offset: u16 = if (full_panel) 1 else 3;
     const chrome_rows: u16 = if (full_panel) 2 else 4;
-    if (rect.height < chrome_rows + 1) return false;
-    if (m_row < rect.row + header_offset or m_row >= rect.row + rect.height - 1) return false;
+    if (rect.height < chrome_rows + 1) return null;
+    if (m_row < rect.row + header_offset or m_row >= rect.row + rect.height - 1) return null;
     const clicked_row: u32 = m_row - (rect.row + header_offset);
     const content_h: u16 = rect.height - chrome_rows;
 
@@ -63,79 +85,89 @@ fn selectOverlayRowAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) b
             const total = tui.commandMatchesCount(app);
             const vp = panel.ViewportWindow.computeWithScroll(app.nav.command_selection, total, content_h, app.nav.command_scroll.scroll_top);
             const target = vp.start_index + clicked_row;
-            if (target >= total) return false;
-            app.nav.command_selection = target;
-            return true;
+            if (target >= total) return null;
+            return .{ .command = target };
         },
         .theme_picker => {
-            const filter = app.peekPaletteInput() catch return false;
+            const filter = app.peekPaletteInput() catch return null;
             defer app.gpa.free(filter);
             const total = theme_picker.countMatching(app.theme_registry.slice(), filter);
             const vp = panel.ViewportWindow.computeWithScroll(app.pickers.theme.selection, total, content_h, app.pickers.theme.scroll.scroll_top);
             const target = vp.start_index + clicked_row;
-            if (target >= total) return false;
-            app.pickers.theme.selection = target;
-            return true;
+            if (target >= total) return null;
+            return .{ .theme = target };
         },
         .search => {
             const total: u32 = @intCast(app.pickers.search.matches.items.len);
             const vp = panel.ViewportWindow.computeWithScroll(app.pickers.search.selection, total, content_h, app.pickers.search.scroll.scroll_top);
             const target = vp.start_index + clicked_row;
-            if (target >= total) return false;
-            app.pickers.search.selection = target;
-            return true;
+            if (target >= total) return null;
+            return .{ .search = target };
         },
         .link_picker => {
             const list_h: u16 = if (content_h > 1) content_h - 1 else content_h;
-            if (clicked_row >= list_h) return false;
+            if (clicked_row >= list_h) return null;
             const total: u32 = @intCast(app.pickers.links.items.items.len);
             const vp = panel.ViewportWindow.computeWithScroll(app.pickers.links.selection, total, list_h, app.pickers.links.scroll.scroll_top);
             const target = vp.start_index + clicked_row;
-            if (target >= total) return false;
-            app.pickers.links.selection = target;
-            return true;
+            if (target >= total) return null;
+            return .{ .links = target };
         },
         .provider_picker => {
-            if (app.pickers.provider.stage != .list) return false;
+            if (app.pickers.provider.stage != .list) return null;
             const total: u32 = @intCast(app.pickers.provider.entries.len);
             const vp = panel.ViewportWindow.computeWithScroll(app.pickers.provider.selection, total, content_h, app.pickers.provider.scroll.scroll_top);
             const target = vp.start_index + clicked_row;
-            if (target >= total) return false;
-            app.pickers.provider.selection = target;
-            return true;
+            if (target >= total) return null;
+            return .{ .provider = target };
         },
         .model_picker => {
             // `model_picker` prepends a 1-row `Header` widget at widgets[0].
             const widget_idx = app.list_widgets.model_list.scroll.top + clicked_row;
-            if (widget_idx == 0) return false;
+            if (widget_idx == 0) return null;
             const target = widget_idx - 1;
-            if (app.list_widgets.model_list.item_count) |c| if (widget_idx >= c) return false;
-            app.pickers.models.model_selection = target;
-            return true;
+            if (app.list_widgets.model_list.item_count) |c| if (widget_idx >= c) return null;
+            return .{ .models = target };
         },
         .session_picker => {
-            if (app.nav.session_action != .browsing) return false;
+            if (app.nav.session_action != .browsing) return null;
             const target = app.list_widgets.resume_list.scroll.top + clicked_row;
-            if (app.list_widgets.resume_list.item_count) |c| if (target >= c) return false;
-            app.nav.resume_selection = target;
-            return true;
+            if (app.list_widgets.resume_list.item_count) |c| if (target >= c) return null;
+            return .{ .session = target };
         },
         .tree_picker => {
             // `tree_selector` draws a 2-row "Filter: ..." header above the ListView.
-            if (clicked_row < 2) return false;
+            if (clicked_row < 2) return null;
             const target = app.list_widgets.tree_list.scroll.top + (clicked_row - 2);
-            if (app.list_widgets.tree_list.item_count) |c| if (target >= c) return false;
-            app.pickers.tree.selection = target;
-            return true;
+            if (app.list_widgets.tree_list.item_count) |c| if (target >= c) return null;
+            return .{ .tree = target };
         },
         .lanes => {
             const target = app.list_widgets.lanes_list.scroll.top + clicked_row;
-            if (app.list_widgets.lanes_list.item_count) |c| if (target >= c) return false;
-            app.nav.lanes_selection = target;
-            return true;
+            if (app.list_widgets.lanes_list.item_count) |c| if (target >= c) return null;
+            return .{ .lanes = target };
         },
-        .help, .settings, .mcp, .plugins, .save_message, .normal, .diff_viewer => return false,
+        .help, .settings, .mcp, .plugins, .save_message, .normal, .diff_viewer => return null,
     }
+}
+
+/// Map a mouse click inside `overlay_panel_rect` to the corresponding list row
+/// and update the active overlay's selection before submission. Returns true
+/// only when a valid list row was hit.
+fn selectOverlayRowAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) bool {
+    const target = overlayTargetAt(app, rect, mouse_row) orelse return false;
+    switch (target) {
+        .command => |t| app.nav.command_selection = t,
+        .theme => |t| app.pickers.theme.selection = t,
+        .search => |t| app.pickers.search.selection = t,
+        .links => |t| app.pickers.links.selection = t,
+        .provider => |t| app.pickers.provider.selection = t,
+        .models => |t| app.pickers.models.model_selection = t,
+        .session => |t| app.nav.resume_selection = t,
+        .tree => |t| app.pickers.tree.selection = t,
+        .lanes => |t| app.nav.lanes_selection = t,
+    }
+    return true;
 }
 
 /// Top-level event entry, called by vxfw for every event the root receives.
@@ -219,6 +251,33 @@ fn routeInit(app: *App, root: *RootWidget, ctx: *vxfw.EventContext) !void {
     ctx.consumeAndRedraw();
 }
 
+/// What the pointer points at right now (issue #739): an overlay picker row
+/// while a modal overlay is open, else an OSC 8 link in the transcript in
+/// normal mode. Null when nothing hoverable is under the cursor.
+fn computeHoverTarget(app: *App, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) ?app_state_mod.HoverTarget {
+    if (mouse.row < 0 or mouse.col < 0) return null;
+    if (layer == .overlay) {
+        const rect = app.frame_geometry.overlay_panel_rect orelse return null;
+        if (rect.contains(mouse.row, mouse.col)) {
+            if (overlayTargetAt(app, rect, mouse.row)) |target| {
+                return .{ .overlay_row = target.index() };
+            }
+        }
+        return null;
+    }
+    if (layer != .none) return null;
+    if (app.getMode() != .normal) return null;
+    const mouse_sel = @import("mouse_selection.zig");
+    if (mouse_sel.hoveredLinkHash(app, @intCast(mouse.row), @intCast(mouse.col))) |hash| {
+        return .{ .link = hash };
+    }
+    // Hovering a code-fence header row shows its copy chip (issue #737).
+    if (mouse_sel.codeBlockAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
+        return .{ .code_block = .{ .message_index = cb.message_index, .block_index = cb.block_index } };
+    }
+    return null;
+}
+
 fn routeMouse(
     app: *App,
     root: *RootWidget,
@@ -284,6 +343,7 @@ fn routeMouse(
     }
 
     if (mouse.type == .press and mouse.button == .left) {
+        app.nav.hover_target = null;
         // 1. Permission modal owns all clicks while active.
         if (layer == .permission) {
             if (app.frame_geometry.permission_buttons) |buttons| {
@@ -380,6 +440,39 @@ fn routeMouse(
                 }
             }
         }
+        // 5b. Status bar segment clicks (issue #746): the bar recorded its
+        // clickable rects at draw time; a hit opens the segment's picker.
+        if (mouse.row >= 0 and mouse.col >= 0) {
+            if (app.frame_geometry.status_bar_hits.targetAt(@intCast(mouse.row), mouse.col)) |target| {
+                switch (target) {
+                    .model => {
+                        try provider_model.openModelPicker(app);
+                        try root.syncFocus(ctx);
+                        ctx.consumeAndRedraw();
+                        return;
+                    },
+                    .lanes => {
+                        try merge_flow.openLanesPicker(app);
+                        try root.syncFocus(ctx);
+                        ctx.consumeAndRedraw();
+                        return;
+                    },
+                    .none => {},
+                }
+            }
+        }
+        // 5c. Code-block copy chip click (issue #737): copies the hovered
+        // fenced block with a toast. The chip only covers the rule's tail, so
+        // other header-row clicks fall through to transcript selection.
+        if (mouse.row >= 0 and mouse.col >= 0) {
+            const mouse_sel = @import("mouse_selection.zig");
+            if (mouse_sel.codeBlockChipAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
+                if (try clipboard_helper.copyCodeBlockFromMessage(app, cb.message_index, cb.block_index)) {
+                    ctx.consumeAndRedraw();
+                    return;
+                }
+            }
+        }
         // 6. Transcript mouse selection (single-click anchor, double-click word, triple-click line).
         if (app.getMode() == .normal and mouse.row >= 0 and mouse.col >= 0) {
             const mouse_sel = @import("mouse_selection.zig");
@@ -466,6 +559,18 @@ fn routeMouse(
                 }
             }
         }
+    }
+
+    // Passive motion with no buttons held: highlight the hovered target
+    // (issue #739). Only a CHANGED target costs a redraw; a drag never
+    // reaches here (handled above) so hover never fights the selection.
+    if (mouse.type == .motion and !app.nav.mouse_drag_active) {
+        const next = computeHoverTarget(app, mouse, layer);
+        if (!std.meta.eql(app.nav.hover_target, next)) {
+            app.nav.hover_target = next;
+            ctx.consumeAndRedraw();
+        }
+        return;
     }
 
     if (mouse.type == .release and app.nav.mouse_drag_active) {
@@ -1929,4 +2034,63 @@ test "selectOverlayRowAt maps rendered screen row to item k across all selectabl
     app.mode = .tree_picker;
     try std.testing.expect(!selectOverlayRowAt(&app, rect, 8));
     try std.testing.expect(!selectOverlayRowAt(&app, rect, 9));
+}
+
+test "computeHoverTarget resolves overlay rows inside the panel and clears outside" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+    app.setMode(.command);
+    app.frame_geometry.overlay_panel_rect = .{ .row = 5, .col = 10, .width = 60, .height = 15 };
+
+    const motion = vaxis.Mouse{ .col = 12, .row = 5 + 3 + 2, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
+    const target = computeHoverTarget(&app, motion, .overlay);
+    try std.testing.expect(target != null);
+    try std.testing.expectEqual(app_state_mod.HoverTarget{ .overlay_row = 2 }, target.?);
+
+    // Outside the panel (chrome row and past the panel) nothing is hovered.
+    const above = vaxis.Mouse{ .col = 12, .row = 5 + 1, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
+    try std.testing.expect(computeHoverTarget(&app, above, .overlay) == null);
+    const outside = vaxis.Mouse{ .col = 12, .row = 0, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
+    try std.testing.expect(computeHoverTarget(&app, outside, .overlay) == null);
+}
+
+test "computeHoverTarget finds the transcript link in normal mode" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    const body = "Read [docs](https://zay.org/docs) first.";
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    app.thread.transcript_view_width = 60;
+    app.thread.transcript_view_height = 20;
+    app.thread.transcript_list.scroll.top = 0;
+    app.thread.transcript_list.scroll.offset = 0;
+
+    const message_widget = @import("widgets/message.zig");
+    const motion = vaxis.Mouse{ .col = message_widget.ConversationLayout.left + 6, .row = 2, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
+    const target = computeHoverTarget(&app, motion, .none).?;
+    const expected_hash: u64 = std.hash.Wyhash.hash(0, "https://zay.org/docs");
+    try std.testing.expectEqual(app_state_mod.HoverTarget{ .link = expected_hash }, target);
+
+    // Plain text under the cursor: no hover target.
+    const plain = vaxis.Mouse{ .col = message_widget.ConversationLayout.left + 1, .row = 2, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
+    try std.testing.expect(computeHoverTarget(&app, plain, .none) == null);
+}
+
+test "hover target equality ignores identical targets (no redraw loop)" {
+    const a: ?app_state_mod.HoverTarget = .{ .overlay_row = 3 };
+    const b: ?app_state_mod.HoverTarget = .{ .overlay_row = 3 };
+    const c: ?app_state_mod.HoverTarget = .{ .overlay_row = 4 };
+    const link_a: ?app_state_mod.HoverTarget = .{ .link = 7 };
+    try std.testing.expect(std.meta.eql(a, b));
+    try std.testing.expect(!std.meta.eql(a, c));
+    try std.testing.expect(!std.meta.eql(a, link_a));
+    try std.testing.expect(!std.meta.eql(a, null));
+    try std.testing.expect(std.meta.eql(@as(?app_state_mod.HoverTarget, null), @as(?app_state_mod.HoverTarget, null)));
 }

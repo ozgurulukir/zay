@@ -11,6 +11,7 @@ const tui = @import("../tui.zig");
 const app_state = @import("app_state.zig");
 const layout_mod = @import("layout.zig");
 const input_mod = @import("widgets/input.zig");
+const status_bar = @import("widgets/status_bar.zig");
 const overlay_mod = @import("widgets/overlay.zig");
 const permission_widget = @import("widgets/permission.zig");
 const agent_worker = @import("agent_worker.zig");
@@ -30,6 +31,10 @@ pub const FrameGeometry = struct {
     overlay_panel_rect: ?app_state.ChipRect = null,
     drawn_overlay_width: u16 = 0,
     drawn_overlay_height: u16 = 0,
+    /// Click rects for the status bar segments (issue #746). Written by the
+    /// bar widget at draw time; cleared by the fresh `FrameGeometry` the
+    /// frame build installs.
+    status_bar_hits: status_bar.StatusBarHits = .{},
     split_rects: [4]layout_mod.ColumnRect = undefined,
     split_rect_count: usize = 0,
     blackhole_visible: bool = true,

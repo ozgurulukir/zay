@@ -229,6 +229,8 @@ pub const State = struct {
 pub const Content = struct {
     state: State,
     scroll_top: u32 = 0,
+    /// Hovered match index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
     codex_signed_in: bool,
     statuses: []const Status,
     key_input: []const u8 = "",
@@ -262,6 +264,7 @@ pub const Content = struct {
             .total_matches = countMatching(self.state.entries, self.filter),
             .selection = self.state.selection,
             .scroll_top = self.scroll_top,
+            .hover_match = self.hover_row,
             .empty_message = "  No matching providers",
             .empty_style = p.thinking_body,
             .show_scrollbar = false,
@@ -276,10 +279,12 @@ pub const Content = struct {
         entry: ProviderHandle,
         row_selected: bool,
         provider_focused: bool,
+        hovered: bool,
     ) !void {
         const p = self.palette;
         const prefix = "  ";
-        const base_style = if (provider_focused) p.selected_item else tui_style.onSelectionBg(p.thinking_body, row_selected, p);
+        var base_style = if (provider_focused) p.selected_item else tui_style.onSelectionBg(p.thinking_body, row_selected, p);
+        if (hovered and !row_selected) base_style.ul_style = .single;
 
         try panel.drawFuzzyListRow(surface, row, ctx, .{
             .prefix = prefix,
@@ -341,10 +346,12 @@ pub const Content = struct {
         row: u16,
         row_selected: bool,
         provider_focused: bool,
+        hovered: bool,
     ) !void {
         const p = self.palette;
         const prefix = "  ";
-        const base_style = if (provider_focused) p.selected_item else tui_style.onSelectionBg(p.thinking_body, row_selected, p);
+        var base_style = if (provider_focused) p.selected_item else tui_style.onSelectionBg(p.thinking_body, row_selected, p);
+        if (hovered and !row_selected) base_style.ul_style = .single;
 
         try panel.drawFuzzyListRow(surface, row, ctx, .{
             .prefix = prefix,
@@ -427,13 +434,13 @@ pub const Content = struct {
 const MatchRows = struct {
     content: *const Content,
 
-    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
         const content = self.content;
         const match = getMatchAt(content.state.entries, content.filter, match_idx) orelse return;
         const provider_focused = selected and content.state.column == .provider;
         switch (match) {
-            .codex => try content.drawCodex(surface, ctx, screen_row, selected, provider_focused),
-            .entry => |entry| try content.drawEntry(surface, ctx, screen_row, entry, selected, provider_focused),
+            .codex => try content.drawCodex(surface, ctx, screen_row, selected, provider_focused, hovered),
+            .entry => |entry| try content.drawEntry(surface, ctx, screen_row, entry, selected, provider_focused, hovered),
         }
     }
 };

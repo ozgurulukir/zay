@@ -77,6 +77,8 @@ pub const Content = struct {
     sources: []const model_loader.ModelSource,
     list: *vxfw.ListView,
     selection: u32,
+    /// Hovered display index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
     column: Column,
     active_model: ?[]const u8,
     reasoning_options: []const ReasoningOption,
@@ -200,6 +202,7 @@ pub const Content = struct {
                 .model = &self.models[storage_idx],
                 .source = self.sources[storage_idx],
                 .selected = self.selection == d,
+                .hovered = self.hover_row != null and self.hover_row.? == d,
                 .column = self.column,
                 .active_model = self.active_model,
                 .reasoning_label = self.reasoningLabel(d),
@@ -415,6 +418,9 @@ pub const Row = struct {
     model: *const codex.Model,
     source: model_loader.ModelSource,
     selected: bool,
+    /// Passive-motion hover (issue #739): underline only, never on the
+    /// selected row.
+    hovered: bool = false,
     column: Column,
     active_model: ?[]const u8,
     reasoning_label: []const u8,
@@ -443,6 +449,7 @@ pub const Row = struct {
             .text = self.model.label,
             .query = self.filter,
             .selected = self.selected,
+            .hover = self.hovered,
             .base_style = columnStyle(model_focused, self.selected, p),
             .start_col = start_col,
             .highlight_enabled = self.highlight_enabled,

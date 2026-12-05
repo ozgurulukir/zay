@@ -199,6 +199,10 @@ pub const NavState = struct {
     mouse_last_click_ms: i64 = 0,
     mouse_last_click_row: u16 = 0,
     mouse_last_click_col: u16 = 0,
+    /// Passive-motion hover target (issue #739). Null when the cursor points
+    /// at nothing hoverable; the router clears it on drag start so a drag
+    /// never leaves stale hover styling behind.
+    hover_target: ?HoverTarget = null,
     command_selection: u32 = 0,
     command_scroll: @import("widgets/panel.zig").ListScrollState = .{},
     resume_selection: u32 = 0,
@@ -456,6 +460,21 @@ pub const ChipRect = struct {
         const c: u16 = @intCast(col);
         return r >= self.row and r < self.row + self.height and c >= self.col and c < self.col + self.width;
     }
+};
+
+/// What passive mouse motion currently points at (issue #739). Widgets read
+/// this through props to draw hover affordances; the router only redraws when
+/// the target changes, so it must be a value type with cheap equality.
+pub const HoverTarget = union(enum) {
+    /// An overlay picker row: the index into the mode's filtered list (the
+    /// same index space as the mode's selection state).
+    overlay_row: u32,
+    /// A transcript OSC 8 link, identified by its per-URI wyhash (the same
+    /// hash `writeTextWithLink` puts in the cell's `id=` param).
+    link: u64,
+    /// A rendered code-fence header row (`╭─ lang ─…`) in an agent message:
+    /// the per-message 0-based block index whose copy chip shows (issue #737).
+    code_block: struct { message_index: u32, block_index: u32 },
 };
 
 pub const PermissionButton = struct {

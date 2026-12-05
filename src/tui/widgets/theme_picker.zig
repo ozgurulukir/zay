@@ -27,6 +27,8 @@ pub const Content = struct {
     themes: []const tui_style.Theme,
     selection: u32,
     scroll_top: u32 = 0,
+    /// Hovered match index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
     active_name: []const u8,
     filter: []const u8,
     highlight_enabled: bool = true,
@@ -80,6 +82,7 @@ pub const Content = struct {
             .total_matches = @intCast(matching_themes.items.len),
             .selection = self.selection,
             .scroll_top = self.scroll_top,
+            .hover_match = self.hover_row,
             .empty_message = "  No matching themes",
         }, p);
     }
@@ -96,7 +99,7 @@ const MatchRows = struct {
     highlight_style: config_mod.FuzzyHighlightStyle,
     palette: *const tui_style.Palette,
 
-    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
         const theme_idx = self.matches[match_idx].idx;
         const is_auto = theme_idx == self.themes.len;
         const name: []const u8 = if (is_auto) auto_name else self.themes[theme_idx].name;
@@ -115,6 +118,7 @@ const MatchRows = struct {
             .text = name,
             .query = self.filter,
             .selected = selected,
+            .hover = hovered,
             .start_col = 1,
             // Mark the currently-active theme and its light/dark mode.
             .trailing_mark = mark,

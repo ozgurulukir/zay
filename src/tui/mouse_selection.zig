@@ -114,6 +114,38 @@ pub fn lineRange(body: []const u8, offset: usize) [2]usize {
 /// Map a screen `(row, col)` inside the focused transcript pane to a message
 /// index and byte offset in `msg.mirror().body`.
 pub fn hitTestTranscript(app: *App, row: u16, col: u16) ?HitTarget {
+    const hit = transcriptHitAt(app, row, col) orelse return null;
+    const msg = &app.thread.transcript.messages.items[hit.message_index];
+    const byte_off = mapMessageRowColToByteOffset(
+        app.gpa,
+        msg,
+        hit.msg_row,
+        hit.local_col,
+        hit.content_width,
+        app.presentation,
+    ) orelse return null;
+    return .{
+        .message_index = hit.message_index,
+        .byte_offset = byte_off,
+    };
+}
+
+pub const TranscriptHit = struct {
+    message_index: u32,
+    msg_row: u16,
+    local_col: u16,
+    content_width: u16,
+    /// The pane-viewport origin column and width, so callers can convert
+    /// message-surface-local columns (e.g. the copy chip) to screen columns.
+    view_col: u16,
+    view_width: u16,
+};
+
+/// Locate which message and message-local coordinates a transcript screen
+/// position lands on. Shared by click hit-testing (`hitTestTranscript`) and
+/// link hover (`hoveredLinkHash`) so both can never disagree with the drawn
+/// geometry.
+fn transcriptHitAt(app: *App, row: u16, col: u16) ?TranscriptHit {
     const vp = transcriptViewport(app) orelse return null;
     if (row < vp.view_row or col < vp.view_col) return null;
 
@@ -135,22 +167,120 @@ pub fn hitTestTranscript(app: *App, row: u16, col: u16) ?HitTarget {
     while (idx < messages.len) : (idx += 1) {
         const h: i32 = tui_metrics.messageRowsCached(&messages[idx], content_width, app.presentation);
         if (local_row >= y and local_row < y + h) {
-            const msg_row: u16 = @intCast(local_row - y);
-            const byte_off = mapMessageRowColToByteOffset(
-                app.gpa,
-                &messages[idx],
-                msg_row,
-                local_col,
-                content_width,
-                app.presentation,
-            ) orelse return null;
             return .{
                 .message_index = @intCast(idx),
-                .byte_offset = byte_off,
+                .msg_row = @intCast(local_row - y),
+                .local_col = local_col,
+                .content_width = content_width,
+                .view_col = vp.view_col,
+                .view_width = vp.view_width,
             };
         }
         y += h;
         if (y >= @as(i32, vp.list_bottom)) break;
+    }
+    return null;
+}
+
+pub const CodeBlockHit = struct {
+    message_index: u32,
+    block_index: u32,
+    content_width: u16,
+};
+
+/// The code-fence header row under a transcript screen position (issue #737),
+/// or null when the cursor is not on a `╭─ lang ─…` header row of an agent
+/// message. Uses the same rendered-row walk as `hoveredLinkHash` so the chip,
+/// hover, and click resolve the exact rows `drawMarkdown` paints.
+pub fn codeBlockAt(app: *App, row: u16, col: u16) ?CodeBlockHit {
+    const hit = transcriptHitAt(app, row, col) orelse return null;
+    const msg = &app.thread.transcript.messages.items[hit.message_index];
+    const body = switch (msg.*) {
+        .agent => |m| m.body,
+        else => return null,
+    };
+    const top_pad = ConversationLayout.messageTop(app.presentation);
+    if (hit.msg_row < top_pad) return null;
+    const target_row: usize = hit.msg_row - top_pad;
+    const width = @max(hit.content_width, 1);
+
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const rows: []const terminal_markdown.Row = rows: {
+        if (body.len > tui_metrics.render_cache_max_bytes) {
+            const limited = terminal_markdown.renderLimited(arena.allocator(), body, width, target_row + 1) catch return null;
+            break :rows limited.rows;
+        }
+        break :rows msg.renderIncPtr().rowsArena(arena.allocator(), body, width) catch return null;
+    };
+
+    if (target_row >= rows.len) return null;
+    if (!terminal_markdown.isCodeHeaderRow(rows[target_row])) return null;
+
+    var block_index: u32 = 0;
+    for (rows[0..target_row]) |md_row| {
+        if (terminal_markdown.isCodeHeaderRow(md_row)) block_index += 1;
+    }
+    return .{
+        .message_index = hit.message_index,
+        .block_index = block_index,
+        .content_width = hit.content_width,
+    };
+}
+
+/// Like `codeBlockAt`, but only when the cursor sits on the copy chip
+/// itself: the right-aligned ` ⧉ copy` cells of the header rule (issue #737).
+/// The chip occupies the last `chip_width` cells before the card's right
+/// margin on the header row.
+pub fn codeBlockChipAt(app: *App, row: u16, col: u16) ?CodeBlockHit {
+    const hit = codeBlockAt(app, row, col) orelse return null;
+    const vp = transcriptViewport(app) orelse return null;
+    const chip_end_local: u16 = vp.view_width -| ConversationLayout.right;
+    const chip_start_local = chip_end_local -| chip_width;
+    const local_col = col -| vp.view_col;
+    if (local_col < chip_start_local or local_col >= chip_end_local) return null;
+    return hit;
+}
+
+/// Display width of the header copy chip, mirrored by `drawCopyChip` in the
+/// markdown renderer.
+pub const chip_width: u16 = 7; // " ⧉ copy"
+
+/// The wyhash of the OSC 8 link under a transcript screen position, or null
+/// when the pointer is not over a linked span (issue #739 hover). Uses the
+/// same rendered-row walk as `mapMarkdownRowColToByteOffset` so hover and
+/// click resolve the exact spans `drawMarkdown` paints.
+pub fn hoveredLinkHash(app: *App, row: u16, col: u16) ?u64 {
+    const hit = transcriptHitAt(app, row, col) orelse return null;
+    const msg = &app.thread.transcript.messages.items[hit.message_index];
+    const body = switch (msg.*) {
+        .agent => |m| m.body,
+        else => return null,
+    };
+    const top_pad = ConversationLayout.messageTop(app.presentation);
+    if (hit.msg_row < top_pad) return null;
+    const target_row: usize = hit.msg_row - top_pad;
+    const width = @max(hit.content_width, 1);
+
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const rows: []const terminal_markdown.Row = rows: {
+        if (body.len > tui_metrics.render_cache_max_bytes) {
+            const limited = terminal_markdown.renderLimited(arena.allocator(), body, width, target_row + 1) catch return null;
+            break :rows limited.rows;
+        }
+        break :rows msg.renderIncPtr().rowsArena(arena.allocator(), body, width) catch return null;
+    };
+
+    if (target_row >= rows.len) return null;
+    var col_cursor: u16 = ConversationLayout.left + rows[target_row].indent;
+    for (rows[target_row].spans) |span| {
+        const span_w: u16 = text_fit.measure(span.text);
+        if (hit.local_col < col_cursor +| span_w) {
+            if (span.link_url.len > 0) return std.hash.Wyhash.hash(0, span.link_url);
+            return null;
+        }
+        col_cursor +|= span_w;
     }
     return null;
 }
@@ -551,4 +681,93 @@ test "hitTestTranscript insets split-pane border and accounts for notice prefix"
     // col 8 -> 'e' (byte 1).
     const hit_e = hitTestTranscript(&app, 3, 8).?;
     try std.testing.expectEqual(@as(usize, 1), hit_e.byte_offset);
+}
+
+test "hoveredLinkHash resolves the OSC 8 link under the cursor" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    const body = "Read [docs](https://zay.org/docs) first.";
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    app.thread.transcript_view_width = 60;
+    app.thread.transcript_view_height = 20;
+    app.thread.transcript_list.scroll.top = 0;
+    app.thread.transcript_list.scroll.offset = 0;
+
+    // Rendered row 0 sits at screen row list_top_pad(1) + messageTop(1) = 2;
+    // "Read " is 5 cells from ConversationLayout.left, so the linked "docs"
+    // span starts at column left+5.
+    const link_hash = hoveredLinkHash(&app, 2, ConversationLayout.left + 6).?;
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, "https://zay.org/docs"), link_hash);
+
+    // Over the plain "Read " prefix (and the trailing " first.") nothing is hovered.
+    try std.testing.expectEqual(@as(?u64, null), hoveredLinkHash(&app, 2, ConversationLayout.left + 1));
+    try std.testing.expectEqual(@as(?u64, null), hoveredLinkHash(&app, 2, ConversationLayout.left + 30));
+}
+
+test "codeBlockAt finds the header row and indexes blocks" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    const body = "before\n\n```zig\nlet x = 1;\n```\nafter";
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    app.thread.transcript_view_width = 60;
+    app.thread.transcript_view_height = 20;
+    app.thread.transcript_list.scroll.top = 0;
+    app.thread.transcript_list.scroll.offset = 0;
+
+    // Locate the header row by rendering the exact rows drawMarkdown paints
+    // (same content width codeBlockAt resolves), so the test does not guess
+    // the markdown row layout.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const content_width = ConversationLayout.contentWidth(60, app.presentation.max_content_width);
+    const rows = app.thread.transcript.messages.items[0].renderIncPtr().rowsArena(arena.allocator(), body, @max(content_width, 1)) catch unreachable;
+    var header_md_row: usize = 0;
+    for (rows, 0..) |md_row, i| {
+        if (terminal_markdown.isCodeHeaderRow(md_row)) {
+            header_md_row = i;
+            break;
+        }
+    }
+    // Screen row = list_top_pad(1) + messageTop(1) + markdown row index.
+    const header_row: u16 = 2 + @as(u16, @intCast(header_md_row));
+    const hit = codeBlockAt(&app, header_row, ConversationLayout.left + 3).?;
+    try std.testing.expectEqual(@as(u32, 0), hit.message_index);
+    try std.testing.expectEqual(@as(u32, 0), hit.block_index);
+
+    // A plain text row is not a header.
+    try std.testing.expect(codeBlockAt(&app, 2, ConversationLayout.left) == null);
+}
+
+test "codeBlockChipAt only matches the chip column range" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    const body = "```\ncode\n```";
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    app.thread.transcript_view_width = 60;
+    app.thread.transcript_view_height = 20;
+    app.thread.transcript_list.scroll.top = 0;
+    app.thread.transcript_list.scroll.offset = 0;
+
+    const header_row: u16 = 1 + 1;
+    // On the header row but left of the chip: hover target, not a chip hit.
+    try std.testing.expect(codeBlockAt(&app, header_row, ConversationLayout.left + 2) != null);
+    try std.testing.expect(codeBlockChipAt(&app, header_row, ConversationLayout.left + 2) == null);
+    // The chip occupies the last 7 cells before the right margin (2 cols).
+    const chip_col: u16 = 60 - ConversationLayout.right - 1;
+    try std.testing.expect(codeBlockChipAt(&app, header_row, chip_col) != null);
 }

@@ -4455,6 +4455,40 @@ test "mouse click on new output pill jumps transcript to bottom" {
     try std.testing.expect(!app.getBlockNav());
 }
 
+test "mouse click on a status bar segment opens its picker" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // The bar recorded a model-segment rect on the input top border (issue #746).
+    app.frame_geometry.status_bar_hits = .{};
+    app.frame_geometry.status_bar_hits.rects[0] = .{
+        .target = .model,
+        .row = 3,
+        .col_start = 10,
+        .col_end = 20,
+    };
+    app.frame_geometry.status_bar_hits.count = 1;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var root: RootWidget = .{ .app = &app };
+    var ctx: vxfw.EventContext = .{ .io = io, .alloc = arena.allocator(), .cmds = .empty };
+
+    const mouse_click: vaxis.Mouse = .{
+        .row = 3,
+        .col = 12,
+        .type = .press,
+        .button = .left,
+        .mods = .{},
+    };
+    try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = mouse_click });
+    try std.testing.expectEqual(App.Mode.model_picker, app.getMode());
+}
+
 test "mouse click outside modal overlay dismisses overlay" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

@@ -92,6 +92,16 @@ pub fn buildOverlayWidget(
     };
 }
 
+/// The hovered overlay row (issue #739), or null when the pointer is not
+/// over a picker row. Overlay pickers render it as an underline highlight.
+fn hoverRowIndex(app: *const App) ?u32 {
+    const target = app.nav.hover_target orelse return null;
+    return switch (target) {
+        .overlay_row => |idx| idx,
+        .link, .code_block => null,
+    };
+}
+
 fn buildOverlayContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Error!overlay.OverlayContent {
     return switch (app.mode) {
         .command => .{ .command = try buildCommandContent(app, arena) },
@@ -101,6 +111,7 @@ fn buildOverlayContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Er
         .tree_picker => .{ .tree = .{
             .state = &app.pickers.tree,
             .list = &app.list_widgets.tree_list,
+            .hover_row = hoverRowIndex(app),
             .palette = &app.palette,
         } },
         .save_message => .{ .save_message = .{ .text = "" } },
@@ -130,9 +141,9 @@ fn buildOverlayContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Er
         },
         .mcp => .{ .mcp = try buildMcpContent(app, arena) },
         .plugins => .{ .plugins = try buildPluginsContent(app, arena) },
-        .search => .{ .search = .{ .state = &app.pickers.search, .palette = &app.palette } },
+        .search => .{ .search = .{ .state = &app.pickers.search, .hover_row = hoverRowIndex(app), .palette = &app.palette } },
         .theme_picker => .{ .theme = try buildThemeContent(app, arena) },
-        .link_picker => .{ .links = .{ .state = &app.pickers.links, .palette = &app.palette } },
+        .link_picker => .{ .links = .{ .state = &app.pickers.links, .hover_row = hoverRowIndex(app), .palette = &app.palette } },
         .normal, .diff_viewer => unreachable,
     };
 }
@@ -301,6 +312,7 @@ fn buildCommandContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Er
         .filter = filter,
         .selection = app.nav.command_selection,
         .scroll_top = app.nav.command_scroll.scroll_top,
+        .hover_row = hoverRowIndex(app),
         .highlight_enabled = app.cached_config.tui.fuzzy_highlight,
         .highlight_style = app.cached_config.tui.fuzzy_highlight_style,
         .palette = &app.palette,
@@ -314,6 +326,7 @@ fn buildSessionContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Er
         .list = &app.list_widgets.resume_list,
         .summaries = app.resume_summaries.items,
         .selection = app.nav.resume_selection,
+        .hover_row = hoverRowIndex(app),
         .folded_projects = app.resume_folded_projects.items,
         .filter = filter,
         .group_by = app.nav.resume_group_by,
@@ -333,6 +346,7 @@ fn buildProviderContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.E
     return .{
         .state = app.pickers.provider,
         .scroll_top = app.pickers.provider.scroll.scroll_top,
+        .hover_row = hoverRowIndex(app),
         .codex_signed_in = app.isCodexSignedIn(),
         .statuses = &app.provider_state.conn_status,
         .key_input = app.input_buffers.provider_key.items,
@@ -361,6 +375,7 @@ fn buildModelContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Erro
         .sources = picker_sources,
         .list = &app.list_widgets.model_list,
         .selection = app.pickers.models.model_selection,
+        .hover_row = hoverRowIndex(app),
         .column = app.pickers.models.model_column,
         .active_model = if (status) |value| value.model else null,
         .reasoning_options = tui.activeReasoningOptions(app),

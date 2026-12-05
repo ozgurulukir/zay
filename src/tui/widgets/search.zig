@@ -129,6 +129,8 @@ pub fn searchable(message: transcript_mod.Message) ?Searchable {
 pub const Content = struct {
     state: *const State,
     palette: *const tui_style.Palette = &tui_style.default_palette,
+    /// Hovered match index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
 
     pub fn widget(self: *Content) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw };
@@ -150,6 +152,7 @@ pub const Content = struct {
             .total_matches = @intCast(matches.len),
             .selection = self.state.selection,
             .scroll_top = self.state.scroll.scroll_top,
+            .hover_match = self.hover_row,
             // Empty query: hint at the workflow. Non-empty query with no hits:
             // the "No matching messages" row (same house pattern as the command
             // palette's "No matching commands").
@@ -170,7 +173,7 @@ const MatchRows = struct {
     matches: []const Match,
     palette: *const tui_style.Palette,
 
-    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
         const m = self.matches[match_idx];
         const p = self.palette;
         var label_buf: [64]u8 = undefined;
@@ -179,7 +182,15 @@ const MatchRows = struct {
         // uninitialized buffer.
         const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch
             std.fmt.bufPrint(&label_buf, "{d}  ", .{m.message_index}) catch "…";
-        try panel.commandLine(surface, screen_row, label, ctx, selected, p);
+        if (selected) {
+            try panel.commandLine(surface, screen_row, label, ctx, true, p);
+        } else {
+            // Unselected rows go through lineStyledAt so hover (issue #739)
+            // can underline the row without touching the selection fill.
+            var base = p.thinking_body;
+            if (hovered) base.ul_style = .single;
+            try panel.lineStyledAt(surface, screen_row, label, ctx, panel.panel_margin_x, base);
+        }
         if (m.snippet.len > 0 and surface.size.width > 24) {
             const desc_style = if (selected) p.selected_item else p.thinking_body;
             _ = panel.writeBorderTextEndingAt(surface, ctx, screen_row, surface.size.width -| 2, m.snippet, desc_style);

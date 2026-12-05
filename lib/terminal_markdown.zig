@@ -54,6 +54,19 @@ pub const Row = struct {
     spans: []Span,
 };
 
+/// Whether `row` is a fenced-code-block header rule (`╭─ lang ─…`): every
+/// span carries the `.code_border` style and the rule opens with `╭`
+/// (footers open with `╰`). Shared by the TUI copy-chip affordance (issue
+/// #737) for hover detection and block indexing.
+pub fn isCodeHeaderRow(row: Row) bool {
+    if (row.spans.len == 0) return false;
+    if (!std.mem.startsWith(u8, row.spans[0].text, "╭")) return false;
+    for (row.spans) |span| {
+        if (span.style != .code_border) return false;
+    }
+    return true;
+}
+
 pub const Rendered = struct {
     rows: []Row,
     spans: []Span,

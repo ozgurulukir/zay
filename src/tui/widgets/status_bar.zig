@@ -15,12 +15,17 @@ const tui_style = @import("../style.zig");
 
 const Palette = tui_style.Palette;
 
+/// What a click on a segment opens (issue #746). `none` segments are
+/// informational; the router dispatches the rest to their pickers.
+pub const StatusBarTarget = enum { none, model, lanes };
+
 /// A single status bar segment descriptor.
 pub const Segment = struct {
     text: []const u8,
     style: vaxis.Style,
     width: u16,
     gap_before: u16 = 1,
+    target: StatusBarTarget = .none,
 };
 
 /// Priority ranking for extensible status bar segments.
@@ -35,9 +40,13 @@ pub const SegmentPriority = enum(u8) {
 pub const BarSegment = struct {
     id: []const u8 = "",
     text: []const u8,
+    /// Compact fallback tried before the segment is dropped on narrow widths
+    /// (issue #746). Null segments drop as before.
+    compact_text: ?[]const u8 = null,
     style: vaxis.Style = .{},
     priority: SegmentPriority = .medium,
     gap_before: u16 = 1,
+    target: StatusBarTarget = .none,
 };
 
 /// The result of `layoutStatusBar` or `layoutSegments`: which segments survive
@@ -45,6 +54,38 @@ pub const BarSegment = struct {
 pub const Layout = struct {
     segments: []const Segment,
     total_width: u16,
+};
+
+/// One clickable segment rect, recorded at draw time (issue #746). `row` is
+/// the absolute screen row of the bar (the input top border); columns are in
+/// the same coordinate space the lanes chip uses.
+pub const SegmentRect = struct {
+    target: StatusBarTarget,
+    row: u16,
+    col_start: u16,
+    col_end: u16,
+
+    pub fn containsCol(self: SegmentRect, col: i16) bool {
+        if (col < 0) return false;
+        const c: u16 = @intCast(col);
+        return c >= self.col_start and c < self.col_end;
+    }
+};
+
+/// Click-target rectangles for one frame. The widget writes these through a
+/// pointer at draw time (the `blackhole_visible` write-back pattern): layout
+/// depends on per-frame segment text, so pre-draw geometry cannot know it.
+pub const StatusBarHits = struct {
+    pub const max_segments: usize = 8;
+    rects: [max_segments]SegmentRect = undefined,
+    count: usize = 0,
+
+    pub fn targetAt(self: *const StatusBarHits, row: u16, col: i16) ?StatusBarTarget {
+        for (self.rects[0..self.count]) |rect| {
+            if (rect.row == row and rect.containsCol(col)) return rect.target;
+        }
+        return null;
+    }
 };
 
 /// Generalized priority-based status bar segment layout.
@@ -58,35 +99,62 @@ pub fn layoutSegments(
         return .{ .segments = &.{}, .total_width = 0 };
     }
 
+    const Attempt = enum { full, compact };
+    const measure = struct {
+        fn needed(cands: []const BarSegment, ceiling: u8, attempt: Attempt) u16 {
+            var active_count: usize = 0;
+            var total: u16 = 0;
+            for (cands) |cand| {
+                if (@intFromEnum(cand.priority) > ceiling) continue;
+                const text = chooseText(cand, attempt);
+                if (text.len == 0) continue;
+                const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+                if (w == 0) continue;
+                const gap: u16 = if (active_count > 0) cand.gap_before else 0;
+                total +|= gap +| w;
+                active_count += 1;
+            }
+            return total;
+        }
+        fn chooseText(cand: BarSegment, attempt: Attempt) []const u8 {
+            return switch (attempt) {
+                .full => cand.text,
+                .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
+            };
+        }
+    };
+
     var priority_ceiling: u8 = @intFromEnum(SegmentPriority.low);
     while (true) {
-        var active_count: usize = 0;
-        var needed_width: u16 = 0;
-
-        for (candidates) |cand| {
-            if (cand.text.len == 0) continue;
-            if (@intFromEnum(cand.priority) > priority_ceiling) continue;
-            const w: u16 = @intCast(@min(text_fit.measure(cand.text), std.math.maxInt(u16)));
-            if (w == 0) continue;
-            const gap: u16 = if (active_count > 0) cand.gap_before else 0;
-            needed_width +|= gap +| w;
-            active_count += 1;
-        }
-
-        if (needed_width <= available_width) {
-            if (active_count == 0) return .{ .segments = &.{}, .total_width = 0 };
-            const segs = arena.alloc(Segment, active_count) catch return .{ .segments = &.{}, .total_width = 0 };
-            var idx: usize = 0;
-            for (candidates) |cand| {
-                if (cand.text.len == 0) continue;
-                if (@intFromEnum(cand.priority) > priority_ceiling) continue;
-                const w: u16 = @intCast(@min(text_fit.measure(cand.text), std.math.maxInt(u16)));
-                if (w == 0) continue;
-                const gap: u16 = if (idx > 0) cand.gap_before else 0;
-                segs[idx] = .{ .text = cand.text, .style = cand.style, .width = w, .gap_before = gap };
-                idx += 1;
+        // Compact fallback (issue #746): at each priority level, try the full
+        // forms first, then the compact forms, and only then drop the level.
+        var attempt: Attempt = .full;
+        while (true) {
+            const needed_width = measure.needed(candidates, priority_ceiling, attempt);
+            if (needed_width <= available_width) {
+                const active_count = countActive(candidates, priority_ceiling);
+                if (active_count == 0) return .{ .segments = &.{}, .total_width = 0 };
+                const segs = arena.alloc(Segment, active_count) catch return .{ .segments = &.{}, .total_width = 0 };
+                var idx: usize = 0;
+                var drawn_width: u16 = 0;
+                for (candidates) |cand| {
+                    if (@intFromEnum(cand.priority) > priority_ceiling) continue;
+                    const text = measure.chooseText(cand, attempt);
+                    if (text.len == 0) continue;
+                    const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+                    if (w == 0) continue;
+                    const gap: u16 = if (idx > 0) cand.gap_before else 0;
+                    segs[idx] = .{ .text = text, .style = cand.style, .width = w, .gap_before = gap, .target = cand.target };
+                    drawn_width +|= gap +| w;
+                    idx += 1;
+                }
+                return .{ .segments = segs, .total_width = drawn_width };
             }
-            return .{ .segments = segs, .total_width = needed_width };
+            if (attempt == .full) {
+                attempt = .compact;
+                continue;
+            }
+            break;
         }
 
         if (priority_ceiling > 0) {
@@ -105,6 +173,16 @@ pub fn layoutSegments(
             return .{ .segments = &.{}, .total_width = 0 };
         }
     }
+}
+
+fn countActive(candidates: []const BarSegment, ceiling: u8) usize {
+    var active_count: usize = 0;
+    for (candidates) |cand| {
+        if (@intFromEnum(cand.priority) > ceiling) continue;
+        if (cand.text.len == 0) continue;
+        active_count += 1;
+    }
+    return active_count;
 }
 
 /// Transparent 1x1 spacer widget: lets the border `─` show through the gap
@@ -244,6 +322,14 @@ pub const StatusBarWidget = struct {
     skill_inventory: []const []const u8 = &.{},
     /// Custom candidate segments overriding the default layout when non-empty.
     custom_segments: []const BarSegment = &.{},
+    /// Write-back target for click rectangles (issue #746). When set, `draw`
+    /// clears it and records one rect per laid-out segment with a non-`.none`
+    /// target — exact by construction, since only the draw path knows the
+    /// final per-frame layout.
+    hit_out: ?*StatusBarHits = null,
+    /// Absolute screen row of the bar (the input top border), used for the
+    /// recorded rects.
+    hit_row: u16 = 0,
     palette: *const tui_style.Palette = &tui_style.default_palette,
 
     pub fn widget(self: *StatusBarWidget) vxfw.Widget {
@@ -296,6 +382,28 @@ pub const StatusBarWidget = struct {
             };
         }
 
+        const origin_col = (max_width -| 2) -| layout.total_width;
+
+        // Record click rects at layout time (issue #746). Columns are bar-
+        // local; `hit_row` comes from the frame build (the input top border).
+        if (self.hit_out) |hits| {
+            hits.* = .{};
+            var col_cursor: u16 = origin_col;
+            for (layout.segments, 0..) |seg, i| {
+                if (i > 0) col_cursor +|= seg.gap_before;
+                if (seg.target != .none and hits.count < StatusBarHits.max_segments) {
+                    hits.rects[hits.count] = .{
+                        .target = seg.target,
+                        .row = self.hit_row,
+                        .col_start = col_cursor,
+                        .col_end = col_cursor +| seg.width,
+                    };
+                    hits.count += 1;
+                }
+                col_cursor +|= seg.width;
+            }
+        }
+
         const max_flex = layout.segments.len * 2;
         const flex_children = try ctx.arena.alloc(vxfw.FlexItem, max_flex);
         var child_count: usize = 0;
@@ -334,7 +442,6 @@ pub const StatusBarWidget = struct {
         var flex_row: vxfw.FlexRow = .{ .children = flex_children[0..child_count] };
         const flex_surface = try flex_row.widget().draw(ctx);
 
-        const origin_col = (max_width -| 2) -| layout.total_width;
         const child_buf = try ctx.arena.alloc(vxfw.SubSurface, 1);
         child_buf[0] = .{
             .origin = .{ .row = 0, .col = origin_col },
@@ -584,4 +691,68 @@ test "layoutSegments drops segments according to priority when constrained" {
     const trunc = layoutSegments(arena.allocator(), 6, &candidates);
     try std.testing.expectEqual(@as(usize, 1), trunc.segments.len);
     try std.testing.expectEqual(@as(u16, 6), trunc.segments[0].width);
+}
+
+test "layoutSegments falls back to compact text before dropping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const candidates = [_]BarSegment{
+        .{ .id = "model", .text = "gpt-5.3 · connected", .priority = .critical, .target = .model },
+        .{ .id = "lanes", .text = "3 lanes", .compact_text = "L3", .style = .{}, .priority = .high, .target = .lanes },
+    };
+
+    // Wide enough: full forms.
+    const wide = layoutSegments(arena.allocator(), 60, &candidates);
+    try std.testing.expectEqual(@as(usize, 2), wide.segments.len);
+    try std.testing.expectEqualStrings("3 lanes", wide.segments[1].text);
+    try std.testing.expectEqual(status_bar_target_lanes_sentinel, wide.segments[1].target);
+
+    // Narrow: the lanes segment survives in compact form instead of dropping.
+    const narrow = layoutSegments(arena.allocator(), 24, &candidates);
+    try std.testing.expectEqual(@as(usize, 2), narrow.segments.len);
+    try std.testing.expectEqualStrings("L3", narrow.segments[1].text);
+
+    // Too narrow even for compacts: the low-priority segment drops entirely.
+    const tiny = layoutSegments(arena.allocator(), 12, &candidates);
+    var has_lanes = false;
+    for (tiny.segments) |seg| {
+        if (seg.target == .lanes) has_lanes = true;
+    }
+    try std.testing.expect(!has_lanes);
+}
+
+const status_bar_target_lanes_sentinel: StatusBarTarget = .lanes;
+
+test "StatusBarWidget.draw records click rects for targeted segments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 80, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    var hits: StatusBarHits = .{};
+    var widget: StatusBarWidget = .{
+        .custom_segments = &.{
+            .{ .id = "model", .text = "model-x", .priority = .critical, .target = .model },
+            .{ .id = "meter", .text = "ctx 42%", .priority = .high },
+            .{ .id = "lanes", .text = "2 lanes", .priority = .high, .target = .lanes },
+        },
+        .hit_out = &hits,
+        .hit_row = 7,
+    };
+    _ = try widget.widget().draw(ctx);
+
+    try std.testing.expectEqual(@as(usize, 2), hits.count);
+    // Both rects sit on the recorded row; the model rect is left of lanes.
+    try std.testing.expectEqual(@as(u16, 7), hits.rects[0].row);
+    try std.testing.expectEqual(@as(u16, 7), hits.rects[1].row);
+    try std.testing.expect(hits.rects[0].col_end < hits.rects[1].col_start);
+    try std.testing.expectEqual(StatusBarTarget.model, hits.targetAt(7, @intCast(hits.rects[0].col_start)).?);
+    try std.testing.expectEqual(StatusBarTarget.lanes, hits.targetAt(7, @intCast(hits.rects[1].col_end - 1)).?);
+    // A different row hits nothing.
+    try std.testing.expect(hits.targetAt(6, @intCast(hits.rects[0].col_start)) == null);
 }

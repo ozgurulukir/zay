@@ -17,6 +17,8 @@ pub const Content = struct {
     list: *vxfw.ListView,
     summaries: []const session_mod.SessionSummary,
     selection: u32,
+    /// Hovered child index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
     folded_projects: []const []const u8,
     filter: []const u8,
     /// How sessions are grouped: flat (current project only), project
@@ -165,6 +167,7 @@ pub const Content = struct {
             .rows = rows,
             .widgets = widgets,
             .selection = self.selection,
+            .hover_index = self.hover_row,
             .highlight_enabled = self.highlight_enabled,
             .highlight_style = self.highlight_style,
             .palette = self.palette,
@@ -189,6 +192,8 @@ const RowBuilder = struct {
     rows: []Row,
     widgets: []vxfw.Widget,
     selection: u32,
+    /// Hovered child index (issue #739), from the router's hover state.
+    hover_index: ?u32 = null,
     highlight_enabled: bool,
     highlight_style: config_mod.FuzzyHighlightStyle,
     palette: *const tui_style.Palette = &tui_style.default_palette,
@@ -270,6 +275,7 @@ const RowBuilder = struct {
             .io = self.io,
             .kind = .{ .date_header = .{ .label = label, .count = @intCast(@min(count, std.math.maxInt(u32))) } },
             .selected = false,
+            .hovered = self.hover_index != null and self.hover_index.? == self.index,
             .palette = self.palette,
         };
         self.widgets[self.index] = self.rows[self.index].widget();
@@ -300,6 +306,7 @@ const RowBuilder = struct {
             .io = self.io,
             .kind = .{ .project = .{ .label = label, .session_count = @intCast(@min(group.len, std.math.maxInt(u32))), .folded = folded, .prefix = prefix } },
             .selected = self.index == self.selection,
+            .hovered = self.hover_index != null and self.hover_index.? == self.index,
             .palette = self.palette,
         };
         self.widgets[self.index] = self.rows[self.index].widget();
@@ -316,6 +323,7 @@ const RowBuilder = struct {
             .io = self.io,
             .kind = .{ .session = .{ .summary = summary, .prefix = prefix } },
             .selected = self.index == self.selection,
+            .hovered = self.hover_index != null and self.hover_index.? == self.index,
             .filter = self.filter,
             .highlight_enabled = self.highlight_enabled,
             .highlight_style = self.highlight_style,
@@ -346,6 +354,9 @@ const Row = struct {
     io: std.Io,
     kind: Kind,
     selected: bool,
+    /// Passive-motion hover (issue #739): underline only, never on the
+    /// selected row; header rows ignore it.
+    hovered: bool = false,
     filter: []const u8 = "",
     highlight_enabled: bool = true,
     highlight_style: config_mod.FuzzyHighlightStyle = .accent,
@@ -402,19 +413,20 @@ const Row = struct {
 
         const marker = "  ";
         const start_col = panel.panel_margin_x;
-        const marker_style = if (self.selected)
-            p.selected_item
-        else
-            p.thinking_body;
+        var marker_style = if (self.selected) p.selected_item else p.thinking_body;
+        if (self.hovered and !self.selected) marker_style.ul_style = .single;
         try panel.lineStyledAt(surface, 0, marker, ctx, start_col, marker_style);
 
         var col: u16 = start_col + @as(u16, @intCast(ctx.stringWidth(marker)));
-        const prefix_style = tui_style.onSelectionBg(p.thinking_body, self.selected, p);
+        var prefix_style = tui_style.onSelectionBg(p.thinking_body, self.selected, p);
+        if (self.hovered and !self.selected) prefix_style.ul_style = .single;
         try panel.lineStyledAt(surface, 0, project.prefix, ctx, col, prefix_style);
         col += @intCast(ctx.stringWidth(project.prefix));
 
         const name = project.label;
-        try panel.lineStyledAt(surface, 0, name, ctx, col, tui_style.onSelectionBg(p.markdown_code, self.selected, p));
+        var name_style = tui_style.onSelectionBg(p.markdown_code, self.selected, p);
+        if (self.hovered and !self.selected) name_style.ul_style = .single;
+        try panel.lineStyledAt(surface, 0, name, ctx, col, name_style);
         col += @intCast(ctx.stringWidth(name));
 
         const count = try std.fmt.allocPrint(ctx.arena, " ({d})", .{project.session_count});
@@ -444,6 +456,7 @@ const Row = struct {
             .text = title,
             .query = self.filter,
             .selected = self.selected,
+            .hover = self.hovered,
             .start_col = panel.panel_margin_x,
             .highlight_enabled = self.highlight_enabled,
             .highlight_style = self.highlight_style,

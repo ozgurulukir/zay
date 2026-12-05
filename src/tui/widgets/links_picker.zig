@@ -116,6 +116,8 @@ pub fn openUrlInPlatform(io: std.Io, url: []const u8) !void {
 pub const Content = struct {
     state: *const State,
     palette: *const tui_style.Palette = &tui_style.default_palette,
+    /// Hovered row index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
 
     pub fn widget(self: *Content) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw };
@@ -137,6 +139,7 @@ pub const Content = struct {
             .total_matches = @intCast(items.len),
             .selection = self.state.selection,
             .scroll_top = self.state.scroll.scroll_top,
+            .hover_match = self.hover_row,
             .list_height = if (height > 1) height - 1 else height,
             .empty_message = "  No links in this message · Esc closes",
         }, p);
@@ -160,13 +163,22 @@ const MatchRows = struct {
     items: []const LinkItem,
     palette: *const tui_style.Palette,
 
-    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
         const item = self.items[match_idx];
+        const p = self.palette;
         const row_text = if (std.mem.eql(u8, item.label, item.url))
             item.url
         else
             try std.fmt.allocPrint(ctx.arena, "{s}  →  {s}", .{ item.label, item.url });
-        try panel.commandLine(surface, screen_row, row_text, ctx, selected, self.palette);
+        if (selected) {
+            try panel.commandLine(surface, screen_row, row_text, ctx, true, p);
+            return;
+        }
+        // Unselected rows go through lineStyledAt so hover (issue #739) can
+        // underline the row without touching the selection fill.
+        var base = p.thinking_body;
+        if (hovered) base.ul_style = .single;
+        try panel.lineStyledAt(surface, screen_row, row_text, ctx, panel.panel_margin_x, base);
     }
 };
 

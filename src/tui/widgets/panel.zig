@@ -435,6 +435,10 @@ pub const ListRowOptions = struct {
     trailing_mark: ?[]const u8 = null,
     query: []const u8 = "",
     selected: bool = false,
+    /// The pointer rests on this row without any button held (issue #739).
+    /// Rendered as an underline on the unselected base style; ignored when
+    /// the row is selected so the cursor always wins.
+    hover: bool = false,
     base_style: ?vaxis.Style = null,
     start_col: u16 = 1,
     highlight_enabled: bool = true,
@@ -450,7 +454,8 @@ pub const ListRowOptions = struct {
 pub fn drawFuzzyListRow(surface: *vxfw.Surface, screen_row: u16, ctx: vxfw.DrawContext, options: ListRowOptions) !void {
     if (screen_row >= surface.size.height) return;
     const p = options.palette;
-    const base_style = options.base_style orelse (if (options.selected) p.selected_item else p.thinking_body);
+    var base_style = options.base_style orelse (if (options.selected) p.selected_item else p.thinking_body);
+    if (options.hover and !options.selected) base_style.ul_style = .single;
     if (options.selected) fillRow(surface, screen_row, p.selected);
 
     const prefix_width: u16 = @intCast(@min(ctx.stringWidth(options.prefix), std.math.maxInt(u16)));
@@ -513,6 +518,9 @@ pub const FlatPickerListOptions = struct {
     total_matches: u32,
     selection: u32,
     scroll_top: u32 = 0,
+    /// The hovered match index (issue #739), in the caller's ordered match
+    /// space. Null when the pointer is not over the list.
+    hover_match: ?u32 = null,
     /// Row budget for the list. Defaults to the full surface height; pickers
     /// that reserve a detail-footer row pass `height - 1`.
     list_height: ?u16 = null,
@@ -528,7 +536,8 @@ pub const FlatPickerListOptions = struct {
 /// transcript search) previously repeated. The caller owns match collection
 /// and ordering and supplies a `RowCtx` whose `drawRow` renders one match
 /// (`match_idx` indexes the caller's ordered match list) at `screen_row`;
-/// `selected` reports the cursor row. Returns the viewport so callers can
+/// `selected` and `hovered` report the cursor row and the pointer row.
+/// Returns the viewport so callers can
 /// align post-list chrome (e.g. a detail footer) with the same geometry, and
 /// so hit-testing can share the exact row math.
 pub fn drawFlatPickerList(
@@ -549,7 +558,8 @@ pub fn drawFlatPickerList(
     const viewport = ViewportWindow.computeWithScroll(options.selection, options.total_matches, height, options.scroll_top);
     var match_idx = viewport.start_index;
     while (match_idx < viewport.end_index) : (match_idx += 1) {
-        try row_ctx.drawRow(surface, ctx, match_idx, viewport.screenRow(match_idx), match_idx == options.selection);
+        const hovered = options.hover_match != null and options.hover_match.? == match_idx;
+        try row_ctx.drawRow(surface, ctx, match_idx, viewport.screenRow(match_idx), match_idx == options.selection, hovered);
     }
     if (options.show_scrollbar) drawViewportScrollbar(surface, viewport, options.total_matches, p);
     return viewport;
@@ -946,4 +956,65 @@ test "drawScrollbarAt clamps scroll exceeding max_s onto the track" {
         if (std.mem.eql(u8, cell.char.grapheme, "█")) saw_thumb = true;
     }
     try std.testing.expect(saw_thumb);
+}
+
+test "drawFlatPickerList marks the hovered match for the row renderer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 5 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    var surface = try testSurface(arena.allocator(), 40, 5);
+
+    const Recorder = struct {
+        calls: usize = 0,
+        hovered_at: ?u32 = null,
+    };
+    var rec: Recorder = .{};
+    const Rows = struct {
+        rec: *Recorder,
+
+        pub fn drawRow(self: *const @This(), row_surface: *vxfw.Surface, row_ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
+            _ = row_surface;
+            _ = row_ctx;
+            _ = screen_row;
+            _ = selected;
+            self.rec.calls += 1;
+            if (hovered) self.rec.hovered_at = match_idx;
+        }
+    };
+    const rows = Rows{ .rec = &rec };
+    _ = try drawFlatPickerList(Rows, &rows, &surface, ctx, .{
+        .total_matches = 3,
+        .selection = 0,
+        .hover_match = 1,
+        .empty_message = "  none",
+    }, &tui_style.default_palette);
+
+    try std.testing.expectEqual(@as(usize, 3), rec.calls);
+    try std.testing.expectEqual(@as(?u32, 1), rec.hovered_at);
+}
+
+test "drawFuzzyListRow underlines only the hovered unselected row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 20, .height = 2 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    var surface = try testSurface(arena.allocator(), 20, 2);
+    try drawFuzzyListRow(&surface, 0, ctx, .{ .text = "abc", .hover = true });
+    // Rows start at start_col=1 (col 0 is the row gutter).
+    try std.testing.expectEqual(vaxis.Style.Underline.single, surface.readCell(1, 0).style.ul_style);
+
+    // The selected row keeps the selection fill; hover is ignored so the
+    // cursor always wins.
+    var surface2 = try testSurface(arena.allocator(), 20, 2);
+    try drawFuzzyListRow(&surface2, 0, ctx, .{ .text = "abc", .selected = true, .hover = true });
+    try std.testing.expect(vaxis.Style.Underline.off == surface2.readCell(1, 0).style.ul_style);
 }

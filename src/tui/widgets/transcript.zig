@@ -43,11 +43,22 @@ pub const TranscriptProps = struct {
     /// Computed at the construction site (INV-WIDGET-1 scalar).
     splash_suppressed: bool = false,
     search_query: ?[]const u8 = null,
+    /// Hovered OSC 8 link hash (issue #739), 0 for none. Forwarded to each
+    /// MessageWidget so the hovered link draws underlined.
+    hover_link_hash: u64 = 0,
+    /// Hovered code-fence header (issue #737): the chip shows on that block.
+    hover_code_block: ?HoveredCodeBlock = null,
     active_search_hit: ?SearchHit = null,
     now_ms: i64 = 0,
     body_selection: ?transcript_mod.BodySelection = null,
     palette: *const tui_style.Palette = &tui_style.default_palette,
     presentation: tui_metrics.PresentationConfig = .{},
+};
+
+/// Which message's which code block the pointer rests on (issue #737).
+pub const HoveredCodeBlock = struct {
+    message_index: u32,
+    block_index: u32,
 };
 
 pub const TranscriptWidget = struct {
@@ -65,6 +76,8 @@ pub const TranscriptWidget = struct {
     /// Computed at the construction site (INV-WIDGET-1 scalar).
     splash_suppressed: bool = false,
     search_query: ?[]const u8 = null,
+    hover_link_hash: u64 = 0,
+    hover_code_block: ?HoveredCodeBlock = null,
     active_search_hit: ?SearchHit = null,
     now_ms: i64 = 0,
     body_selection: ?transcript_mod.BodySelection = null,
@@ -82,6 +95,8 @@ pub const TranscriptWidget = struct {
             .blackhole_frame = props.blackhole_frame,
             .splash_suppressed = props.splash_suppressed,
             .search_query = props.search_query,
+            .hover_link_hash = props.hover_link_hash,
+            .hover_code_block = props.hover_code_block,
             .active_search_hit = props.active_search_hit,
             .now_ms = props.now_ms,
             .body_selection = props.body_selection,
@@ -118,6 +133,8 @@ pub const TranscriptWidget = struct {
             .splash_viewport_height = splash_viewport_height,
             .splash_suppressed = self.splash_suppressed,
             .search_query = self.search_query,
+            .hover_link_hash = self.hover_link_hash,
+            .hover_code_block = self.hover_code_block,
             .active_search_hit = self.active_search_hit,
             .now_ms = self.now_ms,
             .body_selection = self.body_selection,
@@ -241,6 +258,8 @@ pub const MessageListBuilder = struct {
     splash_viewport_height: u16 = 0,
     splash_suppressed: bool = false,
     search_query: ?[]const u8 = null,
+    hover_link_hash: u64 = 0,
+    hover_code_block: ?HoveredCodeBlock = null,
     active_search_hit: ?SearchHit = null,
     now_ms: i64 = 0,
     body_selection: ?transcript_mod.BodySelection = null,
@@ -262,6 +281,8 @@ pub const MessageListBuilder = struct {
             .splash_viewport_height = self.splash_viewport_height,
             .splash_suppressed = self.splash_suppressed,
             .search_query = self.search_query,
+            .hover_link_hash = self.hover_link_hash,
+            .hover_code_block = if (self.hover_code_block) |cb| (if (cb.message_index == idx) cb.block_index else null) else null,
             .active_search_range = active_range: {
                 const hit = self.active_search_hit orelse break :active_range null;
                 if (hit.message_index != idx) break :active_range null;
