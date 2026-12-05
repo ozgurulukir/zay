@@ -508,6 +508,53 @@ fn matchStyle(base: vaxis.Style, style: config_mod.FuzzyHighlightStyle, p: *cons
     };
 }
 
+/// Options for `drawFlatPickerList`.
+pub const FlatPickerListOptions = struct {
+    total_matches: u32,
+    selection: u32,
+    scroll_top: u32 = 0,
+    /// Row budget for the list. Defaults to the full surface height; pickers
+    /// that reserve a detail-footer row pass `height - 1`.
+    list_height: ?u16 = null,
+    empty_message: []const u8,
+    /// Style for the empty-state line. Defaults to `p.muted`.
+    empty_style: ?vaxis.Style = null,
+    show_scrollbar: bool = true,
+};
+
+/// Shared flat-picker list skeleton (issue #742): the empty-state line,
+/// `ViewportWindow` computation, per-match row loop, and scrollbar that the
+/// flat text-filtered pickers (command palette, theme, links, provider,
+/// transcript search) previously repeated. The caller owns match collection
+/// and ordering and supplies a `RowCtx` whose `drawRow` renders one match
+/// (`match_idx` indexes the caller's ordered match list) at `screen_row`;
+/// `selected` reports the cursor row. Returns the viewport so callers can
+/// align post-list chrome (e.g. a detail footer) with the same geometry, and
+/// so hit-testing can share the exact row math.
+pub fn drawFlatPickerList(
+    comptime RowCtx: type,
+    row_ctx: *const RowCtx,
+    surface: *vxfw.Surface,
+    ctx: vxfw.DrawContext,
+    options: FlatPickerListOptions,
+    p: *const tui_style.Palette,
+) !ViewportWindow {
+    const zero = ViewportWindow{ .scroll_top = 0, .start_index = 0, .end_index = 0, .visible_height = 0 };
+    const height = options.list_height orelse surface.size.height;
+    if (surface.size.height == 0 or height == 0) return zero;
+    if (options.total_matches == 0) {
+        try lineStyledAt(surface, 0, options.empty_message, ctx, 1, options.empty_style orelse p.muted);
+        return zero;
+    }
+    const viewport = ViewportWindow.computeWithScroll(options.selection, options.total_matches, height, options.scroll_top);
+    var match_idx = viewport.start_index;
+    while (match_idx < viewport.end_index) : (match_idx += 1) {
+        try row_ctx.drawRow(surface, ctx, match_idx, viewport.screenRow(match_idx), match_idx == options.selection);
+    }
+    if (options.show_scrollbar) drawViewportScrollbar(surface, viewport, options.total_matches, p);
+    return viewport;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 //

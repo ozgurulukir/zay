@@ -131,25 +131,16 @@ pub const Content = struct {
         if (width == 0 or height == 0) return surface;
 
         const items = self.state.items.items;
-        if (items.len == 0) {
-            panel.lineStyledAt(&surface, 0, "  No links in this message · Esc closes", ctx, 1, p.muted) catch {};
-            return surface;
-        }
+        const rows = MatchRows{ .items = items, .palette = p };
+        // The last row is reserved for the detail footer.
+        _ = try panel.drawFlatPickerList(MatchRows, &rows, &surface, ctx, .{
+            .total_matches = @intCast(items.len),
+            .selection = self.state.selection,
+            .scroll_top = self.state.scroll.scroll_top,
+            .list_height = if (height > 1) height - 1 else height,
+            .empty_message = "  No links in this message · Esc closes",
+        }, p);
 
-        const list_height = if (height > 1) height - 1 else height;
-        const viewport = panel.ViewportWindow.computeWithScroll(self.state.selection, @intCast(items.len), list_height, self.state.scroll.scroll_top);
-        var idx = viewport.start_index;
-        while (idx < viewport.end_index) : (idx += 1) {
-            const item = items[idx];
-            const selected = idx == self.state.selection;
-            const screen_row = viewport.screenRow(idx);
-            const row_text = if (std.mem.eql(u8, item.label, item.url))
-                item.url
-            else
-                try std.fmt.allocPrint(ctx.arena, "{s}  →  {s}", .{ item.label, item.url });
-            try panel.commandLine(&surface, screen_row, row_text, ctx, selected, p);
-        }
-        panel.drawViewportScrollbar(&surface, viewport, @intCast(items.len), p);
         if (height > 1) {
             if (self.state.selectedUrl()) |url| {
                 if (text_fit.measure(url) > width -| 4) {
@@ -160,6 +151,22 @@ pub const Content = struct {
             }
         }
         return surface;
+    }
+};
+
+/// Row renderer handed to `panel.drawFlatPickerList`: one `label  →  url`
+/// row per link (URL alone when the label duplicates it).
+const MatchRows = struct {
+    items: []const LinkItem,
+    palette: *const tui_style.Palette,
+
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+        const item = self.items[match_idx];
+        const row_text = if (std.mem.eql(u8, item.label, item.url))
+            item.url
+        else
+            try std.fmt.allocPrint(ctx.arena, "{s}  →  {s}", .{ item.label, item.url });
+        try panel.commandLine(surface, screen_row, row_text, ctx, selected, self.palette);
     }
 };
 
