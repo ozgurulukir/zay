@@ -431,6 +431,12 @@ pub fn handleDiffBrowseKey(root: *RootWidget, ctx: *vxfw.EventContext, key: vaxi
         ctx.consumeAndRedraw();
         return;
     }
+    // `v` cycles the body layout: auto → unified → side_by_side → auto (#744).
+    if (key.matches('v', .{})) {
+        app.diff.view = app.diff.view.next();
+        ctx.consumeAndRedraw();
+        return;
+    }
     if (key.matches('h', .{}) or key.matches(vaxis.Key.left, .{})) {
         app.diff.scrollLeft(8);
         ctx.consumeAndRedraw();
@@ -567,6 +573,44 @@ test "installDiffCounts installs changed counts and reports no-op repeats" {
     try std.testing.expect(!installDiffCounts(&app, .{ .additions = 12, .deletions = 3 }));
     // Only one half changing still reports a change.
     try std.testing.expect(installDiffCounts(&app, .{ .additions = 12, .deletions = 4 }));
+}
+
+test "handleDiffBrowseKey cycles the view with v; the comment editor ignores it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    enterDiffMode(&app);
+    // The browse router swallows everything except exit keys while the diff is
+    // empty, so give it one row before exercising the toggle.
+    try app.diff.lines.append(gpa, .{ .kind = .context, .text = "x" });
+
+    var root: RootWidget = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = io, .alloc = arena.allocator(), .cmds = .empty };
+    const v_key: vaxis.Key = .{ .codepoint = 'v' };
+
+    // auto → unified → side_by_side → auto, each press consuming + redrawing.
+    try handleDiffBrowseKey(&root, &ctx, v_key);
+    try std.testing.expectEqual(diff_viewer.DiffView.unified, app.diff.view);
+    try std.testing.expect(ctx.consume_event);
+
+    try handleDiffBrowseKey(&root, &ctx, v_key);
+    try std.testing.expectEqual(diff_viewer.DiffView.side_by_side, app.diff.view);
+
+    try handleDiffBrowseKey(&root, &ctx, v_key);
+    try std.testing.expectEqual(diff_viewer.DiffView.auto, app.diff.view);
+
+    // While the comment editor is active its router owns the keys: `v` types
+    // into the draft instead of cycling the view.
+    _ = app.diff.beginComment();
+    try handleDiffViewerEvent(&root, &ctx, v_key);
+    try std.testing.expectEqual(diff_viewer.DiffView.auto, app.diff.view);
 }
 
 test "runDiffRefresh reports .failed when the working directory is missing" {
