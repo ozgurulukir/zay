@@ -143,39 +143,47 @@ pub const Content = struct {
         if (width == 0 or height == 0) return surface;
 
         const matches = self.state.matches.items;
-        if (matches.len == 0) {
+        const rows = MatchRows{ .matches = matches, .palette = p };
+        // Viewport math lives in the shared skeleton: only the visible rows are
+        // drawn, so a pathological match count can never blow up the overlay.
+        _ = try panel.drawFlatPickerList(MatchRows, &rows, &surface, ctx, .{
+            .total_matches = @intCast(matches.len),
+            .selection = self.state.selection,
+            .scroll_top = self.state.scroll.scroll_top,
             // Empty query: hint at the workflow. Non-empty query with no hits:
             // the "No matching messages" row (same house pattern as the command
             // palette's "No matching commands").
-            const hint = if (self.state.filter_empty)
+            .empty_message = if (self.state.filter_empty)
                 "  Type to search this transcript · Enter jumps · Esc closes"
             else
-                "  No matching messages";
-            panel.lineStyledAt(&surface, 0, hint, ctx, 1, p.thinking_body) catch {};
-            return surface;
-        }
-
-        // Viewport math: only the visible rows are drawn, so a pathological
-        // match count can never blow up the overlay.
-        const viewport = panel.ViewportWindow.computeWithScroll(self.state.selection, @intCast(matches.len), height, self.state.scroll.scroll_top);
-        var match_idx = viewport.start_index;
-        while (match_idx < viewport.end_index) : (match_idx += 1) {
-            const m = matches[match_idx];
-            const selected = match_idx == self.state.selection;
-            const screen_row = viewport.screenRow(match_idx);
-            var label_buf: [64]u8 = undefined;
-            // A pathologically long role overflows the fixed buffer; keep the
-            // index and drop the role rather than panicking or rendering an
-            // uninitialized buffer.
-            const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch
-                std.fmt.bufPrint(&label_buf, "{d}  ", .{m.message_index}) catch "…";
-            try panel.commandLine(&surface, screen_row, label, ctx, selected, p);
-            if (m.snippet.len > 0 and width > 24) {
-                const desc_style = if (selected) p.selected_item else p.thinking_body;
-                _ = panel.writeBorderTextEndingAt(&surface, ctx, screen_row, width -| 2, m.snippet, desc_style);
-            }
-        }
+                "  No matching messages",
+            .empty_style = p.thinking_body,
+            .show_scrollbar = false,
+        }, p);
         return surface;
+    }
+};
+
+/// Row renderer handed to `panel.drawFlatPickerList`: `"<index> <role>"` label
+/// plus the owned snippet on wide surfaces.
+const MatchRows = struct {
+    matches: []const Match,
+    palette: *const tui_style.Palette,
+
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+        const m = self.matches[match_idx];
+        const p = self.palette;
+        var label_buf: [64]u8 = undefined;
+        // A pathologically long role overflows the fixed buffer; keep the
+        // index and drop the role rather than panicking or rendering an
+        // uninitialized buffer.
+        const label = std.fmt.bufPrint(&label_buf, "{d} {s}  ", .{ m.message_index, m.role }) catch
+            std.fmt.bufPrint(&label_buf, "{d}  ", .{m.message_index}) catch "…";
+        try panel.commandLine(surface, screen_row, label, ctx, selected, p);
+        if (m.snippet.len > 0 and surface.size.width > 24) {
+            const desc_style = if (selected) p.selected_item else p.thinking_body;
+            _ = panel.writeBorderTextEndingAt(surface, ctx, screen_row, surface.size.width -| 2, m.snippet, desc_style);
+        }
     }
 };
 

@@ -257,31 +257,15 @@ pub const Content = struct {
 
     fn drawList(self: *const Content, surface: *vxfw.Surface, ctx: vxfw.DrawContext) !void {
         const p = self.palette;
-        const total_matches = countMatching(self.state.entries, self.filter);
-        if (total_matches == 0) {
-            try panel.lineStyledAt(surface, 0, "  No matching providers", ctx, 1, p.thinking_body);
-            return;
-        }
-
-        const viewport = panel.ViewportWindow.computeWithScroll(self.state.selection, total_matches, surface.size.height, self.scroll_top);
-        if (viewport.visible_height == 0) return;
-
-        var match_idx: u32 = viewport.start_index;
-        while (match_idx < viewport.end_index) : (match_idx += 1) {
-            const screen_row = viewport.screenRow(match_idx);
-            const match = getMatchAt(self.state.entries, self.filter, match_idx) orelse continue;
-            const row_selected = self.state.selection == match_idx;
-            const provider_focused = row_selected and self.state.column == .provider;
-
-            switch (match) {
-                .codex => {
-                    try self.drawCodex(surface, ctx, screen_row, row_selected, provider_focused);
-                },
-                .entry => |entry| {
-                    try self.drawEntry(surface, ctx, screen_row, entry, row_selected, provider_focused);
-                },
-            }
-        }
+        const rows = MatchRows{ .content = self };
+        _ = try panel.drawFlatPickerList(MatchRows, &rows, surface, ctx, .{
+            .total_matches = countMatching(self.state.entries, self.filter),
+            .selection = self.state.selection,
+            .scroll_top = self.scroll_top,
+            .empty_message = "  No matching providers",
+            .empty_style = p.thinking_body,
+            .show_scrollbar = false,
+        }, p);
     }
 
     fn drawEntry(
@@ -434,6 +418,22 @@ pub const Content = struct {
             else
                 "Press Enter to submit and connect (Esc to cancel)";
             try panel.lineStyledAt(surface, hint_row, hint, ctx, start_col, p.thinking_body);
+        }
+    }
+};
+
+/// Row renderer handed to `panel.drawFlatPickerList`: resolves a match index
+/// through `getMatchAt` and delegates to the codex/entry row painters.
+const MatchRows = struct {
+    content: *const Content,
+
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+        const content = self.content;
+        const match = getMatchAt(content.state.entries, content.filter, match_idx) orelse return;
+        const provider_focused = selected and content.state.column == .provider;
+        switch (match) {
+            .codex => try content.drawCodex(surface, ctx, screen_row, selected, provider_focused),
+            .entry => |entry| try content.drawEntry(surface, ctx, screen_row, entry, selected, provider_focused),
         }
     }
 };
