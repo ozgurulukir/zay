@@ -49,6 +49,9 @@ const StatusBarWidget = status_bar.StatusBarWidget;
 pub const HintInputs = struct {
     pending_quit: bool = false,
     mode: app_state.Mode,
+    /// The @-mention popup is open: Tab and Enter both accept the selected
+    /// completion, so the hint advertises them instead of the prompt tips.
+    at_search_active: bool = false,
     session_action: app_state.NavState.SessionAction = .browsing,
     provider_stage: provider_picker.Stage = .list,
     lanes_purpose: app_state.NavState.LanesPurpose = .manage,
@@ -59,6 +62,7 @@ pub const HintInputs = struct {
 /// file pins every mode without an App.
 pub fn hintText(hint: HintInputs) []const u8 {
     if (hint.pending_quit) return "Press Ctrl+C or Ctrl+D again to exit";
+    if (hint.at_search_active) return "[TAB]/[ENTER] Accept" ++ symbols.separator_dot_padded ++ "[ESC] Dismiss";
     return switch (hint.mode) {
         .command => "↑↓ Navigate" ++ symbols.separator_dot_padded ++ "[ENTER] Execute" ++ symbols.separator_dot_padded ++ "[ESC] Cancel",
         .session_picker => switch (hint.session_action) {
@@ -116,6 +120,13 @@ test "hintText pins every mode's text" {
     try std.testing.expectEqualStrings("↑↓ Navigate" ++ dot ++ "[ESC] Close", hintText(.{ .mode = .plugins }));
     try std.testing.expectEqualStrings("↑↓ Navigate" ++ dot ++ "[ENTER] Jump to message" ++ dot ++ "[ESC] Cancel", hintText(.{ .mode = .search }));
     try std.testing.expectEqualStrings("Type prompt, @file, $skill or / for menu" ++ dot ++ "Ctrl+K Menu" ++ dot ++ "Ctrl+O Background" ++ dot ++ "Shift+Tab Lanes" ++ dot ++ "Ctrl+F Search", hintText(.{ .mode = .normal }));
+
+    // Context override: while the @-search popup is open, Tab and Enter both
+    // accept the selected completion, so the hint advertises them instead of
+    // the plain prompt tips.
+    try std.testing.expectEqualStrings("[TAB]/[ENTER] Accept" ++ dot ++ "[ESC] Dismiss", hintText(.{ .mode = .normal, .at_search_active = true }));
+    // The pending-quit prompt still wins over the popup context.
+    try std.testing.expectEqualStrings("Press Ctrl+C or Ctrl+D again to exit", hintText(.{ .pending_quit = true, .mode = .normal, .at_search_active = true }));
 }
 
 pub fn writeDiffCounts(surface: *vxfw.Surface, ctx: vxfw.DrawContext, counts: DiffCounts, p: *const tui_style.Palette) void {
@@ -142,6 +153,12 @@ fn writeAscii(surface: *vxfw.Surface, text: []const u8, style: vaxis.Style, col_
     }
 }
 
+/// The dim inline completion preview (#749): the exact remainder Tab would
+/// append after the cursor when accepted — never the full candidate. The
+/// slice is owned by the frame (the arena-built at-search token, or the
+/// static command table for the command menu).
+pub const CompletionPreview = struct { suffix: []const u8 };
+
 /// Per-frame view model for `InputWidget` (INV-WIDGET-1): render-ready facts
 /// computed by the frame build (`root_layout.buildInputProps`), so the widget
 /// is a pure function of its props and never references the App. Strings are
@@ -158,6 +175,10 @@ pub const InputProps = struct {
     /// Queued (steer) messages and the selected index.
     queued: []const thread_mod.Thread.QueuedMessage = &.{},
     queued_selection: usize = 0,
+    /// Non-null renders the dim completion remainder right after the cursor
+    /// (#749). Draw-only: it is not part of `input_text`, so the wrap, scroll,
+    /// and cursor math never see it.
+    completion_preview: ?CompletionPreview = null,
     /// Prompt glyph: `>` in normal mode, blank otherwise.
     prompt_text: []const u8 = ">",
     hint_text: []const u8 = "",
@@ -222,10 +243,45 @@ pub const CommandInputText = struct {
             .width = width,
         });
 
+        // The completion preview paints after the real text so it can never
+        // influence the wrap, scroll, or cursor math above (draw-only, #749).
+        if (self.props.completion_preview) |preview| {
+            const dim_style: vaxis.Style = .{ .fg = self.props.palette.thinking_body.fg, .dim = true };
+            drawCompletionPreview(&surface, ctx, preview.suffix, cursor_pos, first_visible, height, dim_style);
+        }
+
         surface.cursor = .{ .row = cursor_pos.row -| first_visible, .col = cursor_pos.col };
         return surface;
     }
 };
+
+/// Paint the completion remainder immediately after the cursor on the
+/// cursor's row, dimmed, clipped to the row's remaining width. Mirrors
+/// `drawRunWrapped`'s cell math so wide graphemes clip the same way the
+/// wrapped text does.
+fn drawCompletionPreview(
+    surface: *vxfw.Surface,
+    ctx: vxfw.DrawContext,
+    suffix: []const u8,
+    cursor: WrappedTextPosition,
+    first_visible: u16,
+    height: u16,
+    style: vaxis.Style,
+) void {
+    const row = cursor.row -| first_visible;
+    if (row >= height) return;
+    if (cursor.col >= surface.size.width) return;
+    var col = cursor.col;
+    var iter = ctx.graphemeIterator(suffix);
+    while (iter.next()) |grapheme| {
+        const bytes = grapheme.bytes(suffix);
+        const cell_width: u16 = @intCast(@min(ctx.stringWidth(bytes), std.math.maxInt(u16)));
+        if (cell_width == 0) continue;
+        if (col +| cell_width > surface.size.width) break;
+        surface.writeCell(col, row, .{ .char = .{ .grapheme = bytes, .width = @intCast(cell_width) }, .style = style });
+        col += cell_width;
+    }
+}
 
 pub const InputWidget = struct {
     props: InputProps,
@@ -884,4 +940,128 @@ test "wrappedTextRows saturates instead of panicking on huge pastes" {
         .cell_size = .{ .width = 10, .height = 20 },
     };
     try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), wrappedTextRows(ctx, text, 10));
+}
+
+// ── #749: dim inline completion preview ──────────────────────────────
+
+/// Row-offset variant of `expectGraphemesEqual` over a raw cell slice, so
+/// assertions can start at the preview's first column.
+fn expectBufferGraphemesEqual(want: []const []const u8, cells: []const vaxis.Cell) !void {
+    for (want, 0..) |grapheme, col| {
+        try std.testing.expectEqualStrings(grapheme, cells[col].char.grapheme);
+        try std.testing.expectEqual(@as(u8, 1), cells[col].char.width);
+    }
+}
+
+fn previewDrawContext(arena: std.mem.Allocator, width: u16, height: u16) vxfw.DrawContext {
+    return .{
+        .arena = arena,
+        .min = .{ .width = width, .height = height },
+        .max = .{ .width = width, .height = height },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+}
+
+test "completion preview renders dim after the cursor without shifting it" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var text_field: vxfw.TextField = .init(gpa);
+    defer text_field.deinit();
+    try text_field.insertSliceAtCursor("hello");
+
+    var base_props: InputProps = .{ .input_field = &text_field, .input_text = "hello", .input_cursor = 5 };
+    var preview_props: InputProps = .{
+        .input_field = &text_field,
+        .input_text = "hello",
+        .input_cursor = 5,
+        .completion_preview = .{ .suffix = "world" },
+    };
+    var base: CommandInputText = .{ .props = &base_props };
+    var with_preview: CommandInputText = .{ .props = &preview_props };
+
+    const ctx = previewDrawContext(arena.allocator(), 12, 1);
+    const plain = try base.widget().draw(ctx);
+    const previewed = try with_preview.widget().draw(ctx);
+
+    // Draw-only: the preview never shifts the cursor or the drawn text.
+    try std.testing.expectEqual(plain.cursor, previewed.cursor);
+    try std.testing.expectEqual(@as(vxfw.CursorState, .{ .row = 0, .col = 5 }), previewed.cursor);
+    for (0..5) |col| {
+        const index: usize = @intCast(col);
+        try std.testing.expectEqualStrings(plain.buffer[index].char.grapheme, previewed.buffer[index].char.grapheme);
+        try std.testing.expectEqual(plain.buffer[index].style, previewed.buffer[index].style);
+        try std.testing.expect(!previewed.buffer[index].style.dim);
+    }
+
+    // The suffix occupies exactly the cells after the cursor, dimmed. `.dim`
+    // is an attribute, not a color, so the preview survives NO_COLOR.
+    try expectBufferGraphemesEqual(&.{ "w", "o", "r", "l", "d" }, previewed.buffer[5..10]);
+    for (5..10) |col| {
+        try std.testing.expect(previewed.buffer[col].style.dim);
+    }
+    // Cells past the suffix stay blank.
+    for (10..12) |col| {
+        try std.testing.expectEqualStrings(" ", previewed.buffer[col].char.grapheme);
+    }
+}
+
+test "completion preview clips to the row's remaining width" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var text_field: vxfw.TextField = .init(gpa);
+    defer text_field.deinit();
+    try text_field.insertSliceAtCursor("hi");
+
+    var props: InputProps = .{
+        .input_field = &text_field,
+        .input_text = "hi",
+        .input_cursor = 2,
+        // 9 cells after a cursor at col 2 on a 10-wide surface: only the
+        // first 8 fit; the tail clips.
+        .completion_preview = .{ .suffix = "abcdefghi" },
+    };
+    var command_input: CommandInputText = .{ .props = &props };
+
+    const ctx = previewDrawContext(arena.allocator(), 10, 1);
+    const surface = try command_input.widget().draw(ctx);
+
+    try expectBufferGraphemesEqual(&.{ "a", "b", "c", "d", "e", "f", "g", "h" }, surface.buffer[2..10]);
+    try std.testing.expectEqual(@as(vxfw.CursorState, .{ .row = 0, .col = 2 }), surface.cursor);
+}
+
+test "completion preview follows the cursor onto its wrapped row" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var text_field: vxfw.TextField = .init(gpa);
+    defer text_field.deinit();
+    try text_field.insertSliceAtCursor("ab\ncd");
+
+    var props: InputProps = .{
+        .input_field = &text_field,
+        .input_text = "ab\ncd",
+        .input_cursor = 5,
+        .completion_preview = .{ .suffix = "EF" },
+    };
+    var command_input: CommandInputText = .{ .props = &props };
+
+    // Two visible rows: the cursor sits on row 1 (col 2) and the preview
+    // renders there, not on row 0.
+    const ctx = previewDrawContext(arena.allocator(), 10, 2);
+    const surface = try command_input.widget().draw(ctx);
+
+    try std.testing.expectEqual(@as(vxfw.CursorState, .{ .row = 1, .col = 2 }), surface.cursor);
+    const row1: usize = 1 * 10;
+    try std.testing.expectEqualStrings("E", surface.buffer[row1 + 2].char.grapheme);
+    try std.testing.expectEqualStrings("F", surface.buffer[row1 + 3].char.grapheme);
+    try std.testing.expect(surface.buffer[row1 + 2].style.dim);
+    // Row 0 keeps its own text without preview bleed.
+    try std.testing.expectEqualStrings("a", surface.buffer[0].char.grapheme);
+    try std.testing.expectEqualStrings("b", surface.buffer[1].char.grapheme);
+    try std.testing.expect(!surface.buffer[2].style.dim);
 }

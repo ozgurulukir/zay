@@ -645,24 +645,76 @@ pub fn shouldOpenCommandMenuForSlash(app: *const App, key: vaxis.Key) bool {
 const command_panel = @import("widgets/command_panel.zig");
 const panel = @import("widgets/panel.zig");
 
-pub fn resolveCommand(app: *App, filter: []const u8) ?Command {
-    var visible_entries: [commands.len]command_panel.Entry = undefined;
-    var visible_cmds: [commands.len]Command = undefined;
+/// The visible (lane-gated) commands, in table order. Shared by every
+/// resolver so the drawn list, Enter resolution, and the completion preview
+/// can never disagree about what is reachable.
+fn collectVisibleCommands(app: *const App, out: *[commands.len]CommandEntry) usize {
     var count: usize = 0;
-
     for (commands) |entry| {
         if (!tui.commandVisible(app, entry)) continue;
-        visible_entries[count] = .{
-            .name = entry.name,
-            .description = entry.description,
-            .category = entry.category,
-        };
-        visible_cmds[count] = entry.command;
+        out[count] = entry;
         count += 1;
     }
+    return count;
+}
 
-    const idx = command_panel.selectedEntryIndex(visible_entries[0..count], filter, app.nav.command_selection) orelse return null;
+/// Palette-row views of `cmds` (same order), for the shared scorer.
+fn commandEntryViews(cmds: []const CommandEntry, out: *[commands.len]command_panel.Entry) []const command_panel.Entry {
+    for (cmds, 0..) |entry, i| {
+        out[i] = .{ .name = entry.name, .description = entry.description, .category = entry.category };
+    }
+    return out[0..cmds.len];
+}
+
+pub fn resolveCommand(app: *App, filter: []const u8) ?Command {
+    var visible_cmds: [commands.len]CommandEntry = undefined;
+    const count = collectVisibleCommands(app, &visible_cmds);
+    var views: [commands.len]command_panel.Entry = undefined;
+    const idx = command_panel.selectedEntryIndex(commandEntryViews(visible_cmds[0..count], &views), filter, app.nav.command_selection) orelse return null;
+    return visible_cmds[idx].command;
+}
+
+/// The top-ranked visible command for `filter` — rank 0 of the exact scoring
+/// the drawn list uses, independent of the navigated selection. The inline
+/// completion preview shows this entry's remainder and Tab fills its name,
+/// so what the preview shows is exactly what Tab applies (#749).
+pub fn topCommandEntry(app: *const App, filter: []const u8) ?CommandEntry {
+    var visible_cmds: [commands.len]CommandEntry = undefined;
+    const count = collectVisibleCommands(app, &visible_cmds);
+    var views: [commands.len]command_panel.Entry = undefined;
+    const idx = command_panel.selectedEntryIndex(commandEntryViews(visible_cmds[0..count], &views), filter, 0) orelse return null;
     return visible_cmds[idx];
+}
+
+/// The dim remainder the input box previews for the command menu's top
+/// candidate (#749): the part of the command name Tab would append after the
+/// typed filter. Null when there is no candidate, or when the filter is not
+/// a case-insensitive prefix of the name — a fuzzy-only match REPLACES the
+/// query on accept, which an after-cursor append preview cannot show. The
+/// returned slice points into the static command table and outlives the
+/// frame.
+pub fn commandCompletionPreview(app: *const App, filter: []const u8) ?[]const u8 {
+    const entry = topCommandEntry(app, filter) orelse return null;
+    if (filter.len >= entry.name.len) return null;
+    if (!startsWithIgnoreCase(entry.name, filter)) return null;
+    return entry.name[filter.len..];
+}
+
+/// Tab inside the command menu (#749): complete the palette query to the top
+/// candidate's full command name without executing — the menu stays open so
+/// Enter still owns execution and typed arguments (`/theme dark`) keep
+/// composing on top of the completed name. Returns false when no candidate
+/// exists, leaving Tab to whatever the mode did before.
+pub fn acceptCommandCompletion(app: *App) !bool {
+    const filter = try app.peekPaletteInput();
+    defer app.gpa.free(filter);
+    const entry = topCommandEntry(app, filter) orelse return false;
+    app.clearPaletteInput();
+    try app.inputs.palette.insertSliceAtCursor(entry.name);
+    // The fill replaces the whole query; the drawn list's selection resets
+    // exactly as the paletteInputChanged hook does on a query change.
+    app.nav.command_selection = 0;
+    return true;
 }
 
 pub fn commandMatchesCount(app: *App) u32 {
@@ -1227,4 +1279,64 @@ test "setMode sweep clears the pairing for every mode transition" {
         try std.testing.expectEqual(@as(usize, 0), app.inputs.input.buf.realLength());
         try std.testing.expectEqual(@as(usize, 0), app.inputs.palette.buf.realLength());
     }
+}
+
+// ---------------------------------------------------------------------------
+// #749: inline completion preview and Tab accept for the command menu
+//
+
+test "commandCompletionPreview shows the top candidate's remainder" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    // "conn" prefix-matches the top candidate "Connect": Tab would append
+    // the remainder.
+    try std.testing.expectEqualStrings("ect", commandCompletionPreview(&app, "conn").?);
+
+    // The full name typed: nothing left to append.
+    try std.testing.expect(commandCompletionPreview(&app, "Connect") == null);
+
+    // A fuzzy-only subsequence (no prefix match) replaces the query on
+    // accept, which an after-cursor preview cannot show.
+    try std.testing.expect(commandCompletionPreview(&app, "nne") == null);
+
+    // No candidate at all.
+    try std.testing.expect(commandCompletionPreview(&app, "zzz") == null);
+
+    // The filter is case-insensitive like the drawn list's scorer.
+    try std.testing.expectEqualStrings("ect", commandCompletionPreview(&app, "CONN").?);
+
+    // A filter longer than any name resolves no remainder.
+    try std.testing.expect(commandCompletionPreview(&app, "connect now") == null);
+}
+
+test "acceptCommandCompletion fills the palette with the name and keeps the menu open" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.mode = .command;
+    try app.inputs.palette.insertSliceAtCursor("conn");
+    app.nav.command_selection = 3; // a navigated selection the fill resets
+
+    try std.testing.expect(try acceptCommandCompletion(&app));
+    try std.testing.expectEqualStrings("Connect", app.inputs.palette.buf.firstHalf());
+    try std.testing.expectEqual(App.Mode.command, app.mode);
+    try std.testing.expectEqual(@as(u32, 0), app.nav.command_selection);
+
+    // The completed name resolves to the same command Enter would have run:
+    // execution stays Enter's job, so nothing else changed.
+    const resolved = resolveCommand(&app, app.inputs.palette.buf.firstHalf());
+    try std.testing.expectEqual(Command.connect, resolved.?);
+
+    // A filter with no candidate leaves Tab alone.
+    app.inputs.palette.clearRetainingCapacity();
+    try app.inputs.palette.insertSliceAtCursor("zzz");
+    try std.testing.expect(!try acceptCommandCompletion(&app));
+    try std.testing.expectEqualStrings("zzz", app.inputs.palette.buf.firstHalf());
 }
