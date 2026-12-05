@@ -98,7 +98,7 @@ fn hoverRowIndex(app: *const App) ?u32 {
     const target = app.nav.hover_target orelse return null;
     return switch (target) {
         .overlay_row => |idx| idx,
-        .link => null,
+        .link, .code_block => null,
     };
 }
 

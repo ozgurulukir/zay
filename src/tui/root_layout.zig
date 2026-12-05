@@ -194,7 +194,17 @@ fn linkHoverHash(app: *const App) u64 {
     const target = app.nav.hover_target orelse return 0;
     return switch (target) {
         .link => |hash| hash,
-        .overlay_row => 0,
+        .overlay_row, .code_block => 0,
+    };
+}
+
+/// The hovered code-fence header (issue #737), or null when the pointer is
+/// not resting on one.
+fn hoveredCodeBlock(app: *const App) ?tx_widget.HoveredCodeBlock {
+    const target = app.nav.hover_target orelse return null;
+    return switch (target) {
+        .code_block => |cb| .{ .message_index = cb.message_index, .block_index = cb.block_index },
+        .link, .overlay_row => null,
     };
 }
 
@@ -214,6 +224,7 @@ pub fn buildTranscriptProps(app: *App, lane: *tui.Thread, now_ms: i64) tx_widget
         .splash_suppressed = (lane == app.thread) and app.inputs.input.buf.realLength() > 0,
         .search_query = app.pickers.search.query,
         .hover_link_hash = linkHoverHash(app),
+        .hover_code_block = hoveredCodeBlock(app),
         .active_search_hit = if (active_hit) |h| .{ .message_index = h.message_index, .start = h.start, .end = h.end } else null,
         .now_ms = now_ms,
         .body_selection = lane.transcript.body_selection,

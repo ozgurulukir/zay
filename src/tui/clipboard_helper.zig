@@ -5,6 +5,7 @@
 const std = @import("std");
 const tui = @import("../tui.zig");
 const clipboard_mod = @import("../clipboard.zig");
+const toast = @import("toast.zig");
 const mode_lifecycle = @import("mode_lifecycle.zig");
 const paste_stash_mod = @import("paste_stash.zig");
 const tools_common = @import("../tools/common.zig");
@@ -196,6 +197,55 @@ pub fn copyFirstPathToken(app: *App) !bool {
 }
 
 /// Extract the first fenced code block content from a markdown body.
+/// Extract the fenced code block at 0-based `block_index` (issue #737), or
+/// null when the body has fewer fenced blocks. Mirrors
+/// `extractFirstCodeBlock`'s fence scanning (opening ``` line closes at the
+/// next ``` line).
+pub fn extractNthCodeBlock(text: []const u8, block_index: u32) ?[]const u8 {
+    var seen: u32 = 0;
+    var line_start: usize = 0;
+    var fence_start: ?usize = null;
+    while (line_start < text.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[line_start..line_end], " \t\r");
+        if (std.mem.startsWith(u8, line, "```")) {
+            if (fence_start) |start| {
+                if (seen == block_index) return text[start..line_start];
+                seen += 1;
+                fence_start = null;
+            } else {
+                // Open unconditionally: closes can only be recognized when
+                // their fence was opened, regardless of the target index.
+                fence_start = if (line_end < text.len) line_end + 1 else text.len;
+            }
+        }
+        if (line_end == text.len) break;
+        line_start = line_end + 1;
+    }
+    // An unclosed final block still counts once its fence opened at the index.
+    if (fence_start) |start| {
+        if (seen == block_index) return text[start..text.len];
+    }
+    return null;
+}
+
+/// Copy the hovered code block (issue #737) with a toast confirmation.
+pub fn copyCodeBlockFromMessage(app: *App, message_index: u32, block_index: u32) !bool {
+    if (message_index >= app.thread.transcript.messages.items.len) return false;
+    const msg = &app.thread.transcript.messages.items[message_index];
+    const text = switch (msg.*) {
+        .agent => |m| m.body,
+        else => return false,
+    };
+    const code = extractNthCodeBlock(text, block_index) orelse return false;
+    if (code.len == 0) return false;
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), code);
+    var toast_buf: [96]u8 = undefined;
+    const toast_text = std.fmt.bufPrint(&toast_buf, "Code block copied ({d} bytes{s})", .{ res.copied_bytes, formatTruncSuffix(res) }) catch "Code block copied";
+    toast.global.push(.success, toast_text);
+    return true;
+}
+
 pub fn extractFirstCodeBlock(text: []const u8) ?[]const u8 {
     var line_start: usize = 0;
     var fence_start: ?usize = null;
@@ -358,4 +408,15 @@ test "extractFirstCodeBlock extracts fenced content" {
 
     const none = "No code blocks here";
     try std.testing.expect(extractFirstCodeBlock(none) == null);
+}
+
+test "extractNthCodeBlock indexes fenced blocks" {
+    const body = "intro\n```zig\nfirst\n```\nmid\n```\nsecond\nmore\n```\ntail";
+    try std.testing.expectEqualStrings("first\n", extractNthCodeBlock(body, 0).?);
+    try std.testing.expectEqualStrings("second\nmore\n", extractNthCodeBlock(body, 1).?);
+    try std.testing.expect(extractNthCodeBlock(body, 2) == null);
+
+    // An unclosed trailing block is still extractable at its index.
+    const unclosed = "a\n```\nopen\nno close";
+    try std.testing.expectEqualStrings("open\nno close", extractNthCodeBlock(unclosed, 0).?);
 }

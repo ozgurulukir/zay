@@ -73,6 +73,10 @@ pub const MessageWidget = struct {
     /// pointer rests on, or 0 for none. Matching markdown link spans draw
     /// underlined so clickable targets are discoverable.
     hover_link_hash: u64 = 0,
+    /// Hovered code-fence header in THIS message (issue #737): the 0-based
+    /// block index whose copy chip shows, or null. The list builder resolves
+    /// the transcript-level {message, block} hover to a per-message value.
+    hover_code_block: ?u32 = null,
     palette: *const tui_style.Palette = &tui_style.default_palette,
     presentation: tui_metrics.PresentationConfig = .{},
 
@@ -822,4 +826,50 @@ test "hovered OSC 8 link recolors to the selection accent (issue #739)" {
     // from left+5, so the body resumes at left+9 with " first.").
     const plain_cell = surface.readCell(ConversationLayout.left + 10, 1);
     try std.testing.expect(!std.mem.eql(u8, &plain_cell.style.fg.rgb, &nord_palette.selected_item.fg.rgb));
+}
+
+test "copy chip draws on the hovered code header rule (issue #737)" {
+    const nord_palette = tui_style.buildPalette(tui_style.nord);
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+
+    const body = "```zig\nlet x = 1;\n```";
+    const index = try transcript.append(gpa, .agent, "agent", body);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var message_widget: MessageWidget = .{
+        .message = &transcript.messages.items[index],
+        .selected = false,
+        .loading_frame = 0,
+        .blackhole_frame = 0,
+        .palette = &nord_palette,
+        .hover_code_block = 0,
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 60, .height = 8 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surface = try message_widget.widget().draw(ctx);
+
+    // Header row 1: the rule tail carries the chip ("copy" ends at
+    // width - right - 1; the last chip cell is 'y').
+    const col_limit: u16 = 60 - ConversationLayout.right;
+    const y_cell = surface.readCell(col_limit - 1, 1);
+    try std.testing.expectEqualStrings("y", y_cell.char.grapheme);
+    try std.testing.expectEqual(nord_palette.selected_item.fg, y_cell.style.fg);
+
+    // Without hover the same cell is the plain rule character.
+    var no_hover: MessageWidget = .{
+        .message = &transcript.messages.items[index],
+        .selected = false,
+        .loading_frame = 0,
+        .blackhole_frame = 0,
+        .palette = &nord_palette,
+    };
+    const surface2 = try no_hover.widget().draw(ctx);
+    const rule_cell = surface2.readCell(col_limit - 1, 1);
+    try std.testing.expectEqualStrings("─", rule_cell.char.grapheme);
 }

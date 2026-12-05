@@ -271,6 +271,10 @@ fn computeHoverTarget(app: *App, mouse: vaxis.Mouse, layer: root_layout.ModalLay
     if (mouse_sel.hoveredLinkHash(app, @intCast(mouse.row), @intCast(mouse.col))) |hash| {
         return .{ .link = hash };
     }
+    // Hovering a code-fence header row shows its copy chip (issue #737).
+    if (mouse_sel.codeBlockAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
+        return .{ .code_block = .{ .message_index = cb.message_index, .block_index = cb.block_index } };
+    }
     return null;
 }
 
@@ -454,6 +458,18 @@ fn routeMouse(
                         return;
                     },
                     .none => {},
+                }
+            }
+        }
+        // 5c. Code-block copy chip click (issue #737): copies the hovered
+        // fenced block with a toast. The chip only covers the rule's tail, so
+        // other header-row clicks fall through to transcript selection.
+        if (mouse.row >= 0 and mouse.col >= 0) {
+            const mouse_sel = @import("mouse_selection.zig");
+            if (mouse_sel.codeBlockChipAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
+                if (try clipboard_helper.copyCodeBlockFromMessage(app, cb.message_index, cb.block_index)) {
+                    ctx.consumeAndRedraw();
+                    return;
                 }
             }
         }

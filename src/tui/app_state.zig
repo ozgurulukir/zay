@@ -472,6 +472,9 @@ pub const HoverTarget = union(enum) {
     /// A transcript OSC 8 link, identified by its per-URI wyhash (the same
     /// hash `writeTextWithLink` puts in the cell's `id=` param).
     link: u64,
+    /// A rendered code-fence header row (`╭─ lang ─…`) in an agent message:
+    /// the per-message 0-based block index whose copy chip shows (issue #737).
+    code_block: struct { message_index: u32, block_index: u32 },
 };
 
 pub const PermissionButton = struct {

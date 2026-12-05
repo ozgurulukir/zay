@@ -64,6 +64,7 @@ pub fn drawMarkdown(
     // owned-text spans (stacked table keys) fall outside the body bounds and
     // simply never highlight.
     const match_spans: ?[]message_draw.StyleSpan = message_draw.overlaySpans(ctx.arena, text, self.search_query, self.active_search_range, self.selection_range, self.message.scanCachePtr().cachedPathTokens(ctx.arena, text), p);
+    var code_block_index: u32 = 0;
     for (rows) |markdown_row| {
         if (row.* >= surface.size.height) return;
         var start_col = markdown_row.indent;
@@ -98,7 +99,42 @@ pub fn drawMarkdown(
             message_draw.writeTextWithLink(surface, span.text, span_style, selected, row.*, ctx, start_col, span.link_url, rel_buf[0..rel_count], p);
             start_col +|= @intCast(@min(ctx.stringWidth(span.text), std.math.maxInt(u16)));
         }
+        // Per-block copy chip (issue #737): while the pointer rests on a code
+        // fence's header rule, a ` ⧉ copy` chip overwrites the rule's tail.
+        // The overwrite never adds rows (row-count parity with countRows
+        // holds) and never contributes bytes to mouse selection (the rule
+        // spans are not borrowed body bytes, so hit-testing resolves past
+        // them).
+        const is_header = terminal_markdown.isCodeHeaderRow(markdown_row);
+        if (is_header) {
+            if (self.hover_code_block != null and self.hover_code_block.? == code_block_index) {
+                drawCopyChip(surface, row.*, ctx, p);
+            }
+            code_block_index += 1;
+        }
         row.* += 1;
+    }
+}
+
+/// Display width of the header copy chip; `mouse_selection.codeBlockChipAt`
+/// mirrors this for its click test.
+const chip_width: u16 = 7; // " ⧉ copy"
+
+fn drawCopyChip(surface: *vxfw.Surface, row: u16, ctx: vxfw.DrawContext, p: *const tui_style.Palette) void {
+    const chip = " ⧉ copy";
+    const col_limit = surface.size.width -| message_mod.ConversationLayout.right;
+    var col = col_limit -| chip_width;
+    var iter = ctx.graphemeIterator(chip);
+    while (iter.next()) |grapheme| {
+        if (col >= col_limit) break;
+        const bytes = grapheme.bytes(chip);
+        const width: u16 = @intCast(ctx.stringWidth(bytes));
+        if (width == 0) continue;
+        message_draw.writeCellOnCard(surface, col, row, .{
+            .char = .{ .grapheme = bytes, .width = @intCast(width) },
+            .style = .{ .fg = p.selected_item.fg },
+        });
+        col += width;
     }
 }
 
