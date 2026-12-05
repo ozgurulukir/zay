@@ -8,6 +8,7 @@ const at_mention = @import("../at_mention.zig");
 const search_mod = @import("../search.zig");
 const skill_mod = @import("../skill.zig");
 const sigil_query = @import("../sigil_query.zig");
+const input_undo = @import("input_undo.zig");
 
 const App = tui.App;
 
@@ -284,6 +285,36 @@ pub fn acceptAtSelection(app: *App) !void {
     closeAtSearch(app);
 }
 
+/// The dim remainder the input box previews while the popup is open (#749):
+/// the part of the accepted token Tab would add after the cursor. Built with
+/// the exact acceptance math of `acceptAtSelection` (same active-query scan,
+/// same `formatToken`) so the preview can never show text an accept would
+/// not insert. Arena-owned. Null when the popup is closed or mid-indexing,
+/// there is no selection, the cursor is not at the end of the prompt (the
+/// preview paints after the cursor and must never collide with trailing
+/// text), or the typed token is not a prefix of the accepted form — a fuzzy
+/// match REPLACES the query, which an after-cursor append preview cannot
+/// show.
+pub fn previewSuffix(app: *const App, arena: std.mem.Allocator) ?[]const u8 {
+    if (app.at_search != .open) return null;
+    if (app.inputs.input.buf.secondHalf().len != 0) return null;
+    const o = &app.at_search.open;
+    if (o.selection >= o.results.items.len) return null;
+    const before = app.inputs.input.buf.firstHalf();
+    const active = switch (o.kind) {
+        .file => at_mention.activeQuery(before) orelse return null,
+        .skill => skill_mod.activeQuery(before) orelse return null,
+    };
+    const value = o.results.items[o.selection];
+    const sigil: u8 = if (o.kind == .file) '@' else '$';
+    const insert = sigil_query.formatToken(arena, sigil, value) catch return null;
+    const typed = before[active.start..];
+    if (!std.mem.startsWith(u8, insert, typed)) return null;
+    const suffix = insert[typed.len..];
+    if (suffix.len == 0) return null;
+    return suffix;
+}
+
 fn clearAtResults(app: *App) void {
     switch (app.at_search) {
         .open => |*o| {
@@ -461,4 +492,153 @@ test "setSearchNotice sets, replaces, and clears the popup notice" {
     // An empty string clears the notice rather than storing it.
     setSearchNotice(&app, "");
     try std.testing.expect(app.at_search.open.notice == null);
+}
+
+// ── #749: inline completion preview ──────────────────────────────────
+
+test "previewSuffix is the after-cursor remainder of what accept would insert" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    try app.inputs.input.insertSliceAtCursor("explain @sr");
+    app.at_search = .{ .open = .{ .kind = .file, .query = try gpa.dupe(u8, "sr") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "src/main.zig"));
+    app.at_search.open.selection = 0;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const suffix = previewSuffix(&app, arena.allocator()).?;
+
+    // The accept inserts `formatToken(sigil, value)` in place of the typed
+    // token; the preview is exactly the part that lands after the cursor.
+    const insert = try sigil_query.formatToken(gpa, '@', "src/main.zig");
+    defer gpa.free(insert);
+    try std.testing.expect(std.mem.startsWith(u8, insert, "@sr"));
+    try std.testing.expectEqualStrings(insert["@sr".len..], suffix);
+
+    // End-to-end mirror: after the real accept, the text following the old
+    // cursor position is the previewed suffix, byte for byte.
+    const cursor_before = app.inputs.input.buf.firstHalf().len;
+    try app.acceptAtSelection();
+    const after = input_undo.concatText(&app).?;
+    defer gpa.free(after);
+    const expected = try std.mem.concat(gpa, u8, &.{ "explain ", insert });
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, after);
+    try std.testing.expectEqualStrings(suffix, after[cursor_before..]);
+}
+
+test "previewSuffix works for the skill sigil" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    try app.inputs.input.insertSliceAtCursor("use $tig");
+    app.at_search = .{ .open = .{ .kind = .skill, .query = try gpa.dupe(u8, "tig") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "tiger"));
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("er ", previewSuffix(&app, arena.allocator()).?);
+}
+
+test "previewSuffix completes a quoted token's remainder" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // A space-containing value is accepted in the quoted form; the typed
+    // prefix includes the opening quote, so the remainder runs to the close.
+    try app.inputs.input.insertSliceAtCursor("explain @\"Scre");
+    app.at_search = .{ .open = .{ .kind = .file, .query = try gpa.dupe(u8, "Scre") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "Screenshot From 2026.png"));
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    // `@"Scre` + "enshot From 2026.png" + closing quote + separator space.
+    try std.testing.expectEqualStrings("enshot From 2026.png\" ", previewSuffix(&app, arena.allocator()).?);
+}
+
+test "previewSuffix stays null when nothing meaningful would be appended" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+    defer app.at_search.close(gpa);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    // A fuzzy (non-prefix) match REPLACES the typed token on accept — an
+    // after-cursor preview cannot show that, so there is none.
+    try app.inputs.input.insertSliceAtCursor("explain @mzig");
+    app.at_search = .{ .open = .{ .kind = .file, .query = try gpa.dupe(u8, "mzig") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "src/main.zig"));
+    try std.testing.expect(previewSuffix(&app, arena.allocator()) == null);
+
+    // The fully typed token's only remainder is the separator space.
+    for (app.at_search.open.results.items) |path| gpa.free(path);
+    app.at_search.open.results.clearRetainingCapacity();
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "mzig"));
+    try std.testing.expectEqualStrings(" ", previewSuffix(&app, arena.allocator()).?);
+
+    // Text after the cursor would collide with the preview.
+    for (app.at_search.open.results.items) |path| gpa.free(path);
+    app.at_search.open.results.clearRetainingCapacity();
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "src/main.zig"));
+    app.inputs.input.buf.moveGapLeft(2);
+    try std.testing.expect(previewSuffix(&app, arena.allocator()) == null);
+}
+
+test "accepting a completion lands as one undo step" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    var undo_state: input_undo.InputUndo = .{};
+    defer undo_state.deinit(gpa);
+
+    // A typed burst registers the pre-accept prompt as the observed state.
+    _ = undo_state.observe(&app, 0);
+    try app.inputs.input.insertSliceAtCursor("explain @sr");
+    _ = undo_state.observe(&app, 100);
+    try std.testing.expectEqual(@as(usize, 1), undo_state.stack.items.len);
+
+    // The accept is one atomic mutation (growGapLeft repositions the cursor,
+    // then one insert — with no observation in between), so the undo history
+    // can never hold a half-applied token.
+    app.at_search = .{ .open = .{ .kind = .file, .query = try gpa.dupe(u8, "sr") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "src/main.zig"));
+    try app.acceptAtSelection();
+    try std.testing.expect(app.at_search == .closed);
+
+    // The next observation — outside the coalescing window, as the next
+    // typed edit would be — pushes the PRE-ACCEPT prompt as one entry, so a
+    // single undo returns to it.
+    _ = undo_state.observe(&app, 5_000);
+    try std.testing.expectEqual(@as(usize, 2), undo_state.stack.items.len);
+    try std.testing.expect(undo_state.undo(&app));
+    const text = input_undo.concatText(&app).?;
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("explain @sr", text);
 }

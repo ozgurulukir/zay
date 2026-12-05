@@ -33,6 +33,8 @@ const input_mod = @import("widgets/input.zig");
 const permission = @import("widgets/permission.zig");
 const background_jobs = @import("widgets/background_jobs.zig");
 const at_search = @import("widgets/at_search.zig");
+const at_search_mod = @import("at_search.zig");
+const mode_lifecycle = @import("mode_lifecycle.zig");
 const overlay = @import("widgets/overlay.zig");
 const overlay_builder = @import("overlay_builder.zig");
 const toast = @import("toast.zig");
@@ -41,6 +43,21 @@ const lanes_util = @import("lanes.zig");
 const tui_message = @import("widgets/message.zig");
 
 const App = tui.App;
+
+/// The inline completion preview for the current frame (#749): the dim
+/// remainder Tab would append after the cursor. The at-search popup's
+/// selected mention wins (the tighter context); the command menu's top
+/// candidate is the fallback. The preview only renders while the cursor ends
+/// its buffer — mid-line trailing text would collide with the after-cursor
+/// paint.
+fn buildCompletionPreview(app: *App, arena: std.mem.Allocator) ?input_mod.CompletionPreview {
+    if (at_search_mod.previewSuffix(app, arena)) |suffix| return .{ .suffix = suffix };
+    if (app.mode != .command) return null;
+    if (app.inputs.palette.buf.secondHalf().len != 0) return null;
+    const filter = app.peekPaletteInputArena(arena) catch return null;
+    const suffix = mode_lifecycle.commandCompletionPreview(app, filter) orelse return null;
+    return .{ .suffix = suffix };
+}
 
 /// Build the input widget's per-frame view model (INV-WIDGET-1): every fact
 /// the widget renders, computed HERE from the App, so the widget stays a pure
@@ -146,11 +163,13 @@ fn buildInputProps(app: *App, arena: std.mem.Allocator, combined_text: []const u
         .hint_text = input_mod.hintText(.{
             .pending_quit = app.quit_gate.isPending(),
             .mode = app.mode,
+            .at_search_active = app.at_search == .open,
             .session_action = app.nav.session_action,
             .provider_stage = app.pickers.provider.stage,
             .lanes_purpose = app.nav.lanes_purpose,
         }),
         .pending_quit = app.quit_gate.isPending(),
+        .completion_preview = buildCompletionPreview(app, arena),
         .diff_counts = if (counts.additions > 0 or counts.deletions > 0) counts else null,
         .background_jobs = app.runningBackgroundCount(),
         .show_lanes_chip = app.split_mode == .tab and app.threads.len() > 1,

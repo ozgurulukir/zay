@@ -30,6 +30,7 @@ const lifecycle = @import("lifecycle.zig");
 
 const command_router = @import("command_router.zig");
 const help_picker = @import("widgets/help_picker.zig");
+const mode_lifecycle = @import("mode_lifecycle.zig");
 const panel = @import("widgets/panel.zig");
 const root_layout = @import("root_layout.zig");
 const theme_lifecycle = @import("theme_lifecycle.zig");
@@ -723,6 +724,7 @@ fn routeKey(
         return;
     }
     if (try routeKeyPastingContent(app, ctx, key)) return;
+    if (try routeKeyCompletionAccept(app, ctx, key)) return;
     if (try routeKeyCommandMenuEntry(app, root, ctx, key)) return;
     if (try routeKeySubmit(app, root, ctx, key)) return;
     if (try routeKeyQueuedNav(app, ctx, key)) return;
@@ -894,6 +896,28 @@ fn routeKeySubmit(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, key: va
             return true;
         }
         try root.submit(ctx);
+        return true;
+    }
+    return false;
+}
+
+/// Inline completion accept (#749): Tab applies the completion the input box
+/// is previewing — the at-search popup's selected mention, or the command
+/// menu's top candidate. Lives ahead of the per-mode dispatch so the popup
+/// and menu states own plain Tab before LaneSwitch's block toggle ever sees
+/// it; when neither completion is live, Tab falls through unchanged
+/// (Shift+Tab lane cycling, Ctrl/Alt+Tab block toggles keep their bindings).
+fn routeKeyCompletionAccept(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
+    if (!key.matches(vaxis.Key.tab, .{})) return false;
+    if (app.isAtSearchActive() and app.atSearchHasResults()) {
+        // The same mutation the Enter path runs (`acceptAtSelection`); Enter
+        // keeps its existing disposition.
+        try app.acceptAtSelection();
+        ctx.consumeAndRedraw();
+        return true;
+    }
+    if (app.getMode() == .command and try mode_lifecycle.acceptCommandCompletion(app)) {
+        ctx.consumeAndRedraw();
         return true;
     }
     return false;
@@ -2043,6 +2067,7 @@ test "computeHoverTarget resolves overlay rows inside the panel and clears outsi
     var app = try App.init(std.testing.io, gpa, &agent);
     defer app.deinit();
     app.bindInputCallbacks();
+
     app.setMode(.command);
     app.frame_geometry.overlay_panel_rect = .{ .row = 5, .col = 10, .width = 60, .height = 15 };
 
@@ -2056,6 +2081,71 @@ test "computeHoverTarget resolves overlay rows inside the panel and clears outsi
     try std.testing.expect(computeHoverTarget(&app, above, .overlay) == null);
     const outside = vaxis.Mouse{ .col = 12, .row = 0, .xoffset = 0, .yoffset = 0, .button = .none, .mods = .{}, .type = .motion };
     try std.testing.expect(computeHoverTarget(&app, outside, .overlay) == null);
+}
+
+test "Tab accepts the at-search selection like Enter" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+
+    var root: RootWidget = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    try app.inputs.input.insertSliceAtCursor("explain @sr");
+    app.at_search = .{ .open = .{ .kind = .file, .query = try gpa.dupe(u8, "sr") } };
+    try app.at_search.open.results.append(gpa, try gpa.dupe(u8, "src/main.zig"));
+    app.at_search.open.selection = 0;
+
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+
+    // The Tab path runs the same mutation Enter runs: the selected value is
+    // applied, the popup closes, and the buffer holds the formatted token.
+    try std.testing.expect(app.at_search == .closed);
+    const text = try app.peekInput();
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("explain @src/main.zig ", text);
+}
+
+test "Tab in command mode completes the command name without executing" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.bindInputCallbacks();
+
+    var root: RootWidget = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    app.mode = .command;
+    app.nav.command_selection = 0;
+    try app.inputs.palette.insertSliceAtCursor("conn");
+    const notices_before = app.thread.transcript.messages.items.len;
+
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+
+    // The palette holds the full command name and the menu stays open —
+    // execution remains Enter's job (nothing ran: no transcript notice, no
+    // mode flip).
+    try std.testing.expectEqual(App.Mode.command, app.getMode());
+    try std.testing.expectEqualStrings("Connect", app.inputs.palette.buf.firstHalf());
+    try std.testing.expectEqual(notices_before, app.thread.transcript.messages.items.len);
+
+    // Plain Tab with no completion context falls through to its existing
+    // bindings: the plugins overlay's Tab cycles its view, proving the Tab
+    // accept never swallowed keys it does not own.
+    app.mode = .plugins;
+    app.pickers.plugins.view = .installed;
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+    try std.testing.expect(app.pickers.plugins.view == .store);
 }
 
 test "computeHoverTarget finds the transcript link in normal mode" {
