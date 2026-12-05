@@ -34,6 +34,7 @@ const panel = @import("widgets/panel.zig");
 const root_layout = @import("root_layout.zig");
 const theme_lifecycle = @import("theme_lifecycle.zig");
 const theme_picker = @import("widgets/theme_picker.zig");
+const merge_flow = @import("lanes/merge_flow.zig");
 const tui_style = @import("style.zig");
 const toast = @import("toast.zig");
 
@@ -432,6 +433,27 @@ fn routeMouse(
                         ctx.consumeAndRedraw();
                         return;
                     }
+                }
+            }
+        }
+        // 5b. Status bar segment clicks (issue #746): the bar recorded its
+        // clickable rects at draw time; a hit opens the segment's picker.
+        if (mouse.row >= 0 and mouse.col >= 0) {
+            if (app.frame_geometry.status_bar_hits.targetAt(@intCast(mouse.row), mouse.col)) |target| {
+                switch (target) {
+                    .model => {
+                        try provider_model.openModelPicker(app);
+                        try root.syncFocus(ctx);
+                        ctx.consumeAndRedraw();
+                        return;
+                    },
+                    .lanes => {
+                        try merge_flow.openLanesPicker(app);
+                        try root.syncFocus(ctx);
+                        ctx.consumeAndRedraw();
+                        return;
+                    },
+                    .none => {},
                 }
             }
         }

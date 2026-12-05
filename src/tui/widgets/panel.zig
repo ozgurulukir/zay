@@ -977,9 +977,9 @@ test "drawFlatPickerList marks the hovered match for the row renderer" {
     const Rows = struct {
         rec: *Recorder,
 
-        pub fn drawRow(self: *const @This(), surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
-            _ = surface;
-            _ = ctx;
+        pub fn drawRow(self: *const @This(), row_surface: *vxfw.Surface, row_ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
+            _ = row_surface;
+            _ = row_ctx;
             _ = screen_row;
             _ = selected;
             self.rec.calls += 1;
@@ -1009,11 +1009,12 @@ test "drawFuzzyListRow underlines only the hovered unselected row" {
     };
     var surface = try testSurface(arena.allocator(), 20, 2);
     try drawFuzzyListRow(&surface, 0, ctx, .{ .text = "abc", .hover = true });
-    try std.testing.expectEqual(vaxis.Style.ul_style.single, surface.readCell(0, 0).style.ul_style);
+    // Rows start at start_col=1 (col 0 is the row gutter).
+    try std.testing.expectEqual(vaxis.Style.Underline.single, surface.readCell(1, 0).style.ul_style);
 
     // The selected row keeps the selection fill; hover is ignored so the
     // cursor always wins.
     var surface2 = try testSurface(arena.allocator(), 20, 2);
     try drawFuzzyListRow(&surface2, 0, ctx, .{ .text = "abc", .selected = true, .hover = true });
-    try std.testing.expect(vaxis.Style.ul_style.default == surface2.readCell(0, 0).style.ul_style);
+    try std.testing.expect(vaxis.Style.Underline.off == surface2.readCell(1, 0).style.ul_style);
 }

@@ -26,6 +26,7 @@ const lane_column = @import("lane_column.zig");
 const diff_viewer_overlay = @import("diff_viewer_overlay.zig");
 const tui_status = @import("status.zig");
 const tx_widget = @import("widgets/transcript.zig");
+const status_bar = @import("widgets/status_bar.zig");
 const loading = @import("widgets/loading.zig");
 const turn_view_mod = @import("turn_view.zig");
 const input_mod = @import("widgets/input.zig");
@@ -100,6 +101,40 @@ fn buildInputProps(app: *App, arena: std.mem.Allocator, combined_text: []const u
         if (vel.len > 0) velocity_text = arena.dupe(u8, vel) catch "";
     }
 
+    const props_lanes_visible = app.split_mode == .tab and app.threads.len() > 1;
+    // Structured status bar segments (issue #746): model status and the lanes
+    // count become click targets, an approval-pending notice rides along as a
+    // critical segment, and narrow widths fall back to compact forms before
+    // dropping segments. Draw order is candidate order (left→right in the
+    // right-aligned block): approval, velocity, status, meter, lanes — the
+    // legacy velocity-then-status order preserved.
+    var segments: []const status_bar.BarSegment = &.{};
+    if (app.frame_geometry.terminal_width > 0) {
+        const segs = arena.alloc(status_bar.BarSegment, 5) catch unreachable;
+        var n: usize = 0;
+        if (app.permissionPending()) {
+            segs[n] = .{ .id = "approval", .text = "⚠ approval", .style = p.warning, .priority = .critical };
+            n += 1;
+        }
+        if (velocity_text.len > 0) {
+            segs[n] = .{ .id = "velocity", .text = velocity_text, .style = p.model_status, .priority = .medium };
+            n += 1;
+        }
+        segs[n] = .{ .id = "model", .text = status_text, .style = p.model_status, .priority = .critical, .gap_before = 2, .target = .model };
+        n += 1;
+        if (meter_text.len > 0) {
+            segs[n] = .{ .id = "meter", .text = meter_text, .style = meter_style, .priority = .high };
+            n += 1;
+        }
+        if (props_lanes_visible) {
+            const lanes_text = std.fmt.allocPrint(arena, "{d} lanes", .{app.threads.len()}) catch "";
+            const lanes_compact = std.fmt.allocPrint(arena, "L{d}", .{app.threads.len()}) catch "";
+            segs[n] = .{ .id = "lanes", .text = lanes_text, .compact_text = lanes_compact, .style = p.lanes_badge, .priority = .high, .gap_before = 1, .target = .lanes };
+            n += 1;
+        }
+        segments = segs[0..n];
+    }
+
     const counts = app.metrics.diff_counts;
     return .{
         .input_field = &app.inputs.input,
@@ -124,6 +159,9 @@ fn buildInputProps(app: *App, arena: std.mem.Allocator, combined_text: []const u
         .meter_text = meter_text,
         .meter_style = meter_style,
         .velocity_text = velocity_text,
+        .custom_segments = segments,
+        .status_hits = &app.frame_geometry.status_bar_hits,
+        .status_bar_row = app.frame_geometry.layout.input_row,
         .git_label = app.metrics.git_label,
         .skill_inventory = if (tui_cfg.show_skill_inventory) app.thread.skill_inventory.items else &.{},
         .palette = p,

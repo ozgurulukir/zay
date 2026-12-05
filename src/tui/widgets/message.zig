@@ -818,7 +818,8 @@ test "hovered OSC 8 link recolors to the selection accent (issue #739)" {
     const link_cell = surface.readCell(ConversationLayout.left + 5, 1);
     try std.testing.expectEqual(nord_palette.selected_item.fg, link_cell.style.fg);
 
-    // Plain text right after the link keeps the body style.
-    const plain_cell = surface.readCell(ConversationLayout.left + 8, 1);
-    try std.testing.expect(plain_cell.style.fg.rgb != nord_palette.selected_item.fg.rgb);
+    // Plain text after the link keeps the body style ("docs" spans 4 cells
+    // from left+5, so the body resumes at left+9 with " first.").
+    const plain_cell = surface.readCell(ConversationLayout.left + 10, 1);
+    try std.testing.expect(!std.mem.eql(u8, &plain_cell.style.fg.rgb, &nord_palette.selected_item.fg.rgb));
 }

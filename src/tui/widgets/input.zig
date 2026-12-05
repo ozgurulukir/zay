@@ -177,6 +177,14 @@ pub const InputProps = struct {
     meter_text: []const u8 = "",
     meter_style: vaxis.Style = .{},
     velocity_text: []const u8 = "",
+    /// Structured segments (issue #746): when non-empty the status bar uses
+    /// `layoutSegments` with compact fallbacks instead of the legacy
+    /// three-piece layout.
+    custom_segments: []const status_bar.BarSegment = &.{},
+    /// Write-back target for segment click rects; `status_bar_row` is the
+    /// absolute screen row of the bar (the input top border).
+    status_hits: ?*status_bar.StatusBarHits = null,
+    status_bar_row: u16 = 0,
     git_label: []const u8 = "",
     palette: *const tui_style.Palette = &tui_style.default_palette,
 };
@@ -431,6 +439,9 @@ pub const InputWidget = struct {
             .meter_style = self.props.meter_style,
             .velocity_text = self.props.velocity_text,
             .skill_inventory = self.props.skill_inventory,
+            .custom_segments = self.props.custom_segments,
+            .hit_out = self.props.status_hits,
+            .hit_row = self.props.status_bar_row,
             .palette = self.props.palette,
         };
         var status_box: vxfw.SizedBox = .{ .child = status_bar_w.widget(), .size = .{ .width = max_width, .height = 1 } };
