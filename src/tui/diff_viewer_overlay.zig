@@ -17,6 +17,7 @@ const tui = @import("../tui.zig");
 const tui_style = @import("style.zig");
 const panel = @import("widgets/panel.zig");
 const diff = @import("widgets/diff.zig");
+const diff_viewer = @import("diff_viewer.zig");
 const symbols = @import("../symbols.zig");
 const tui_status = @import("status.zig");
 
@@ -69,20 +70,30 @@ pub fn drawDiffViewer(app: *App, root_widget: vxfw.Widget, ctx: vxfw.DrawContext
         n += 1;
     } else {
         panel.lineStyledAt(&surface, h -| 2, diff_hint_line1, ctx, 1, p.thinking_body) catch {};
-        panel.lineStyledAt(&surface, h -| 1, diff_hint_line2, ctx, 1, p.thinking_body) catch {};
+        // The hint shows the `v` cycle setting; the status label below shows the
+        // layout actually rendered (auto resolves on width).
+        const hint_line2 = std.fmt.allocPrint(
+            ctx.arena,
+            "{s}{s}[V] View: {s}",
+            .{ diff_hint_line2, symbols.separator_dot_padded, diff_viewer.viewName(app.diff.view) },
+        ) catch diff_hint_line2;
+        panel.lineStyledAt(&surface, h -| 1, hint_line2, ctx, 1, p.thinking_body) catch {};
         const status_text = if (tui_status.modelStatus(app.liveRuntime(), app.cached_config)) |status|
             tui_status.formatModelStatus(ctx.arena, status) catch "no model"
         else
             "no model";
         if (status_text.len > 0 or app.metrics.git_label.len > 0) {
             var mode_buf: [24]u8 = undefined;
-            const view_tag: []const u8 = if (app.diff.wrap)
+            const effective = diff_viewer.effectiveView(app.diff.view, w -| diff.diff_content_col);
+            // Wrap never applies to side-by-side halves, so only advertise it
+            // in unified mode; h-scroll stays meaningful in both.
+            const view_tag: []const u8 = if (app.diff.wrap and effective != .side_by_side)
                 " · [wrap]"
             else if (app.diff.h_scroll > 0)
                 std.fmt.bufPrint(&mode_buf, " · col +{d}", .{app.diff.h_scroll}) catch ""
             else
                 "";
-            const label = std.fmt.allocPrint(ctx.arena, " {s} · {s}{s} ", .{ status_text, app.metrics.git_label, view_tag }) catch "";
+            const label = std.fmt.allocPrint(ctx.arena, " {s} · {s} · {s}{s} ", .{ status_text, app.metrics.git_label, diff_viewer.viewName(effective), view_tag }) catch "";
             _ = panel.writeBorderTextEndingAt(&surface, ctx, h -| 1, w -| 1, label, p.model_status);
         }
     }

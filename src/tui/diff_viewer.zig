@@ -61,6 +61,45 @@ pub const Comment = struct {
 
 pub const Sub = enum { browse, file_search, commenting };
 
+/// Body layout of the diff viewer (#744). `auto` picks side-by-side on wide
+/// terminals (see `effectiveView`); the explicit modes pin one layout.
+pub const DiffView = enum {
+    auto,
+    unified,
+    side_by_side,
+
+    /// Next setting in the `v` toggle cycle: auto → unified → side_by_side → auto.
+    pub fn next(self: DiffView) DiffView {
+        return switch (self) {
+            .auto => .unified,
+            .unified => .side_by_side,
+            .side_by_side => .auto,
+        };
+    }
+};
+
+/// Minimum content width (terminal columns after the row gutters) for `auto`
+/// to pick the side-by-side layout: each half needs its own gutter plus
+/// enough columns to keep code readable.
+pub const side_by_side_min_width: u16 = 120;
+
+/// The layout actually rendered. An explicit choice always wins; `auto` picks
+/// side-by-side only when `content_width` reaches `side_by_side_min_width`.
+pub fn effectiveView(view: DiffView, content_width: u16) DiffView {
+    if (view != .auto) return view;
+    if (content_width >= side_by_side_min_width) return .side_by_side;
+    return .unified;
+}
+
+/// Human-readable name for hint lines and the status label.
+pub fn viewName(view: DiffView) []const u8 {
+    return switch (view) {
+        .auto => "auto",
+        .unified => "unified",
+        .side_by_side => "side-by-side",
+    };
+}
+
 pub const Range = struct { start: usize, end: usize };
 
 pub const State = struct {
@@ -83,6 +122,10 @@ pub const State = struct {
     viewport_rows: u16 = 0,
     h_scroll: u16 = 0,
     wrap: bool = false,
+    /// Body layout setting; the effective layout resolves through
+    /// `effectiveView` (auto upgrades to side-by-side on wide terminals).
+    /// Side-by-side ignores `wrap` — halves render one row per line.
+    view: DiffView = .auto,
 
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         for (self.comments.items) |*comment| comment.deinit(gpa);
@@ -911,4 +954,20 @@ test "jumpHunk walks hunks across files and clamps at both ends" {
     state.cursor = 0;
     state.jumpHunk(-1);
     try std.testing.expectEqual(@as(usize, 0), state.cursor);
+}
+
+test "effectiveView picks side-by-side only at or above the width threshold" {
+    // Auto upgrades to side-by-side exactly at the threshold (inclusive).
+    try std.testing.expectEqual(DiffView.unified, effectiveView(.auto, side_by_side_min_width - 1));
+    try std.testing.expectEqual(DiffView.side_by_side, effectiveView(.auto, side_by_side_min_width));
+
+    // Explicit choices win regardless of width.
+    try std.testing.expectEqual(DiffView.unified, effectiveView(.unified, side_by_side_min_width + 40));
+    try std.testing.expectEqual(DiffView.side_by_side, effectiveView(.side_by_side, 10));
+}
+
+test "DiffView.next cycles auto, unified, side_by_side and wraps" {
+    try std.testing.expectEqual(DiffView.unified, DiffView.auto.next());
+    try std.testing.expectEqual(DiffView.side_by_side, DiffView.unified.next());
+    try std.testing.expectEqual(DiffView.auto, DiffView.side_by_side.next());
 }
