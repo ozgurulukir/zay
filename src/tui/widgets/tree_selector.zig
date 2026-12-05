@@ -20,6 +20,8 @@ pub const Content = struct {
     state: *TreeState,
     list: *vxfw.ListView,
     palette: *const tui_style.Palette = &tui_style.default_palette,
+    /// Hovered visible-row index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
 
     pub fn widget(self: *Content) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw };
@@ -83,7 +85,13 @@ pub const Content = struct {
         const widgets = try ctx.arena.alloc(vxfw.Widget, visible.len);
         const rows = try ctx.arena.alloc(Row, visible.len);
         for (visible, 0..) |*node, i| {
-            rows[i] = .{ .node = node, .selected = i == self.state.selection, .palette = self.palette };
+            const row_i: u32 = @intCast(i);
+            rows[i] = .{
+                .node = node,
+                .selected = i == self.state.selection,
+                .hovered = self.hover_row != null and self.hover_row.? == row_i,
+                .palette = self.palette,
+            };
             widgets[i] = rows[i].widget();
         }
         return widgets;
@@ -93,6 +101,9 @@ pub const Content = struct {
 const Row = struct {
     node: *const VisibleNode,
     selected: bool,
+    /// Passive-motion hover (issue #739): underline only, never on the
+    /// selected row.
+    hovered: bool = false,
     palette: *const tui_style.Palette = &tui_style.default_palette,
 
     fn widget(self: *Row) vxfw.Widget {
@@ -112,7 +123,9 @@ const Row = struct {
         col += @intCast(ctx.stringWidth(self.node.prefix));
 
         const text = try self.displayText(ctx);
-        try panel.lineStyledAt(&surface, 0, text, ctx, col, rowStyle(self.node.kind, self.node.tool_failed, self.selected, p));
+        var text_style = rowStyle(self.node.kind, self.node.tool_failed, self.selected, p);
+        if (self.hovered and !self.selected) text_style.ul_style = .single;
+        try panel.lineStyledAt(&surface, 0, text, ctx, col, text_style);
         return surface;
     }
 

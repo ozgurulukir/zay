@@ -72,6 +72,15 @@ pub fn drawMarkdown(
             const text_addr = @intFromPtr(text.ptr);
             const span_offset = span_addr -| text_addr;
             const borrowed = span_addr >= text_addr and span_offset < text.len and span_offset + span.text.len <= text.len;
+            // Link hover (issue #739): links are already underlined at rest
+            // (`.link` maps to `ul_style = .single`), so the hover affordance
+            // recolors the span to the selection accent. The per-URI hash
+            // matches `writeTextWithLink`'s `id=` param, so hover and click
+            // resolve the same region.
+            var span_style = markdownStyle(span.style, p);
+            if (span.link_url.len > 0 and self.hover_link_hash != 0 and std.hash.Wyhash.hash(0, span.link_url) == self.hover_link_hash) {
+                span_style.fg = p.selected_item.fg;
+            }
             var rel_buf: [message_draw.max_search_spans + 1]message_draw.StyleSpan = undefined;
             var rel_count: usize = 0;
             if (match_spans) |all| {
@@ -86,7 +95,7 @@ pub fn drawMarkdown(
                     }
                 }
             }
-            message_draw.writeTextWithLink(surface, span.text, markdownStyle(span.style, p), selected, row.*, ctx, start_col, span.link_url, rel_buf[0..rel_count], p);
+            message_draw.writeTextWithLink(surface, span.text, span_style, selected, row.*, ctx, start_col, span.link_url, rel_buf[0..rel_count], p);
             start_col +|= @intCast(@min(ctx.stringWidth(span.text), std.math.maxInt(u16)));
         }
         row.* += 1;

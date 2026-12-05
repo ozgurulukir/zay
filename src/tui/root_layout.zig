@@ -150,6 +150,16 @@ pub fn activeModalLayer(app: *App) ModalLayer {
 
 /// Build `TranscriptProps` for any lane (single-pane or split-pane) so both
 /// `drawRoot` and `buildLaneColumnProps` pass the exact same props.
+/// The hovered OSC 8 link hash (issue #739), or 0 when the pointer is not
+/// over a transcript link.
+fn linkHoverHash(app: *const App) u64 {
+    const target = app.nav.hover_target orelse return 0;
+    return switch (target) {
+        .link => |hash| hash,
+        .overlay_row => 0,
+    };
+}
+
 pub fn buildTranscriptProps(app: *App, lane: *tui.Thread, now_ms: i64) tx_widget.TranscriptProps {
     const has_model = tui_status.modelStatus(app.liveRuntime(), app.cached_config) != null;
     const active_hit = app.pickers.search.activeHit();
@@ -165,6 +175,7 @@ pub fn buildTranscriptProps(app: *App, lane: *tui.Thread, now_ms: i64) tx_widget
         // sibling lanes keep theirs until their own first prompt.
         .splash_suppressed = (lane == app.thread) and app.inputs.input.buf.realLength() > 0,
         .search_query = app.pickers.search.query,
+        .hover_link_hash = linkHoverHash(app),
         .active_search_hit = if (active_hit) |h| .{ .message_index = h.message_index, .start = h.start, .end = h.end } else null,
         .now_ms = now_ms,
         .body_selection = lane.transcript.body_selection,

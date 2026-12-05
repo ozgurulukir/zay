@@ -22,6 +22,8 @@ pub const Content = struct {
     filter: []const u8,
     selection: u32,
     scroll_top: u32 = 0,
+    /// Hovered match index (issue #739), from the router's hover state.
+    hover_row: ?u32 = null,
     highlight_enabled: bool = true,
     highlight_style: config_mod.FuzzyHighlightStyle = .accent,
     palette: *const tui_style.Palette = &tui_style.default_palette,
@@ -63,6 +65,7 @@ pub const Content = struct {
             .total_matches = @intCast(matching_entries.items.len),
             .selection = self.selection,
             .scroll_top = self.scroll_top,
+            .hover_match = self.hover_row,
             .empty_message = "  No matching commands",
         }, p);
     }
@@ -78,13 +81,14 @@ const MatchRows = struct {
     highlight_style: config_mod.FuzzyHighlightStyle,
     palette: *const tui_style.Palette,
 
-    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool) !void {
+    pub fn drawRow(self: *const MatchRows, surface: *vxfw.Surface, ctx: vxfw.DrawContext, match_idx: u32, screen_row: u16, selected: bool, hovered: bool) !void {
         const entry = self.entries[self.matches[match_idx].idx];
         try panel.drawFuzzyListRow(surface, screen_row, ctx, .{
             .prefix = "  /",
             .text = entry.name,
             .query = self.filter,
             .selected = selected,
+            .hover = hovered,
             .start_col = 1,
             .trailing_mark = if (entry.description.len > 0 and surface.size.width > 24) entry.description else null,
             .highlight_enabled = self.highlight_enabled,
