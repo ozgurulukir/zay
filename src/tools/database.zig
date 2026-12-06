@@ -224,6 +224,12 @@ fn containsDataModifyingKeyword(sql: []const u8) bool {
         // `INTO` so legitimate `SELECT replace(...)` queries still pass.
         if (saw_replace and token.isWord("into")) return true;
         saw_replace = token.isWord("replace");
+        // `SELECT ... INTO <table>` is a write on the Postgres family (and
+        // `INTO OUTFILE` on MySQL): the leading verb is SELECT so
+        // `isSelectQuery` accepts it. A depth-0 `INTO` in a SELECT statement
+        // can only mean that form — a subquery's `INTO` is at depth > 0, and
+        // `INSERT INTO` is already rejected by the forbidden list (#788).
+        if (token.isWord("into") and token.depth == 0) return true;
     }
     return false;
 }
@@ -1184,6 +1190,10 @@ test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" 
         "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
         "REPLACE INTO t VALUES (1)",
         "WITH d AS (SELECT 1) REPLACE INTO t VALUES (1)",
+        // Postgres-family and MySQL read-verb writes (#788).
+        "SELECT * INTO new_table FROM t",
+        "WITH d AS (SELECT 1) SELECT * INTO new_table FROM d",
+        "SELECT * FROM t INTO OUTFILE '/tmp/x'",
         // Keywords inside comments and string literals are ignored.
         "SELECT 'delete' FROM t -- update",
         "SELECT \"delete\" FROM t",
@@ -1198,6 +1208,13 @@ test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" 
         "SELECT replace(name, 'a', 'b') FROM t",
         "WITH d AS (SELECT 1) SELECT * FROM d",
         "SELECT last_update, deleted_at FROM t",
+        // A subquery's `INTO` is not a top-level write statement: the depth
+        // guard only rejects `INTO` at paren depth 0. The first case is not
+        // valid SQL in most dialects, but it pins the depth guard's
+        // false-negative side so a future refactor cannot drop it silently.
+        "SELECT * FROM (SELECT * FROM t WHERE id IN (SELECT id FROM u)) x",
+        "SELECT name FROM t WHERE id IN (1, 2, 3)",
+        "SELECT * FROM (SELECT * INTO y FROM t) z",
     };
     for (allowed) |sql| {
         try std.testing.expect(!containsDataModifyingKeyword(sql));
