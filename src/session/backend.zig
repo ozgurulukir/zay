@@ -365,7 +365,7 @@ pub const SessionBackend = struct {
 };
 
 /// Resolve a persistent host/machine identifier for roaming session grouping.
-/// Prefer an explicit env override, then the OS machine id, then the hostname.
+/// Prefer an explicit env override, then the hostname, then the OS machine id.
 /// A shared "default-host" silently merges unrelated machines, so it is the
 /// last resort and is logged (#774).
 pub fn resolveHostId(gpa: std.mem.Allocator, io: std.Io, env_map: ?*const std.process.Environ.Map) ![]u8 {
@@ -475,4 +475,118 @@ test "SessionBackend setTimeoutSeconds updates remote client timeouts" {
     try std.testing.expectEqual(@as(u32, 30), d1_backend.d1.?.timeout_seconds);
     d1_backend.setTimeoutSeconds(45);
     try std.testing.expectEqual(@as(u32, 45), d1_backend.d1.?.timeout_seconds);
+}
+
+// #790: pin the host-id precedence so roaming sessions never silently merge
+// two machines. The machine-id branch is compared against the live probe
+// result instead of assuming the host has /etc/machine-id.
+test "resolveHostId prefers explicit override, then hostname, then machine id" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    // Empty values are skipped, never used as an identity.
+    try env.put("ZAY_HOST_ID", "");
+    try env.put("COMPUTERNAME", "");
+    try env.put("HOSTNAME", "");
+    const fallback = try resolveHostId(gpa, io, &env);
+    defer gpa.free(fallback);
+    if (machineId(gpa, io)) |id| {
+        defer gpa.free(id);
+        try std.testing.expectEqualStrings(id, fallback);
+    } else {
+        try std.testing.expectEqualStrings("default-host", fallback);
+    }
+
+    try env.put("HOSTNAME", "host-name");
+    const from_hostname = try resolveHostId(gpa, io, &env);
+    defer gpa.free(from_hostname);
+    try std.testing.expectEqualStrings("host-name", from_hostname);
+
+    try env.put("COMPUTERNAME", "computer-name");
+    const from_computername = try resolveHostId(gpa, io, &env);
+    defer gpa.free(from_computername);
+    try std.testing.expectEqualStrings("computer-name", from_computername);
+
+    try env.put("ZAY_HOST_ID", "explicit-id");
+    const from_override = try resolveHostId(gpa, io, &env);
+    defer gpa.free(from_override);
+    try std.testing.expectEqualStrings("explicit-id", from_override);
+
+    // An empty override falls back to the OS identity instead of winning.
+    try env.put("ZAY_HOST_ID", "");
+    const after_empty_override = try resolveHostId(gpa, io, &env);
+    defer gpa.free(after_empty_override);
+    try std.testing.expectEqualStrings("computer-name", after_empty_override);
+
+    // A null env map skips every env branch and lands on the machine id.
+    const without_env = try resolveHostId(gpa, io, null);
+    defer gpa.free(without_env);
+    if (machineId(gpa, io)) |id| {
+        defer gpa.free(id);
+        try std.testing.expectEqualStrings(id, without_env);
+    } else {
+        try std.testing.expectEqualStrings("default-host", without_env);
+    }
+}
+
+// #790: the local query path materializes rows eagerly, so it needs its own
+// ceiling; a remote response is bounded by its byte budget instead. The CTE
+// generates rows without touching a table, keeping the test cheap.
+test "local query rejects results above the row ceiling and still serves small ones" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const connection = try db.Connection.open(":memory:", .{});
+    var backend = try SessionBackend.openLocal(gpa, connection, "test-host", ":memory:");
+    defer backend.deinit();
+
+    const oversized =
+        "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 100001) SELECT x FROM c";
+    try std.testing.expectError(error.QueryTooManyRows, backend.query(io, oversized, &.{}));
+
+    // The connection is still usable after the refusal: the query is aborted
+    // mid-materialization, not left half-consumed.
+    var small = try backend.query(io, "select 7 as value", &.{});
+    defer small.deinit();
+    try std.testing.expectEqual(@as(usize, 1), small.rows.len);
+    try std.testing.expectEqual(@as(i64, 7), small.rows[0][0].int);
+
+    const at_limit =
+        "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT x FROM c";
+    var boundary = try backend.query(io, at_limit, &.{});
+    defer boundary.deinit();
+    try std.testing.expectEqual(local_query_max_rows, boundary.rows.len);
+}
+
+// #790: mirror the Turso/D1 rule — the first NON-NULL cell decides the
+// reported column type, so a leading NULL must not surface as `.null`.
+test "local query infers column type from the first non-NULL row" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const connection = try db.Connection.open(":memory:", .{});
+    var backend = try SessionBackend.openLocal(gpa, connection, "test-host", ":memory:");
+    defer backend.deinit();
+
+    // No column affinity so the second row keeps its integer type (a TEXT
+    // column would coerce 42 to '42' and the test could not tell the two
+    // implementations apart).
+    try backend.exec(io, "create table probe(id integer primary key, value)", &.{});
+    try backend.exec(io, "insert into probe(id, value) values (1, null)", &.{});
+    try backend.exec(io, "insert into probe(id, value) values (2, 42)", &.{});
+
+    var result = try backend.query(io, "select value from probe order by id", &.{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.rows.len);
+    try std.testing.expect(result.rows[0][0] == .null);
+    try std.testing.expectEqual(@as(i64, 42), result.rows[1][0].int);
+    // First non-NULL cell is the integer 42: a first-cell-only implementation
+    // would see NULL and fall back to the `.null -> .text` coercion instead.
+    try std.testing.expectEqual(ColumnType.int, result.types[0]);
+
+    // All-NULL columns have no better answer than text, matching Turso/D1.
+    var all_null = try backend.query(io, "select null as empty", &.{});
+    defer all_null.deinit();
+    try std.testing.expectEqual(ColumnType.text, all_null.types[0]);
 }
