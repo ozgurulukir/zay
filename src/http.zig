@@ -20,17 +20,34 @@ pub const media_type_event_stream = "text/event-stream";
 /// RFC 6750 authorization scheme prefix for `Authorization` header values.
 pub const bearer_prefix = "Bearer ";
 
-/// Substrings that mark a path segment as credential-bearing in a configured
-/// `base_url`. Providers that authenticate in the path (rather than a header)
-/// put the token there, e.g. `https://gateway/v1/sk-live-.../chat`. Matching
-/// is case-insensitive and deliberately broad: a false positive only costs log
-/// detail, while a false negative writes a live token to disk. The heuristic
-/// still misses short opaque tokens and percent-encoded markers; see
-/// `isCredentialPathSegment`.
-const credential_path_markers = [_][]const u8{
-    "token", "key",     "secret",  "auth",   "password", "passwd", "apikey", "credential",
-    "sk-",   "sk_live", "sk_test", "bearer", "eyJ",
+/// Whole-word markers: a path segment is credential-bearing when one of these
+/// appears as an identifier word (`token`, `my_token`, `authToken`, `keys`).
+///
+/// Matching is word-bounded rather than a raw substring scan (#801). The
+/// previous substring rule redacted `authorize` (`auth`), `monkey` (`key`),
+/// `oauth`, and `keyboard`, which cost log detail on ordinary endpoints without
+/// protecting anything — those words are not credentials. A false negative is
+/// still worse than a false positive, so the boundary rules are deliberately
+/// loose: separators (`-`, `_`, `.`, `%`), camelCase transitions, digits, and a
+/// trailing plural `s` all count as boundaries.
+const credential_word_markers = [_][]const u8{
+    "token", "key", "secret", "auth", "password", "passwd", "apikey", "credential", "bearer",
 };
+
+/// Prefix markers: unambiguous token shapes, matched anywhere in a segment
+/// because they do not occur inside ordinary English path words. Covers the
+/// short `sk-`-style keys the length heuristic used to miss (#801) and the
+/// provider prefixes that are recognizable even in a 20-character token.
+const credential_prefix_markers = [_][]const u8{
+    "sk-",  "sk_live",     "sk_test", "eyj",   "ghp_",  "gho_",   "ghu_",    "ghs_",
+    "ghr_", "github_pat_", "xoxb-",   "xoxp-", "xoxa-", "xoxs-",  "akia",    "asia",
+    "aiza", "ya29.",       "hf_",     "npm_",  "pypi-", "glpat-", "dop_v1_", "shpat_",
+};
+
+/// Longest segment percent-decoded for the marker scan. A longer segment is
+/// scanned in its raw form only: paths that large are not credential-shaped,
+/// and decoding without a cap would let a URL size the stack frame.
+const credential_scan_buf_bytes: usize = 512;
 
 /// Case-insensitive substring search that does not allocate, so a marker is
 /// found in a segment of any length (the previous 256-byte stack buffer
@@ -52,29 +69,104 @@ fn containsMarkerIgnoreCase(segment: []const u8, marker: []const u8) bool {
     return false;
 }
 
-/// True when a path segment looks credential-bearing: it contains one of
-/// `credential_path_markers`, or it is a long unbroken high-entropy run (a bare
-/// opaque token such as `a1b2c3d4e5...` or a dotted JWT `eyJ....eyJ....sig`).
-fn isCredentialPathSegment(segment: []const u8) bool {
-    if (segment.len == 0) return false;
-    for (credential_path_markers) |marker| {
+/// Decode `%XX` escapes from `raw` into `buf`. Returns null when an escape is
+/// malformed or the decoded form does not fit, in which case the caller keeps
+/// the raw-form verdict instead of failing open on a truncated scan.
+fn percentDecodeInto(buf: []u8, raw: []const u8) ?[]const u8 {
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        if (raw[index] == '%' and index + 2 < raw.len) {
+            const high = std.fmt.charToDigit(raw[index + 1], 16) catch return null;
+            const low = std.fmt.charToDigit(raw[index + 2], 16) catch return null;
+            if (len == buf.len) return null;
+            buf[len] = high * 16 + low;
+            len += 1;
+            index += 3;
+            continue;
+        }
+        if (len == buf.len) return null;
+        buf[len] = raw[index];
+        len += 1;
+        index += 1;
+    }
+    return buf[0..len];
+}
+
+/// True when `segment[at..at + marker.len]` matches `marker` as one identifier
+/// word. Boundaries are separator bytes, camelCase transitions, digits after
+/// the marker, and a trailing plural `s`. See `credential_word_markers`.
+fn markerAtWordBoundary(segment: []const u8, at: usize, marker: []const u8) bool {
+    if (!containsMarkerIgnoreCase(segment[at .. at + marker.len], marker)) return false;
+    // Word start: beginning, a non-alphanumeric separator, or a camelCase
+    // transition into the marker's first character.
+    if (at > 0 and std.ascii.isAlphanumeric(segment[at - 1]) and !std.ascii.isUpper(segment[at])) return false;
+    const end = at + marker.len;
+    if (end == segment.len) return true;
+    const next = segment[end];
+    // Word end: a separator, a camelCase transition, a numeric suffix
+    // (`token123`), or a trailing plural (`keys`, `tokens`, `secrets`).
+    if (!std.ascii.isAlphanumeric(next) or std.ascii.isUpper(next) or std.ascii.isDigit(next)) return true;
+    return next == 's' and (end + 1 == segment.len or !std.ascii.isAlphanumeric(segment[end + 1]));
+}
+
+/// Marker scan over one (already percent-decoded) segment.
+fn scanCredentialMarkers(segment: []const u8) bool {
+    for (credential_prefix_markers) |marker| {
         if (containsMarkerIgnoreCase(segment, marker)) return true;
     }
-    // Opaque tokens: long, no separators beyond `-`/`_`/`.`, and at least one
-    // letter or digit. Dots are allowed so JWTs (`eyJ...eyJ...sig`) match.
-    if (segment.len < 32) return false;
-    var has_alpha = false;
+    for (credential_word_markers) |marker| {
+        if (segment.len < marker.len) continue;
+        var at: usize = 0;
+        while (at + marker.len <= segment.len) : (at += 1) {
+            if (markerAtWordBoundary(segment, at, marker)) return true;
+        }
+    }
+    return false;
+}
+
+/// True when the segment is an opaque token rather than a readable path word:
+/// a long unbroken base64url-ish run, or a shorter run that mixes case and
+/// digits (which no human writes in a URL path). Dots are allowed so a JWT
+/// (`eyJ....eyJ....sig`) matches.
+fn isOpaqueTokenSegment(segment: []const u8) bool {
+    var has_upper = false;
+    var has_lower = false;
     var has_digit = false;
     for (segment) |ch| {
         if (std.ascii.isAlphabetic(ch)) {
-            has_alpha = true;
+            if (std.ascii.isUpper(ch)) has_upper = true else has_lower = true;
         } else if (std.ascii.isDigit(ch)) {
             has_digit = true;
         } else if (ch != '-' and ch != '_' and ch != '.') {
             return false;
         }
     }
-    return has_alpha or has_digit;
+    if (!has_upper and !has_lower and !has_digit) return false;
+    if (segment.len >= 32) return true;
+    // Short (<32) opaque tokens used to leak because only the length rule
+    // existed (#801). Mixed case plus a digit at 20+ characters is not a word.
+    if (segment.len >= 20 and has_digit and has_upper and has_lower) return true;
+    // A dotted, digit-bearing base64url run has the JWT/signed-token shape.
+    return segment.len >= 24 and has_digit and std.mem.indexOfScalar(u8, segment, '.') != null;
+}
+
+/// True when a path segment looks credential-bearing.
+///
+/// Scans the raw form first (the common case), then the percent-decoded form so
+/// `%74oken` cannot smuggle a marker past the scan (#801). Decoding is bounded
+/// by `credential_scan_buf_bytes`; an oversized or malformed segment keeps the
+/// raw-form verdict.
+fn isCredentialPathSegment(segment: []const u8) bool {
+    if (segment.len == 0) return false;
+    if (scanCredentialMarkers(segment)) return true;
+    if (std.mem.indexOfScalar(u8, segment, '%') != null and segment.len <= credential_scan_buf_bytes) {
+        var buf: [credential_scan_buf_bytes]u8 = undefined;
+        if (percentDecodeInto(&buf, segment)) |decoded| {
+            if (!std.mem.eql(u8, decoded, segment) and scanCredentialMarkers(decoded)) return true;
+        }
+    }
+    return isOpaqueTokenSegment(segment);
 }
 
 /// Replace every credential-looking path segment with `***`, keeping the
@@ -254,12 +346,70 @@ test "redactUrlForLog redacts long, dotted, and all-alpha path tokens (#794)" {
     try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_alpha);
 }
 
+test "redactUrlForLog redacts short, prefixed, and percent-encoded tokens (#801)" {
+    const gpa = std.testing.allocator;
+    // Every case is a live-token shape the pre-#801 heuristic leaked: short
+    // opaque runs (<32), provider prefixes without `sk-`, and markers hidden
+    // behind percent escapes.
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        // Short opaque token: mixed case + digit at 20 characters.
+        .{ .input = "https://host/v1/AbCdEf0123456789xyzQ/x", .expected = "https://host/v1/***/x" },
+        // Short provider prefixes that never reach the 32-char length rule.
+        .{ .input = "https://host/v1/sk-abc123/chat", .expected = "https://host/v1/***/chat" },
+        .{ .input = "https://host/v1/ghp_16CharsLongToken/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/gho_abc/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/xoxb-1234-abcd/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/glpat-abc123/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/hf_abcdefghij/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/npm_abc123/x", .expected = "https://host/v1/***/x" },
+        // Percent-encoded markers must not evade the scan.
+        .{ .input = "https://host/v1/%74oken/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/%61uth/chat", .expected = "https://host/v1/***/chat" },
+        .{ .input = "https://host/v1/my%5Ftoken/x", .expected = "https://host/v1/***/x" },
+        // Word-bounded markers on separator and camelCase boundaries.
+        .{ .input = "https://host/v1/my_token/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/authToken/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/keys/x", .expected = "https://host/v1/***/x" },
+        // A plural marker (`tokens`) is still credential-bearing; a path that
+        // merely mentions passwords is redacted too, since the safer verdict
+        // costs only log detail.
+        .{ .input = "https://host/v1/tokens/x", .expected = "https://host/v1/***/x" },
+        .{ .input = "https://host/v1/passwords-hint", .expected = "https://host/v1/***" },
+    };
+    for (cases) |c| {
+        const redacted = try redactUrlForLog(gpa, c.input);
+        defer gpa.free(redacted);
+        try std.testing.expectEqualStrings(c.expected, redacted);
+    }
+}
+
+test "redactUrlForLog leaves marker-bearing words that are not credentials (#801)" {
+    const gpa = std.testing.allocator;
+    // These contain a marker substring but not a credential: redacting them
+    // only destroyed log detail, which was the over-redaction half of #801.
+    const cases = [_][]const u8{
+        "https://host/oauth/authorize",
+        "https://host/v1/monkey",
+        "https://host/keyboard/shortcuts",
+        "https://host/v1/authorization/callback",
+        "https://host/v1/keywords/search",
+    };
+    for (cases) |input| {
+        const redacted = try redactUrlForLog(gpa, input);
+        defer gpa.free(redacted);
+        try std.testing.expectEqualStrings(input, redacted);
+    }
+}
+
 test "redactUrlForLog leaves ordinary path segments intact" {
     const gpa = std.testing.allocator;
     const cases = [_][]const u8{
         "https://api.openai.com/v1/chat/completions",
         "https://gateway.example.com/openai/v1",
         "https://host/backend-api/codex/responses",
+        // A plain `-`-separated multi-word slug is still a path word.
+        "https://host/v1/chat-completions-beta",
+        "https://host/v1/responses",
     };
     for (cases) |input| {
         const redacted = try redactUrlForLog(gpa, input);

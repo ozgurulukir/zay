@@ -64,9 +64,9 @@ fn validateBackend(comptime B: type) void {
     if (!@hasDecl(B, "command_mode") or @TypeOf(B.command_mode) != background.BackgroundManager.CommandMode) {
         @compileError("shell.Impl backend must declare `command_mode: background.BackgroundManager.CommandMode`");
     }
-    inline for (.{ "prependCdGuard", "hasCdGuardBypass", "validateCwd" }) |decl| {
+    inline for (.{ "prependCdGuard", "hasCdGuardBypass", "validateCwd", "sanitizeContainedEnv" }) |decl| {
         if (!@hasDecl(B, decl)) {
-            @compileError("shell.Impl backend must declare `" ++ decl ++ "` (the containment static-refusal hook)");
+            @compileError("shell.Impl backend must declare `" ++ decl ++ "` (the containment hook)");
         }
     }
 }
@@ -227,6 +227,11 @@ pub fn Impl(comptime B: type) type {
             var env_map = try currentEnvMap(gpa, io);
             defer env_map.deinit();
             if (args.env) |env| try applyEnv(&env_map, env);
+            // Containment: drop the environment hooks a contained command could
+            // use to plant shell functions ahead of the guard preamble (#788).
+            // Applied AFTER the per-command `env` arg so a model cannot
+            // reintroduce them through it.
+            if (opts.contained) B.sanitizeContainedEnv(&env_map);
 
             // A contained run replaces the model's command with the guard-prefixed
             // form; the guard definition is silent, so the observation still reads
@@ -915,6 +920,8 @@ const TestBackend = struct {
     pub fn validateCwd(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) bool {
         return true;
     }
+
+    pub fn sanitizeContainedEnv(_: *std.process.Environ.Map) void {}
 };
 
 const impl = Impl(TestBackend);

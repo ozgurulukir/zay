@@ -296,6 +296,13 @@ const pipe_buf_bytes: usize = 4096;
 /// chunks and fails with `error.Timeout`. Windows anonymous pipes cannot be
 /// polled through the stdio surface, so it keeps the unbounded write; `stop`'s
 /// Job Object teardown is the recovery path there.
+///
+/// The bound is STRICT (#798): the fd is temporarily flipped to nonblocking for
+/// the call, so no byte can be written by a syscall that blocks past the
+/// deadline. The previous "POLLOUT + one blocking write slot" shape could
+/// still park inside a single `write` when POLLOUT fired with fewer than
+/// `PIPE_BUF` bytes of headroom. The fd's original flags are restored before
+/// returning, on every path.
 pub fn writeStdioBounded(
     io: std.Io,
     file: std.Io.File,
@@ -306,14 +313,30 @@ pub fn writeStdioBounded(
     if (os.is_windows) return file.writeStreamingAll(io, bytes);
     if (bytes.len == 0) return;
 
+    // Nonblocking for the duration of this call. O_NONBLOCK is a status flag
+    // (shared by every fd pointing at the same pipe), so it MUST be restored:
+    // leaving it set would turn a later blocking reader on this pipe into an
+    // EAGAIN spin. A failure to set it falls back to the deadline + POLLOUT
+    // shape, which is still bounded by the polling loop below.
+    const original_flags = std.c.fcntl(file.handle, std.c.F.GETFL);
+    if (original_flags >= 0) {
+        const new_flags = original_flags | nonblockFlagBit();
+        if (std.c.fcntl(file.handle, std.c.F.SETFL, new_flags) < 0) {
+            // Could not switch mode: keep the old bound rather than failing the
+            // request. Restoring is unnecessary (nothing changed).
+            return writeStdioBoundedBlocking(io, file, bytes, start_time, timeout_ns);
+        }
+        defer _ = std.c.fcntl(file.handle, std.c.F.SETFL, original_flags);
+    }
+
     var written: usize = 0;
     while (written < bytes.len) {
         if (start_time.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds >= timeout_ns) {
             return error.Timeout;
         }
         // Poll in short slices so cancellation is observed while the pipe is
-        // full. POLLOUT is reported by the kernel as soon as the child drains
-        // any space, so the following write cannot block for long.
+        // full. On a nonblocking fd a POLLOUT that reports ready guarantees a
+        // write accepts at least one byte without blocking.
         var poll_fds: [1]std.posix.pollfd = .{
             .{ .fd = file.handle, .events = std.posix.POLL.OUT, .revents = 0 },
         };
@@ -326,17 +349,58 @@ pub fn writeStdioBounded(
         }
         // std.posix has no `write` on 0.16, and the Io file API retries the
         // whole buffer with no timeout. Go through libc so a mid-write
-        // EAGAIN/BROKENPIPE is observable; the fd is blocking, so a POLLOUT
-        // that reports ready is guaranteed to accept at least one byte.
-        // Cap each write at PIPE_BUF. POLLOUT only guarantees that much space
-        // is available; handing the whole remainder to a blocking fd would
-        // block again once the buffer fills, which is exactly the hang this
-        // helper exists to prevent. Residual bound: POLLOUT can fire with a
-        // partially-filled head page (fewer than PIPE_BUF bytes free), so a
-        // single ≤PIPE_BUF write may still block until the child drains — the
-        // same "deadline + one blocking write slot" bound `readSseLine`
-        // documents. The dominant case (a server that never reads, pipe full,
-        // POLLOUT clear) is bounded by the deadline above.
+        // EAGAIN/BROKENPIPE is observable. The cap at PIPE_BUF is a
+        // fairness/atomicity choice, not a correctness bound now that the fd
+        // cannot block.
+        const chunk_len = @min(bytes.len - written, pipe_buf_bytes);
+        const rc = std.c.write(file.handle, bytes.ptr + written, chunk_len);
+        if (rc < 0) {
+            const errno: std.c.E = @enumFromInt(std.c._errno().*);
+            switch (errno) {
+                .AGAIN, .INTR => continue,
+                .PIPE, .CONNRESET => return error.McpServerCrashed,
+                else => return error.McpTransportWriteFailed,
+            }
+        }
+        if (rc == 0) return error.McpTransportWriteFailed;
+        written += @intCast(rc);
+    }
+}
+
+/// `O_NONBLOCK` as the integer bit `fcntl(F_SETFL)` expects. Derived from
+/// std's per-OS `O` struct so the value stays correct across targets instead of
+/// hard-coding 0x800 (Linux) / 0x4 (BSD/macOS).
+fn nonblockFlagBit() c_int {
+    const flags: std.posix.O = .{ .NONBLOCK = true };
+    return switch (@bitSizeOf(std.posix.O)) {
+        32 => @intCast(@as(u32, @bitCast(flags))),
+        64 => @intCast(@as(u64, @bitCast(flags))),
+        else => @compileError("unexpected std.posix.O bit width"),
+    };
+}
+
+/// Fallback when the fd cannot be switched to nonblocking: the pre-#798 shape,
+/// where POLLOUT plus a `<= PIPE_BUF` blocking write bounds the call to the
+/// deadline plus at most one write slot. Kept so a `fcntl` failure degrades to
+/// the documented weaker bound instead of an unbounded write.
+fn writeStdioBoundedBlocking(
+    io: std.Io,
+    file: std.Io.File,
+    bytes: []const u8,
+    start_time: std.Io.Timestamp,
+    timeout_ns: i96,
+) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        if (start_time.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds >= timeout_ns) {
+            return error.Timeout;
+        }
+        var poll_fds: [1]std.posix.pollfd = .{
+            .{ .fd = file.handle, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        const ready = std.posix.poll(&poll_fds, 50) catch return error.McpTransportWriteFailed;
+        if (ready == 0) continue;
+        if ((poll_fds[0].revents & std.posix.POLL.OUT) == 0) return error.McpServerCrashed;
         const chunk_len = @min(bytes.len - written, pipe_buf_bytes);
         const rc = std.c.write(file.handle, bytes.ptr + written, chunk_len);
         if (rc < 0) {
@@ -1397,4 +1461,83 @@ test "writeStdioBounded delivers small writes promptly (#769)" {
     var buf: [64]u8 = undefined;
     const n = try std.posix.read(fds[0], &buf);
     try std.testing.expectEqualStrings(payload, buf[0..n]);
+}
+
+test "writeStdioBounded is strict when the pipe has less than PIPE_BUF free (#798)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // The old shape polled for POLLOUT and then issued a blocking write of up
+    // to PIPE_BUF. POLLOUT fires as soon as ANY space frees, so a pipe with
+    // fewer than PIPE_BUF bytes of headroom could still park that write.
+    //
+    // Fill the pipe until a nonblocking write reports EAGAIN (buffer full),
+    // then drain exactly one byte. POLLOUT is now ready with only 1 byte free;
+    // a blocking write of PIPE_BUF would park until the reader drains the rest.
+    // The nonblocking implementation must accept the 1-byte slot and then keep
+    // polling under the deadline.
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    // Fill through a nonblocking fd: the fill loop must observe EAGAIN, and a
+    // blocking fd would park on the first full-buffer write.
+    const original_flags = std.c.fcntl(fds[1], std.c.F.GETFL);
+    if (original_flags < 0) return error.SkipZigTest;
+    if (std.c.fcntl(fds[1], std.c.F.SETFL, original_flags | nonblockFlagBit()) < 0) return error.SkipZigTest;
+    defer _ = std.c.fcntl(fds[1], std.c.F.SETFL, original_flags);
+
+    var fill: [4096]u8 = undefined;
+    @memset(&fill, 'f');
+    while (true) {
+        const rc = std.c.write(fds[1], &fill, fill.len);
+        if (rc < 0) break; // EAGAIN: pipe buffer is full
+    }
+    // Hand the fd back in blocking mode for the call under test.
+    if (std.c.fcntl(fds[1], std.c.F.SETFL, original_flags) < 0) return error.SkipZigTest;
+    var one: [1]u8 = undefined;
+    _ = try std.posix.read(fds[0], &one);
+
+    // Only one byte is free. A PIPE_BUF payload needs many more.
+    const payload = try std.testing.allocator.alloc(u8, pipe_buf_bytes + 1);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    const timeout_ns: i96 = 20 * std.time.ns_per_ms;
+    try std.testing.expectError(
+        error.Timeout,
+        writeStdioBounded(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, payload, start, timeout_ns),
+    );
+}
+
+test "writeStdioBounded restores the fd's blocking mode on every path (#798)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    const before = std.c.fcntl(fds[1], std.c.F.GETFL);
+    if (before < 0) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c_int, 0), before & nonblockFlagBit());
+
+    // Success path.
+    const start = std.Io.Timestamp.now(io, .awake);
+    try writeStdioBounded(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, "hi\n", start, std.time.ns_per_s);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fds[1], std.c.F.GETFL) & nonblockFlagBit());
+
+    // Timeout path: a payload far larger than the pipe under a tiny deadline.
+    const payload = try std.testing.allocator.alloc(u8, 1 << 16);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+    const timeout_start = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(
+        error.Timeout,
+        writeStdioBounded(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, payload, timeout_start, 5 * std.time.ns_per_ms),
+    );
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fds[1], std.c.F.GETFL) & nonblockFlagBit());
 }

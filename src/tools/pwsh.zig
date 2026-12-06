@@ -71,6 +71,16 @@ pub const Backend = struct {
         return false;
     }
 
+    /// PowerShell has no `BASH_ENV`/function-export equivalent that runs before
+    /// a `-Command` script, and its `Function:` drives are per-runspace. The
+    /// Bash-side hook exists because an inherited environment CAN plant a
+    /// function ahead of the guard preamble (#788); there is no such vector
+    /// here, so nothing is removed. Declared to satisfy the `shell.Impl`
+    /// backend contract.
+    pub fn sanitizeContainedEnv(env_map: *std.process.Environ.Map) void {
+        _ = env_map;
+    }
+
     /// Prefix `command` with `_zay_root` (the canonicalized project root via
     /// `[System.IO.Path]::GetFullPath`, single-quoted and quote-doubled for PowerShell)
     /// and the `Set-Location`/`Push-Location`/`Pop-Location` guard functions.

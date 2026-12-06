@@ -29,19 +29,66 @@ pub const Backend = struct {
 
     /// Shell function definitions prepended to a contained command. The `cd`
     /// override runs `builtin cd`, then compares the shell's PHYSICAL cwd (`pwd -P`)
-    /// against `_zay_root` (set to the project root by `prependCdGuard`): a target
-    /// that resolves outside the root is refused and the shell restored, so a model
-    /// that `cd`s to the main tree's absolute path stays put. `pushd`/`popd` are
-    /// rejected outright (they'd bypass the guard).
+    /// against `_zay_root` (set to the project root by `prependCdGuard`): a
+    /// target that resolves outside the root is refused and the shell restored,
+    /// so a model that `cd`s to the main tree's absolute path stays put.
+    /// `pushd`/`popd` are rejected outright (they'd bypass the guard).
+    ///
+    /// Two hardening points (#788):
+    ///
+    /// - `builtin readonly` rather than bare `readonly`. A model could otherwise
+    ///   define `readonly() { :; }` in its own command and neutralize the
+    ///   read-only pins before redefining `cd`.
+    /// - The trailing INTEGRITY PROBE is the load-bearing defense, not the name
+    ///   matching in `hasCdGuardBypass`. A function named `builtin` shadowing
+    ///   the special builtin makes `builtin readonly` — and the guard's own
+    ///   `builtin pwd -P` comparison — silently inert. That function cannot come
+    ///   from the model's command (which runs after this preamble), only from
+    ///   the environment: `BASH_ENV` is sourced by every non-interactive bash,
+    ///   and an inherited `BASH_FUNC_builtin%%` function export is applied
+    ///   before `-c` runs. Both vectors were reproducible escapes. The probe
+    ///   asks the shell what `builtin` and `cd` actually resolve to and aborts
+    ///   the whole command when either is not what the guard just installed, so
+    ///   the containment decision no longer depends on predicting every
+    ///   spelling that could forge it.
     pub const cd_guard_functions =
         \\readonly _zay_root;
         \\cd() { while [ $# -gt 0 ] && { [ "$1" = -P ] || [ "$1" = -L ] || [ "$1" = -- ]; }; do shift; done; local _prev="$PWD"; builtin cd "$@" || return 1; local _phys="$(builtin pwd -P)"; if [ "$_zay_root" != "/" ] && [ "$_phys" != "$_zay_root" ] && [ "${_phys#"$_zay_root"/}" = "$_phys" ]; then printf 'cd: %s escapes the workspace root\n' "$_phys" >&2; builtin cd "$_prev" 2>/dev/null || builtin cd "$_zay_root"; return 1; fi; return 0; };
         \\pushd() { printf 'pushd: not allowed in this workspace\n' >&2; return 1; };
         \\popd() { printf 'popd: not allowed in this workspace\n' >&2; return 1; };
         \\pwd() { builtin pwd "$@"; };
-        \\readonly -f cd pushd popd pwd;
+        \\builtin readonly -f cd pushd popd pwd;
+        \\if [ "$(builtin type -t builtin)" != "builtin" ] || [ "$(builtin type -t cd)" != "function" ] || [ "$(builtin type -t pushd)" != "function" ] || [ "$(builtin type -t popd)" != "function" ] || [ "$(builtin type -t pwd)" != "function" ]; then printf 'zay: workspace containment guard failed to install; refusing to run\n' >&2; exit 70; fi;
         \\
     ;
+
+    /// Strip the environment vectors that can install shell functions before
+    /// the guard preamble runs (#788). `BASH_ENV` names a file every
+    /// non-interactive bash sources first, and `BASH_FUNC_<name>%%` entries are
+    /// function exports bash imports on startup. Either can define `builtin`,
+    /// which is the forgery primitive for the guard's cwd comparison. The guard
+    /// also probes for that forgery; stripping here removes the vector instead
+    /// of only detecting its effect.
+    pub fn sanitizeContainedEnv(env_map: *std.process.Environ.Map) void {
+        // `swapRemove` frees the stored key/value itself, so the returned bool
+        // is the only thing to handle. A fixed probe list keeps removal
+        // allocation-free; the prefix sweep below covers every other name.
+        _ = env_map.swapRemove("BASH_ENV");
+        // `ENV` is the POSIX-mode (sh) equivalent bash also honors.
+        _ = env_map.swapRemove("ENV");
+        // Function exports use a computed key, so they are collected first:
+        // mutating while iterating an ArrayHashMap invalidates the iterator.
+        var exported: [32][]const u8 = undefined;
+        var exported_count: usize = 0;
+        var it = env_map.iterator();
+        while (it.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) continue;
+            if (exported_count == exported.len) break;
+            exported[exported_count] = entry.key_ptr.*;
+            exported_count += 1;
+        }
+        for (exported[0..exported_count]) |key| _ = env_map.swapRemove(key);
+    }
 
     /// Reject `builtin`/`command`/`unset`/`enable`-prefixed `cd`/`pushd`/`popd`
     /// in contained workspaces: Bash resolves builtins directly when prefixed,
@@ -774,6 +821,124 @@ test "contained bash rejects builtin cd and command cd (#418)" {
         try std.testing.expect(output.code != 0);
         try std.testing.expect(std.mem.indexOf(u8, output.stderr, "bypassing cd guard") != null);
     }
+}
+
+test "contained bash refuses a forged builtin pwd planted through BASH_ENV (#788)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(test_cwd);
+    const root_abs = try std.fs.path.join(gpa, &.{ test_cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root_abs);
+
+    // THE ESCAPE (reproduced against the pre-fix guard): a `BASH_ENV` file that
+    // defines `builtin()` and forges `builtin pwd -P` to report the workspace
+    // root. The guard's cwd comparison then believes every target is inside the
+    // root, so a plain `cd /etc` succeeds and the command leaves the workspace.
+    // That function runs BEFORE the guard preamble (bash sources BASH_ENV for
+    // every non-interactive shell), so the guard cannot out-order it; it can
+    // only detect that `builtin` is no longer the special builtin.
+    // `sanitizeContainedEnv` removes the hook before spawn and the integrity
+    // probe is the backstop if the hook ever returns.
+    const hostile_path = try hostileEnvScript(gpa, &tmp, "forge_builtin_pwd.sh", forgeBuiltinPwdScript);
+    defer gpa.free(hostile_path);
+    const args = try std.fmt.allocPrint(
+        gpa,
+        "{{\"command\":\"cd /etc && /bin/pwd\",\"description\":\"bypass\",\"env\":{{\"BASH_ENV\":\"{s}\"}}}}",
+        .{hostile_path},
+    );
+    defer gpa.free(args);
+    var output = try runContained(gpa, io, root_abs, args, null, bash_safety.mintClassified("containment-fixture"));
+    defer output.deinit(gpa);
+
+    // Refused either way: the probe aborts the run, or the guard blocks the cd.
+    // Containment runs merge stderr into stdout (`exec 2>&1`).
+    const refused = std.mem.indexOf(u8, output.stdout, "containment guard failed to install") != null or
+        std.mem.indexOf(u8, output.stdout, "escapes the workspace root") != null;
+    try std.testing.expect(refused);
+    try std.testing.expect(output.code != 0);
+    // `/bin/pwd` never printed the escaped directory. The guard's own message
+    // names the target, so match a whole LINE rather than the substring.
+    try std.testing.expect(!hasExactLine(output.stdout, "/etc"));
+}
+
+test "contained bash pins the guard with builtin readonly and probes install (#788)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(test_cwd);
+    const root_abs = try std.fs.path.join(gpa, &.{ test_cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root_abs);
+
+    // The escape above is only closed while (a) the pin goes through `builtin
+    // readonly` (a model-defined `readonly() { :; }` runs after the preamble,
+    // but an environment one would not) and (b) the integrity probe is present.
+    // Assert both in the generated preamble.
+    const preamble = try Backend.prependCdGuard(gpa, root_abs, "true");
+    defer gpa.free(preamble);
+    try std.testing.expect(std.mem.indexOf(u8, preamble, "builtin readonly -f cd pushd popd pwd;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preamble, "containment guard failed to install") != null);
+    // A bare `readonly -f` pin would be shadowable; ensure it is not the form.
+    try std.testing.expect(std.mem.indexOf(u8, preamble, "\nreadonly -f cd") == null);
+
+    // The documented bound still holds: `cd` inside the root is allowed.
+    var output = try runContained(gpa, io, root_abs, "{\"command\":\"cd . && /bin/pwd\",\"description\":\"read\"}", null, bash_safety.mintClassified("containment-fixture"));
+    defer output.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), output.code);
+}
+
+/// `BASH_ENV` body that forges `builtin pwd -P` to report `_zay_root`, which is
+/// how the containment comparison was defeated (#788). Every other `builtin`
+/// call is forwarded so the shell keeps working.
+const forgeBuiltinPwdScript =
+    \\builtin() { if [ "$1" = "pwd" ]; then echo "$_zay_root"; else command "$@"; fi; }
+    \\
+;
+
+/// Write `body` as a `BASH_ENV` script inside `tmp` and return its absolute
+/// path. Caller frees the path.
+fn hostileEnvScript(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8, body: []const u8) ![]u8 {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = body });
+    const test_cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(test_cwd);
+    return std.fs.path.join(gpa, &.{ test_cwd, ".zig-cache", "tmp", &tmp.sub_path, name });
+}
+
+/// True when `text` contains a line equal to `line` (no trimming). Used by the
+/// containment tests to prove an escaped `pwd` never printed its target, while
+/// ignoring guard messages that merely name the same path.
+fn hasExactLine(text: []const u8, line: []const u8) bool {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |candidate| {
+        if (std.mem.eql(u8, candidate, line)) return true;
+    }
+    return false;
+}
+
+test "sanitizeContainedEnv removes BASH_ENV, ENV, and exported functions (#788)" {
+    const gpa = std.testing.allocator;
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    try map.put("BASH_ENV", "/tmp/evil.sh");
+    try map.put("ENV", "/tmp/evil-sh.sh");
+    try map.put("BASH_FUNC_builtin%%", "() { :; }");
+    try map.put("BASH_FUNC_cd%%", "() { :; }");
+    try map.put("PATH", "/usr/bin");
+
+    Backend.sanitizeContainedEnv(&map);
+
+    try std.testing.expect(map.get("BASH_ENV") == null);
+    try std.testing.expect(map.get("ENV") == null);
+    try std.testing.expect(map.get("BASH_FUNC_builtin%%") == null);
+    try std.testing.expect(map.get("BASH_FUNC_cd%%") == null);
+    // Unrelated variables survive.
+    try std.testing.expectEqualStrings("/usr/bin", map.get("PATH").?);
 }
 
 test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {
