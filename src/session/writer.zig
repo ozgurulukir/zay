@@ -171,7 +171,7 @@ pub const SessionWriter = struct {
             // lost, not which subsystem logged it. The entries are freed below
             // and this is the last chance to surface them (#774).
             log.warn(
-                "Session ended with {d} message(s) not saved ({s}). The transcript on disk is incomplete.",
+                "Session ended with {d} item(s) not saved ({s}). The transcript on disk is incomplete.",
                 .{ unwritten_count, @errorName(failure) },
             );
         }

@@ -1952,8 +1952,8 @@ test "plugin_api: sanitizePath honors the dispatch context cwd" {
     try std.Io.Dir.cwd().createDirPath(io, fake_worktree);
     defer std.Io.Dir.cwd().deleteTree(io, fake_worktree) catch {};
 
-    // A dispatch cwd is absolute; `std.fs.path.resolve` alone would leave a
-    // relative fixture relative, and `sanitizePath` asserts the invariant.
+    // A dispatch cwd is absolute, so build the fixture from the process cwd
+    // rather than a bare relative path; the assertion below pins that.
     const root = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(root);
     const abs_worktree = try std.fs.path.join(gpa, &.{ root, fake_worktree });

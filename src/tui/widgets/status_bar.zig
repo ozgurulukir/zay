@@ -7,7 +7,7 @@
 //! width).
 
 const std = @import("std");
-const assert = std.debug.assert;
+
 const text_fit = @import("../text_fit.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -159,7 +159,11 @@ pub fn layoutSegments(
                     if (@intFromEnum(cand.priority) > priority_ceiling) continue;
                     const text = selectSegmentText(cand, attempt) orelse continue;
                     const w = segmentWidth(cand, attempt);
-                    assert(w != 0);
+                    // Same predicate as `countActive`/`measure.needed`: a
+                    // non-empty but zero-width segment must be skipped here too,
+                    // or `idx` overruns the `active_count`-sized buffer in
+                    // ReleaseFast (the assert this replaces was compiled out).
+                    if (w == 0) continue;
                     const gap: u16 = if (idx > 0) cand.gap_before else 0;
                     segs[idx] = .{ .text = text, .style = cand.style, .width = w, .gap_before = gap, .target = cand.target };
                     drawn_width +|= gap +| w;
