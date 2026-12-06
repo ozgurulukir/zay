@@ -26,7 +26,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (test_files.items.len == 0) {
         std.debug.print("Usage: lua-test-runner <test-file.lua> [test-file.lua ...]\n", .{});
-        std.process.exit(0);
+        // A vacuous pass would hide broken build.zig argument wiring (#776).
+        std.process.exit(2);
     }
 
     const all_passed = try lua_test_runner.runTestFiles(allocator, init.io, test_files.items);

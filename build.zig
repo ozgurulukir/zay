@@ -344,16 +344,32 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_lua_tests = b.addRunArtifact(lua_test_exe);
-        // Pass test file paths as arguments
-        run_lua_tests.addArg("plugins/packages/hello-world/test.lua");
-        run_lua_tests.addArg("plugins/packages/search-tools/test.lua");
-        run_lua_tests.addArg("plugins/packages/todo/test.lua");
-        run_lua_tests.addArg("plugins/packages/file-tools/test.lua");
-        run_lua_tests.addArg("plugins/packages/git-tools/test.lua");
-        run_lua_tests.addArg("plugins/packages/file-watcher/test.lua");
-        run_lua_tests.addArg("plugins/packages/path-tools/test.lua");
-        run_lua_tests.addArg("plugins/packages/modular-demo/test.lua");
-        run_lua_tests.addArg("plugins/packages/sitting-duck/test.lua");
+        // Discover every `plugins/packages/*/test.lua` at configure time so a
+        // newly added plugin cannot ship untested just because nobody updated
+        // a hardcoded list (#776).
+        var packages_dir = b.build_root.handle.openDir(b.graph.io, "plugins/packages", .{ .iterate = true }) catch
+            @panic("plugins/packages directory is missing");
+        defer packages_dir.close(b.graph.io);
+        var plugin_names: std.ArrayList([]const u8) = .empty;
+        defer plugin_names.deinit(b.allocator);
+        var it = packages_dir.iterate();
+        while (it.next(b.graph.io) catch @panic("iterate plugins/packages failed")) |entry| {
+            if (entry.kind != .directory) continue;
+            const rel = std.fs.path.join(b.allocator, &.{ entry.name, "test.lua" }) catch continue;
+            defer b.allocator.free(rel);
+            packages_dir.access(b.graph.io, rel, .{}) catch continue;
+            const name = b.allocator.dupe(u8, entry.name) catch continue;
+            plugin_names.append(b.allocator, name) catch @panic("OOM collecting plugin tests");
+        }
+        if (plugin_names.items.len == 0) @panic("no plugin test.lua files found under plugins/packages");
+        std.mem.sort([]const u8, plugin_names.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, c: []const u8) bool {
+                return std.mem.lessThan(u8, a, c);
+            }
+        }.lessThan);
+        for (plugin_names.items) |name| {
+            run_lua_tests.addArg(b.fmt("plugins/packages/{s}/test.lua", .{name}));
+        }
         lua_test_step.dependOn(&run_lua_tests.step);
     }
 

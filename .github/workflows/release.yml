@@ -165,12 +165,20 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: zig build install ${{ matrix.target_arg }} -Doptimize=ReleaseFast -Dversion="$VERSION" --prefix dist
 
-      # Real runtime validation on the target OS (the Windows binary is not
-      # runnable from the bash shell, so it is build-only).
+      # Real runtime validation on the target OS.
       - name: Runtime smoke
         if: runner.os != 'Windows'
         shell: bash
         run: dist/bin/${{ matrix.bin }} --version
+
+      # The .exe cannot run from bash, but it must still be executed before
+      # publication so a load-time link/startup failure is caught here (#776).
+      - name: Runtime smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "dist/bin/${{ matrix.bin }}" --version
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed (exit $LASTEXITCODE)" }
 
       - name: Rename binary
         shell: bash
