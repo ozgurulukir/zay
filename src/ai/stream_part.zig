@@ -347,3 +347,70 @@ test "Source.next joins multi-line data events at blank-line boundary (#538)" {
     try std.testing.expect((try source.next(gpa)) == null);
     try std.testing.expect(source.saw_done);
 }
+
+test "Source.next drops an unbalanced payload when [DONE] arrives (#789)" {
+    const gpa = std.testing.allocator;
+
+    // The payload never closes its JSON object. Before #770 this hard-failed
+    // the turn's parse *after* deltas had already streamed to the user; the
+    // framer must instead drop the buffered event at `[DONE]` and end the
+    // stream cleanly, with nothing yielded and nothing after the sentinel.
+    const sse_input =
+        \\data: {"id":"r1","delta":"partial
+        \\data: [DONE]
+        \\data: {"ignored": 1}
+    ;
+
+    var reader = std.Io.Reader.fixed(sse_input);
+    var source: Source = .{ .reader = &reader };
+
+    const first = try source.next(gpa);
+    defer if (first) |f| gpa.free(f);
+    try std.testing.expect(first == null);
+    try std.testing.expect(source.saw_done);
+
+    const after = try source.next(gpa);
+    try std.testing.expect(after == null);
+}
+
+test "Source.next drops an unbalanced multi-line payload at [DONE] (#789)" {
+    const gpa = std.testing.allocator;
+
+    // Two `data:` lines joined with '\n' form one event whose join is still
+    // unbalanced. The whole event is buffered, then dropped at the sentinel.
+    const sse_input =
+        \\data: {"a": 1,
+        \\data: "b": 2
+        \\data: [DONE]
+    ;
+
+    var reader = std.Io.Reader.fixed(sse_input);
+    var source: Source = .{ .reader = &reader };
+
+    const first = try source.next(gpa);
+    defer if (first) |f| gpa.free(f);
+    try std.testing.expect(first == null);
+    try std.testing.expect(source.saw_done);
+}
+
+test "Source.next still yields a balanced payload that precedes [DONE] (#789)" {
+    const gpa = std.testing.allocator;
+
+    // The guard must not drop well-formed traffic: a complete event before the
+    // sentinel is yielded, and the sentinel then ends the stream.
+    const sse_input =
+        \\data: {"ok":true}
+        \\data: [DONE]
+    ;
+
+    var reader = std.Io.Reader.fixed(sse_input);
+    var source: Source = .{ .reader = &reader };
+
+    const first = try source.next(gpa);
+    defer if (first) |f| gpa.free(f);
+    try std.testing.expect(first != null);
+    try std.testing.expectEqualStrings("{\"ok\":true}", first.?);
+
+    try std.testing.expect(try source.next(gpa) == null);
+    try std.testing.expect(source.saw_done);
+}
