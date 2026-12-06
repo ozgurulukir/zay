@@ -200,6 +200,75 @@ fn isSelectQuery(sql: []const u8) bool {
     return std.ascii.eqlIgnoreCase(first, "select") or std.ascii.eqlIgnoreCase(first, "with");
 }
 
+/// Side-effecting functions and clauses that a keyword scan cannot see (#799).
+///
+/// `SELECT nextval('s')`, `SELECT setval(...)`, `SELECT dblink_exec(...)`, and
+/// `SELECT pg_terminate_backend(...)` all mutate state while parsing as a
+/// plain read; `SELECT ... FOR UPDATE` takes row locks. This is defense in
+/// depth, not an authz boundary — `action='exec'` is unrestricted by design —
+/// so the table errs toward false positives and stays a name list rather than
+/// a parser.
+const side_effecting_functions = [_][]const u8{
+    // Sequences.
+    "nextval",                             "setval",
+    // Remote execution / extension escape hatches.
+    "dblink_exec",                         "dblink_connect",
+    // Server control.
+    "pg_terminate_backend",                "pg_cancel_backend",
+    "pg_reload_conf",                      "pg_rotate_logfile",
+    "pg_switch_wal",                       "pg_create_restore_point",
+    "pg_promote",                          "pg_drop_replication_slot",
+    "pg_create_physical_replication_slot", "pg_create_logical_replication_slot",
+    // Filesystem / large-object / maintenance side effects.
+    "lo_import",                           "lo_export",
+    "lo_unlink",                           "pg_read_file",
+    "pg_read_binary_file",                 "pg_ls_dir",
+    "pg_stat_reset",                       "pg_stat_reset_shared",
+    "pg_stat_reset_single_table_counters", "pg_import_system_collations",
+    // Advisory locks and notification are session-state writes.
+    "pg_advisory_lock",                    "pg_advisory_xact_lock",
+    "pg_try_advisory_lock",                "pg_notify",
+    "set_config",
+    // SQLite family.
+                             "load_extension",
+};
+
+/// True when a depth-0 statement verb is followed by `INTO` (a write on the
+/// Postgres/MySQL families) or by `FOR UPDATE`/`FOR SHARE`/`LOCK` (a locking
+/// read). Both forms keep the leading verb `SELECT`, so `isSelectQuery`
+/// accepts them.
+fn hasWriteClause(tokens: []const SqlToken) bool {
+    var index: usize = 0;
+    while (index < tokens.len) : (index += 1) {
+        const token = tokens[index];
+        if (token.kind != .word or token.depth != 0) continue;
+        if (token.isWord("into")) return true;
+        if (token.isWord("for") and index + 1 < tokens.len) {
+            const next = tokens[index + 1];
+            if ((next.isWord("update") or next.isWord("share") or next.isWord("no")) and next.depth == 0) return true;
+        }
+    }
+    return false;
+}
+
+/// True when `tokens[index]` is the name of a side-effecting function, i.e. a
+/// word immediately followed by `(` (optionally schema-qualified as
+/// `pg_catalog.nextval`).
+fn isSideEffectingCall(tokens: []const SqlToken, index: usize) bool {
+    const token = tokens[index];
+    if (token.kind != .word) return false;
+    var name = token.text;
+    // `schema.func(...)`: match the trailing component.
+    if (index >= 2 and tokens[index - 1].isSymbol('.') and tokens[index - 2].kind == .word) name = token.text;
+    var is_call = false;
+    if (index + 1 < tokens.len) is_call = tokens[index + 1].isSymbol('(');
+    if (!is_call) return false;
+    for (side_effecting_functions) |function| {
+        if (std.ascii.eqlIgnoreCase(name, function)) return true;
+    }
+    return false;
+}
+
 /// Reject data-modifying statements on the read-only `query` path (#768).
 /// A `WITH`-leading statement can hide a mutation: SQLite accepts
 /// `WITH d AS (SELECT 1) DELETE FROM t`, and Postgres-family backends allow
@@ -230,6 +299,26 @@ fn containsDataModifyingKeyword(sql: []const u8) bool {
         // can only mean that form — a subquery's `INTO` is at depth > 0, and
         // `INSERT INTO` is already rejected by the forbidden list (#788).
         if (token.isWord("into") and token.depth == 0) return true;
+    }
+    return false;
+}
+
+/// True when a read-only `SELECT`/`WITH` statement still writes through a
+/// side-effecting function or a locking/writing clause (#799). Kept separate
+/// from `containsDataModifyingKeyword` so the tool can name the specific
+/// reason it refused the statement.
+///
+/// `SqlScanner` has no lookahead, so the statement's tokens are collected and
+/// then scanned.
+fn containsSideEffect(gpa: std.mem.Allocator, sql: []const u8) !bool {
+    var scanner = SqlScanner{ .sql = sql };
+    var tokens: std.ArrayListUnmanaged(SqlToken) = .empty;
+    defer tokens.deinit(gpa);
+    while (scanner.next()) |token| try tokens.append(gpa, token);
+    const collected = tokens.items;
+    if (hasWriteClause(collected)) return true;
+    for (collected, 0..) |_, index| {
+        if (isSideEffectingCall(collected, index)) return true;
     }
     return false;
 }
@@ -1082,6 +1171,9 @@ pub fn runTool(
             if (containsDataModifyingKeyword(sql)) {
                 return common.failFmt(gpa, 2, "Database query must not modify data; use action='exec' for writes.\n", .{});
             }
+            if (try containsSideEffect(gpa, sql)) {
+                return common.failFmt(gpa, 2, "Database query must not run side-effecting functions or locking clauses; use action='exec' for writes.\n", .{});
+            }
             if (try containsProtectedResultTable(gpa, sql)) {
                 return common.failFmt(gpa, 2, "Large tool-result tables are private; use action='search_tool_result' or 'read_tool_result' with the result id from the tool output.\n", .{});
             }
@@ -1218,6 +1310,52 @@ test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" 
     };
     for (allowed) |sql| {
         try std.testing.expect(!containsDataModifyingKeyword(sql));
+    }
+}
+
+test "containsSideEffect rejects side-effecting SELECT functions and locking clauses (#799)" {
+    const blocked = [_][]const u8{
+        "SELECT nextval('s')",
+        "SELECT setval('s', 1)",
+        "SELECT pg_catalog.nextval('s')",
+        "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
+        "SELECT pg_terminate_backend(1234)",
+        "SELECT pg_reload_conf()",
+        "SELECT lo_import('/etc/passwd')",
+        "SELECT pg_read_file('/etc/passwd')",
+        "SELECT set_config('a', 'b', false)",
+        "SELECT load_extension('evil')",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t FOR SHARE",
+        "SELECT * FROM t FOR NO KEY UPDATE",
+        "WITH d AS (SELECT 1) SELECT * FROM t FOR UPDATE",
+        // A side effect inside a subquery still runs.
+        "SELECT (SELECT nextval('s'))",
+        // Function name in a nested expression.
+        "SELECT * FROM t WHERE id = nextval('s')",
+    };
+    for (blocked) |sql| {
+        try std.testing.expect(try containsSideEffect(std.testing.allocator, sql));
+    }
+
+    const allowed = [_][]const u8{
+        "SELECT 1",
+        "SELECT count(*) FROM sessions",
+        "SELECT * FROM t WHERE name = 'nextval'",
+        "SELECT * FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT coalesce(a, b) FROM t",
+        // `update` as a column name (not a depth-0 keyword followed by a
+        // write clause) must not trip the clause check.
+        "SELECT last_update FROM t",
+        // A subquery alias named `for` is not a locking clause.
+        "SELECT * FROM (SELECT 1 AS for) x",
+        // `FOR` inside a string literal never reaches the token list.
+        "SELECT * FROM t WHERE note = 'FOR UPDATE'",
+        // Postgres cast syntax and array literals.
+        "SELECT nextval::text FROM t",
+    };
+    for (allowed) |sql| {
+        try std.testing.expect(!try containsSideEffect(std.testing.allocator, sql));
     }
 }
 
