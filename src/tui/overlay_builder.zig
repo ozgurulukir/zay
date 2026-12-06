@@ -435,7 +435,10 @@ test "the at-search popup draws the notice row and omits it when unset" {
     defer arena.deinit();
 
     // With a notice: the drawn rows hold both results, then the `!` notice row
-    // on the row the panel reserves for it (never displacing a result, #765).
+    // on the row the panel reserves for it. The panel is sized to fit every
+    // result here, so this pins the App → rows → widget seam; the overflow case
+    // (more results than fit, where the reserved row must not be displaced) is
+    // covered at the widget level in `at_search.zig`.
     at_search_app.setSearchNotice(&app, "Search error: timeout");
     try expectAtRows(&app, arena.allocator(), &.{ "src/agent.zig", "src/ai.zig", "! Search error: timeout" });
 

@@ -933,7 +933,11 @@ test "reflatten keeps the published layout intact when an allocation fails" {
 
         if (result) |_| {
             // The sweep reached the first index past the rebuild's last
-            // allocation: every non-empty search must have failed once.
+            // allocation: every non-empty search must have failed once. A
+            // `fail_index` of 0 means the rebuild allocated nothing through
+            // `state.gpa`, so the OOM path was never exercised — fail loudly
+            // instead of passing vacuously.
+            try std.testing.expect(fail_index > 0);
             try std.testing.expect(failing.has_induced_failure == false);
             try std.testing.expectEqual(@as(usize, 1), state.visible.len);
             return;

@@ -207,6 +207,37 @@ test "rendersNotice_whenResultsPresentAndNoticePresent" {
     try std.testing.expectEqualStrings("! Search error: timeout", std.mem.trimEnd(u8, panel.readRow(&inner_surface, 2, &buf), " "));
 }
 
+test "rendersNotice_whenResultsOverflowTheViewport (#765)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // More results than fit: the reserved notice row must not be displaced by a
+    // full result viewport (#765). A 2-row inner height with a notice leaves
+    // list_height = 1, so exactly one result shows and the notice takes the
+    // last row instead of being pushed off the bottom.
+    const results = [_][]const u8{ "src/a", "src/b", "src/c", "src/d", "src/e" };
+    var content: Content = .{ .results = &results, .selection = 0, .query = "src", .notice = "Search error: timeout" };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 4 }, // 2 inner rows after the border
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const outer_surface = try content.widget().draw(ctx);
+    try std.testing.expect(outer_surface.children.len > 0);
+    const inner_surface = outer_surface.children[0].surface;
+    try std.testing.expectEqual(@as(u16, 2), inner_surface.size.height);
+
+    var buf: [64]u8 = undefined;
+    // Row 0 holds the single visible result; the last row is the notice, never
+    // a second result.
+    const row0 = std.mem.trim(u8, panel.readRow(&inner_surface, 0, &buf), " ");
+    try std.testing.expect(std.mem.startsWith(u8, row0, "src/a"));
+    const row1 = std.mem.trimEnd(u8, panel.readRow(&inner_surface, 1, &buf), " ");
+    try std.testing.expectEqualStrings("! Search error: timeout", row1);
+}
+
 fn expectNoRgbCells(surface: vxfw.Surface) !void {
     for (surface.buffer) |cell| {
         try std.testing.expect(cell.style.fg != .rgb);
