@@ -137,6 +137,12 @@ jobs:
         shell: bash
         run: python3 scripts/test_check_boundaries.py
 
+      # The slugger is the part of the doc gate that can silently *accept* a
+      # broken anchor, so it gets its own fixture-based tests (#792).
+      - name: Doc link checker self-tests
+        shell: bash
+        run: python3 scripts/test_check_doc_links.py
+
       # Every store.json entry must match the bytes and version at its pinned
       # commit; on main, also require the catalog to match HEAD so package
       # updates cannot silently drift behind the remote store.
@@ -148,3 +154,96 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: python3 scripts/sync-plugin-catalog.py --check-head
+
+  # `scripts/verify_plugin_quality.ps1` and the Windows runtime smoke step were
+  # written on a POSIX box and could only be reviewed statically (#792). Run the
+  # quality gate on a real Windows runner so a broken `rg` exit-code branch, a
+  # missing `pwsh`, or a bad path separator fails here instead of in a release.
+  windows-gates:
+    name: windows quality gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Cache Zig toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
+
+      - name: Install Zig 0.16.0
+        shell: bash
+        env:
+          ZIG_INSTALL_DIR: ${{ runner.temp }}/zig-toolchain
+        run: bash scripts/install-zig.sh windows-x86_64
+
+      - name: Cache Zig package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/AppData/Local/zig
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: zig-pkg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch dependencies
+        shell: bash
+        run: zig build --fetch
+
+      # ripgrep ships on windows-latest, but assert it so a runner-image change
+      # surfaces as a clear error rather than a confusing exit-2 branch.
+      - name: Require ripgrep
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) { throw "rg is required by verify_plugin_quality.ps1" }
+
+      # -SkipBuild: the suites already run in the `test` job above; this job
+      # exists to prove the PowerShell gate itself executes correctly.
+      - name: Plugin quality gate
+        shell: pwsh
+        run: ./scripts/verify_plugin_quality.ps1 -SkipBuild
+
+      # Exercise the failing branch: a forbidden phrase must make the gate
+      # throw rather than pass. The probe file lives in docs/plugins/ so it can
+      # never collide with real plugin directories or the plugin-test gate.
+      - name: Quality gate rejects forbidden text
+        shell: pwsh
+        run: |
+          $probe = "docs/plugins/zz-gate-probe.md"
+          Set-Content -Path $probe -Value "run cp -r here"
+          try {
+            ./scripts/verify_plugin_quality.ps1 -SkipBuild
+            throw "gate passed with forbidden text present"
+          } catch {
+            if ("$_" -notmatch "Forbidden plugin documentation text") { throw }
+            Write-Host "gate correctly rejected forbidden text"
+          } finally {
+            Remove-Item -Force $probe
+          }
+
+      # The rg exit-2 branch: an unreadable scan path must fail the gate, not
+      # silently pass as "no matches". Run a copy of the script so the tracked
+      # file is never modified during the job.
+      - name: Quality gate rejects an unreadable scan path
+        shell: pwsh
+        run: |
+          $original = Get-Content ./scripts/verify_plugin_quality.ps1 -Raw
+          $broken = $original -replace '@\("docs/plugins", "plugins"\)', '@("docs/does-not-exist")'
+          if ($broken -eq $original) { throw "fixture edit did not apply" }
+          Set-Content -Path ./verify-plugin-quality-probe.ps1 -Value $broken
+          try {
+            ./verify-plugin-quality-probe.ps1 -SkipBuild
+            throw "gate passed with an unreadable scan path"
+          } catch {
+            if ("$_" -notmatch "rg failed") { throw }
+            Write-Host "gate correctly rejected an unreadable path"
+          } finally {
+            Remove-Item -Force ./verify-plugin-quality-probe.ps1
+          }
+
+      # The Windows runtime smoke step in release.yml runs this exact command;
+      # build and run it here so the step is proven, not just reviewed.
+      - name: Build and run the Windows binary
+        shell: bash
+        run: |
+          zig build install -Dtarget=x86_64-windows -Doptimize=ReleaseFast --prefix dist
+          dist/bin/zay.exe --version
