@@ -346,14 +346,21 @@ pub const SessionBackend = struct {
 
     pub fn commitTransaction(self: *SessionBackend, io: std.Io) !void {
         if (self.kind != .local_sqlite) return error.UnsupportedTransaction;
+        // Release the depth even if COMMIT fails: storeAt consults it to
+        // avoid nested BEGINs, so a leaked increment would permanently
+        // disable transactional local stores on this backend.
+        defer {
+            if (self.transaction_depth > 0) self.transaction_depth -= 1;
+        }
         try self.exec(io, "COMMIT", &.{});
-        if (self.transaction_depth > 0) self.transaction_depth -= 1;
     }
 
     pub fn rollbackTransaction(self: *SessionBackend, io: std.Io) !void {
         if (self.kind != .local_sqlite) return error.UnsupportedTransaction;
+        defer {
+            if (self.transaction_depth > 0) self.transaction_depth -= 1;
+        }
         try self.exec(io, "ROLLBACK", &.{});
-        if (self.transaction_depth > 0) self.transaction_depth -= 1;
     }
 };
 
