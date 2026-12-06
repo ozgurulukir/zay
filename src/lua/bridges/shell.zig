@@ -91,11 +91,14 @@ pub fn sanitizePath(io: std.Io, path: []const u8, ctx_cwd: ?[]const u8) ![]u8 {
     defer resolved_cwd.deinit();
     const raw_cwd = resolved_cwd.path;
 
-    // The executor normalizes the dispatch cwd, so re-running `resolve` on it
-    // buys nothing; only a non-normalized or relative cwd needs the
-    // normalization leg. Keeping `cwd` normalized keeps the boundary check
-    // below byte-exact with `resolved` (#772 item 3).
-    std.debug.assert(std.fs.path.isAbsolute(raw_cwd));
+    // The executor normally hands over an already-normalized absolute cwd, so
+    // re-running `resolve` on it buys nothing. Only a non-normalized (or
+    // relative) cwd needs the normalization leg. Keeping `cwd` normalized
+    // keeps the boundary check below byte-exact with `resolved` (#772 item 3).
+    //
+    // No assertion on absoluteness: a relative dispatch cwd is a caller bug,
+    // not a reason to panic the host, and `resolve` already anchors a relative
+    // path at the process cwd exactly as the old unconditional call did.
     const cwd_owned: ?[]u8 = if (isNormalizedAbsolute(raw_cwd)) null else try std.fs.path.resolve(std.heap.page_allocator, &.{raw_cwd});
     defer if (cwd_owned) |owned| std.heap.page_allocator.free(owned);
     const cwd = cwd_owned orelse raw_cwd;

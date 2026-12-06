@@ -238,6 +238,11 @@ pub const Agent = struct {
     /// Build the owned system message without mutating the cache, so callers
     /// can update the wire client first and then install it infallibly — no
     /// OOM window can leave the client and the cached history diverged (#775).
+    ///
+    /// Allocation contract: the result is `self.gpa`-owned. Free an uninstalled
+    /// result with `preparedMessageAllocator()`, never with a caller's own
+    /// allocator — the two are identical today, but only this pairing is
+    /// guaranteed by the API (#790).
     pub fn prepareSystemMessage(self: *Agent, content: []const u8) !ai.ChatMessage {
         const blocks = try self.gpa.alloc(ai.ContentBlock, 1);
         errdefer self.gpa.free(blocks);
@@ -245,6 +250,16 @@ pub const Agent = struct {
         errdefer self.gpa.free(text);
         blocks[0] = .{ .text = .{ .text = text } };
         return .{ .system = .{ .content = blocks } };
+    }
+
+    /// The allocator that owns a message from `prepareSystemMessage`.
+    ///
+    /// Callers sit in `runtime.zig`/`prompt_refresh.zig`, which use
+    /// `runtime.gpa`; freeing there relied on the two allocators being the
+    /// same value. Routing the free through this accessor makes the contract
+    /// explicit and survives a future split of the two (#790).
+    pub fn preparedMessageAllocator(self: *const Agent) std.mem.Allocator {
+        return self.gpa;
     }
 
     /// Install a message from `prepareSystemMessage`. Infallible; takes
