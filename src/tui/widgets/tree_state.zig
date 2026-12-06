@@ -888,3 +888,70 @@ fn makeMessage(id: *const [8]u8, parent: ?*const [8]u8, comptime role: []const u
     record.snapshot = null;
     return record;
 }
+
+test "reflatten keeps the published layout intact when an allocation fails" {
+    // #765: `reflatten` builds into a fresh arena and only publishes after
+    // every fallible step succeeds. Without that, a mid-build OOM would leave
+    // `visible` (and each row's `prefix`) pointing into `self.arena` memory the
+    // errdefer reset had already freed. This sweeps the failure across every
+    // allocation the rebuild makes and asserts the OLD layout stays readable.
+    const gpa = std.testing.allocator;
+    var state = TreeState.init(gpa);
+    defer state.deinit();
+
+    // A small tree with a branch, so the layout allocates a nonzero prefix for
+    // the child rows (root -> {child, sibling}).
+    var records = [_]session_mod.EntryRecord{
+        makeMessage("aaaaaaaa", null, "user", "alpha"),
+        makeMessage("bbbbbbbb", "aaaaaaaa", "user", "bravo"),
+        makeMessage("cccccccc", "aaaaaaaa", "user", "charlie"),
+    };
+    try state.load(&records, "bbbbbbbb");
+    try std.testing.expectEqual(@as(usize, 3), state.visible.len);
+
+    // Snapshot the old rows by VALUE: the prefixes live in `self.arena`, the
+    // very memory a reset-in-place rebuild would overwrite. Comparing through
+    // the old slices once they alias reused arena bytes would pass vacuously,
+    // so copy each prefix into stack storage before injecting the fault.
+    const old_visible = state.visible;
+    var old_prefixes: [3][64]u8 = @splat(@splat(0));
+    var old_prefix_lens: [3]usize = @splat(0);
+    for (old_visible, 0..) |node, i| {
+        std.debug.assert(node.prefix.len <= old_prefixes[i].len);
+        @memcpy(old_prefixes[i][0..node.prefix.len], node.prefix);
+        old_prefix_lens[i] = node.prefix.len;
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        // `state.gpa` is what reflatten allocates its next arena from, so the
+        // injected fault lands inside the rebuild, not in the test's setup.
+        state.gpa = failing.allocator();
+        const result = state.reflatten("bravo");
+        state.gpa = gpa;
+
+        if (result) |_| {
+            // The sweep reached the first index past the rebuild's last
+            // allocation: every non-empty search must have failed once. A
+            // `fail_index` of 0 means the rebuild allocated nothing through
+            // `state.gpa`, so the OOM path was never exercised — fail loudly
+            // instead of passing vacuously.
+            try std.testing.expect(fail_index > 0);
+            try std.testing.expect(failing.has_induced_failure == false);
+            try std.testing.expectEqual(@as(usize, 1), state.visible.len);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+        }
+
+        // The failed rebuild must not have published anything: the old slice
+        // and every prefix byte must still be valid, readable memory.
+        try std.testing.expectEqual(@as(usize, 3), state.visible.len);
+        try std.testing.expectEqual(old_visible.ptr, state.visible.ptr);
+        for (state.visible, 0..) |node, i| {
+            try std.testing.expectEqualStrings(old_prefixes[i][0..old_prefix_lens[i]], node.prefix);
+        }
+    }
+}

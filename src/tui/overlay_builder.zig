@@ -408,3 +408,80 @@ fn buildModelPickerFooter(app: *App, arena: std.mem.Allocator, status: ?tui_stat
     const refresh = if (app.pickers.models.load == .loading) "  ⟳ refreshing…" else "";
     return std.fmt.allocPrint(arena, "  Scope: {s}  │  Ctrl+S to change      →  {s}:\"{s}\" ({s}){s}", .{ scope_text, wire_param, effort_label, provider, refresh });
 }
+
+test "the at-search popup draws the notice row and omits it when unset" {
+    // #791: the popup's notice is painted by the widget, not by the App-level
+    // setter. This drives the real path end to end — notice set through
+    // `setSearchNotice`, content built by `buildAtSearchContent` from App
+    // state, widget drawn — so a change that drops the notice at any seam
+    // (App → view model → rows) fails here.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    const at_search_app = @import("at_search.zig");
+
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    app.at_search = .{ .open = .{ .kind = .file } };
+    try app.at_search.open.results.appendSlice(gpa, &.{
+        try gpa.dupe(u8, "src/agent.zig"),
+        try gpa.dupe(u8, "src/ai.zig"),
+    });
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    // With a notice: the drawn rows hold both results, then the `!` notice row
+    // on the row the panel reserves for it. The panel is sized to fit every
+    // result here, so this pins the App → rows → widget seam; the overflow case
+    // (more results than fit, where the reserved row must not be displaced) is
+    // covered at the widget level in `at_search.zig`.
+    at_search_app.setSearchNotice(&app, "Search error: timeout");
+    try expectAtRows(&app, arena.allocator(), &.{ "src/agent.zig", "src/ai.zig", "! Search error: timeout" });
+
+    // Without a notice: the same popup collapses by one row and no `!` marker
+    // is emitted at all.
+    at_search_app.setSearchNotice(&app, "");
+    try expectAtRows(&app, arena.allocator(), &.{ "src/agent.zig", "src/ai.zig" });
+}
+
+/// Draw the live at-search popup for `app` and assert the body's non-empty rows
+/// are exactly `expected` (top to bottom, trailing padding trimmed). The panel
+/// is sized through `panelHeight`, mirroring `root_layout`'s frame build.
+fn expectAtRows(app: *const App, arena: std.mem.Allocator, expected: []const []const u8) !void {
+    const at_search_widget = @import("widgets/at_search.zig");
+    const panel = @import("widgets/panel.zig");
+
+    const content = buildAtSearchContent(app);
+    var view: at_search_widget.AtSearchWidget = .{ .content = content };
+    const height = at_search_widget.panelHeight(content.results.len, content.notice.len > 0);
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 40, .height = height },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const outer = try view.widget().draw(ctx);
+    try std.testing.expect(outer.children.len > 0);
+    const inner = outer.children[0].surface;
+    try std.testing.expectEqual(height - 2, inner.size.height); // minus the border
+
+    var row: u16 = 0;
+    var seen: usize = 0;
+    var buf: [64]u8 = undefined;
+    while (row < inner.size.height) : (row += 1) {
+        const text = std.mem.trimEnd(u8, panel.readRow(&inner, row, &buf), " ");
+        // Empty padding rows are the panel's fill, not drawn content.
+        if (text.len == 0) continue;
+        try std.testing.expect(seen < expected.len);
+        // Result rows carry the two-space gutter `drawFuzzyListRow` writes.
+        const trimmed = std.mem.trimStart(u8, text, " ");
+        try std.testing.expectEqualStrings(expected[seen], trimmed);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
+}
