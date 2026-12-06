@@ -13,6 +13,7 @@ Exit code 0 = all links resolve; 1 = at least one broken link.
 import os
 import re
 import subprocess
+import unicodedata
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,21 +47,34 @@ def strip_fenced_blocks(text):
 
 def github_slug(heading_text):
     """Slugify a heading the way GitHub does for #anchor links."""
-    text = heading_text.strip().lower()
-    # Drop everything except letters, digits, spaces, hyphens, underscores.
-    text = re.sub(r"[^a-z0-9 _\-]", "", text)
+    text = unicodedata.normalize("NFKD", heading_text.strip().lower())
+    # GitHub drops combining marks (café -> cafe) and keeps unicode letters,
+    # digits, spaces, hyphens, and underscores.
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = "".join(ch for ch in text if ch.isalnum() or ch in " _-")
     return text.replace(" ", "-")
 
 
 def heading_slugs(path):
-    """Return the set of GitHub-style slugs for every heading in a file."""
+    """Return the set of GitHub-style slugs for every heading in a file.
+
+    Repeated headings get GitHub's `-1`, `-2`, … dedup suffixes.
+    """
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         body = strip_fenced_blocks(handle.read())
     slugs = set()
+    seen = {}
     for line in body.splitlines():
         match = HEADING_RE.match(line)
-        if match:
-            slugs.add(github_slug(match.group(2)))
+        if not match:
+            continue
+        base = github_slug(match.group(2))
+        if base in seen:
+            seen[base] += 1
+            slugs.add(f"{base}-{seen[base]}")
+        else:
+            seen[base] = 0
+            slugs.add(base)
     return slugs
 
 

@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded pushes to main and re-pushes of the same PR (#776).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   fmt:
     name: zig fmt --check

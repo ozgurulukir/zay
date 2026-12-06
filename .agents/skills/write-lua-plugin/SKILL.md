@@ -80,4 +80,4 @@ Standard `io`, `debug`, `package`, `loadfile`, `dofile`, `os.execute`, `os.remov
 
 ## Testing
 
-Add `test.lua` using `local test = test_runner` (`test.describe`, `test.it`, `test.assert`, `test.run()`), register its path in `build.zig` under `test-plugin`, and run `zig build test-plugin` (at least one `it` block is required; 0 tests fails).
+Add `test.lua` using `local test = test_runner` (`test.describe`, `test.it`, `test.assert`, `test.run()`), then run `zig build test-plugin` — files under `plugins/packages/*/` are discovered automatically (at least one `it` block is required; 0 tests fails).
