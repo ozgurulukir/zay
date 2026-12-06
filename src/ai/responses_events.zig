@@ -1292,7 +1292,7 @@ test "openresponses final snapshot preserves refusal block type" {
     try std.testing.expectEqualStrings("Try this instead", state.blocks.items[1].text.text);
 }
 
-test "openresponses rejects snapshots that contradict already streamed answer bytes" {
+test "openresponses keeps streamed answer bytes when a final snapshot contradicts them" {
     const gpa = std.testing.allocator;
     var state: StreamState = .{};
     defer state.deinit(gpa);

@@ -125,7 +125,9 @@ pub const Client = struct {
         const headers = try buildHandshakeHeaders(gpa, endpoint.host_header, authorization, self.core_client.config);
         defer gpa.free(headers);
 
-        log.info("codex.websocket.request GET {s} session_id={s}", .{ self.core_client.url, self.core_client.config.session_id });
+        const safe_url_owned: ?[]u8 = http.redactUrlForLog(gpa, self.core_client.url) catch null;
+        defer if (safe_url_owned) |safe| gpa.free(safe);
+        log.info("codex.websocket.request GET {s} session_id={s}", .{ safe_url_owned orelse "(redacted)", self.core_client.config.session_id });
         watchdog.armMs(websocket_handshake_timeout_ms);
         client.handshake(endpoint.path, .{
             .timeout_ms = websocket_handshake_timeout_ms,

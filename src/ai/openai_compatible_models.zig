@@ -88,7 +88,7 @@ pub fn listModels(
     if (request.connection) |conn| http.setSocketTimeout(conn, probe_timeout_seconds);
     const safe_url_owned: ?[]u8 = http.redactUrlForLog(gpa, url) catch null;
     defer if (safe_url_owned) |safe| gpa.free(safe);
-    log.info("openai_compatible.models.request GET {s}", .{safe_url_owned orelse url});
+    log.info("openai_compatible.models.request GET {s}", .{safe_url_owned orelse "(redacted)"});
 
     var redirect_buffer: [redirect_buffer_bytes]u8 = undefined;
     var response = try request.receiveHead(&redirect_buffer);

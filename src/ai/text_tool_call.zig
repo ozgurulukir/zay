@@ -96,6 +96,13 @@ pub fn stripToolCalls(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     return result;
 }
 
+/// True when text contains a `<tool_call>` opener, including envelopes whose
+/// closing tag was truncated by the stream. Callers use this to decide
+/// whether to strip markers even when no complete call could be extracted.
+pub fn hasToolCallEnvelope(text: []const u8) bool {
+    return findOpenTagIgnoreCase(text, 0) != null;
+}
+
 /// Case-insensitive scan for the next `<tool_call>` opening tag.
 fn findOpenTagIgnoreCase(text: []const u8, start: usize) ?usize {
     var i: usize = start;

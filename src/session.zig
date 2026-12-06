@@ -4,6 +4,7 @@ const ai = @import("ai.zig");
 const compaction = @import("context/compaction.zig");
 const SkillContext = @import("context/skill_context.zig").SkillContext;
 const db = @import("db.zig");
+const http = @import("http.zig");
 
 const assert = std.debug.assert;
 
@@ -387,25 +388,13 @@ pub const SessionManager = struct {
                 } else |err| {
                     if (!fallback_ok) return err;
                     const log = std.log.scoped(.session);
-                    const safe_url = redactUrlForLog(gpa, url) catch "(redacted)";
+                    const safe_url = http.redactUrlForLog(gpa, url) catch "(redacted)";
                     defer if (safe_url.ptr != url.ptr and !std.mem.eql(u8, safe_url, "(redacted)")) gpa.free(safe_url);
                     log.warn("session.external_db_fallback url={s} err={s}", .{ safe_url, @errorName(err) });
                     return initConfiguredLocal(gpa, io, home_dir, host_id, store.path);
                 }
             },
         }
-    }
-
-    fn redactUrlForLog(gpa: std.mem.Allocator, url: []const u8) ![]const u8 {
-        const no_query = if (std.mem.indexOfScalar(u8, url, '?')) |q| url[0..q] else url;
-        if (std.mem.indexOf(u8, no_query, "://")) |scheme_end| {
-            const auth_start = scheme_end + 3;
-            const path_start = std.mem.indexOfScalarPos(u8, no_query, auth_start, '/') orelse no_query.len;
-            if (std.mem.indexOfScalarPos(u8, no_query[0..path_start], auth_start, '@')) |at_pos| {
-                return std.fmt.allocPrint(gpa, "{s}***@{s}", .{ no_query[0..auth_start], no_query[at_pos + 1 ..] });
-            }
-        }
-        return gpa.dupe(u8, no_query);
     }
 
     fn openRemoteStore(

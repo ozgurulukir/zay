@@ -20,14 +20,24 @@ pub const media_type_event_stream = "text/event-stream";
 /// RFC 6750 authorization scheme prefix for `Authorization` header values.
 pub const bearer_prefix = "Bearer ";
 
-/// Copy `url` for logging with the query string and fragment removed: a
-/// `base_url` like `https://host/v1?key=secret` must not leak credentials into
-/// persistent logs. Returns an owned copy.
+/// Copy `url` for logging with the query string, fragment, and `userinfo@`
+/// prefix removed: both `https://host/v1?key=secret` and
+/// `https://user:pass@host/v1` carry credentials into persistent logs.
+/// Returns an owned copy. Shared by every client so redaction cannot drift
+/// between transports.
 pub fn redactUrlForLog(gpa: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error![]u8 {
     var end = url.len;
     if (std.mem.indexOfScalar(u8, url, '?')) |i| end = @min(end, i);
     if (std.mem.indexOfScalar(u8, url, '#')) |i| end = @min(end, i);
-    return gpa.dupe(u8, url[0..end]);
+    const no_query = url[0..end];
+    if (std.mem.indexOf(u8, no_query, "://")) |scheme_end| {
+        const auth_start = scheme_end + 3;
+        const path_start = std.mem.indexOfScalarPos(u8, no_query, auth_start, '/') orelse no_query.len;
+        if (std.mem.indexOfScalarPos(u8, no_query[0..path_start], auth_start, '@')) |at_pos| {
+            return std.fmt.allocPrint(gpa, "{s}***@{s}", .{ no_query[0..auth_start], no_query[at_pos + 1 ..] });
+        }
+    }
+    return gpa.dupe(u8, no_query);
 }
 
 /// Log truncation budgets shared by the AI wire clients: request/response
@@ -89,6 +99,22 @@ test "isSuccess accepts exactly the 2xx band" {
     try std.testing.expect(isSuccess(200));
     try std.testing.expect(isSuccess(299));
     try std.testing.expect(!isSuccess(300));
+}
+
+test "redactUrlForLog strips query, fragment, and userinfo credentials" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "https://host/v1?key=secret", .expected = "https://host/v1" },
+        .{ .input = "https://host/v1#frag", .expected = "https://host/v1" },
+        .{ .input = "https://user:pass@host/v1?key=secret", .expected = "https://***@host/v1" },
+        .{ .input = "https://user@host", .expected = "https://***@host" },
+        .{ .input = "https://host/v1", .expected = "https://host/v1" },
+    };
+    for (cases) |c| {
+        const redacted = try redactUrlForLog(gpa, c.input);
+        defer gpa.free(redacted);
+        try std.testing.expectEqualStrings(c.expected, redacted);
+    }
 }
 
 test "logBytesHead passes short bodies and cuts at the shared limit" {
@@ -330,7 +356,7 @@ fn netReadWithSocketTimeout(
             .AGAIN => {
                 const elapsed = started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
                 if (elapsed >= timeout_ns) return error.Timeout;
-                const delay_ns = @min(25 * std.time.ns_per_ms, timeout_ns - elapsed);
+                const delay_ns = @min(10 * std.time.ns_per_ms, timeout_ns - elapsed);
                 try io.sleep(.{ .nanoseconds = delay_ns }, .awake);
             },
             .TIMEDOUT => return error.Timeout,

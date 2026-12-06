@@ -221,7 +221,7 @@ pub const Transport = struct {
         // Never log credential-bearing query strings from a configured base_url.
         const safe_url_owned: ?[]u8 = http.redactUrlForLog(self.gpa, self.url) catch null;
         defer if (safe_url_owned) |safe| self.gpa.free(safe);
-        const safe_url = safe_url_owned orelse self.url;
+        const safe_url = safe_url_owned orelse "(redacted)";
         if (http.wireBodyLoggingEnabled()) {
             const req_body_log = try http.logBytesToolsTail(self.gpa, written);
             defer if (req_body_log.ptr != written.ptr) self.gpa.free(req_body_log);
