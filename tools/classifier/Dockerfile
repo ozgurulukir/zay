@@ -18,4 +18,7 @@ COPY . /app/tools/classifier/
 ENV OMP_WAIT_POLICY=PASSIVE
 EXPOSE 8765
 
-CMD ["python", "-m", "tools.classifier.server", "serve", "--host", "0.0.0.0", "--port", "8765", "--model", "modernbert"]
+# Bind loopback by default: the service is unauthenticated (#777). Publishing
+# it on 0.0.0.0 requires an explicit `--host 0.0.0.0 --allow-unauthenticated`
+# override and a network-level access control in front of it.
+CMD ["python", "-m", "tools.classifier.server", "serve", "--host", "127.0.0.1", "--port", "8765", "--model", "modernbert"]

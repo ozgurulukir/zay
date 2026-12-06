@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import sys
 import threading
 import uvicorn
@@ -9,6 +10,30 @@ from fastapi import FastAPI, HTTPException
 from .catalog import CATALOG, download_model, load_classifier
 from .defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_MODEL
 from .models.base import BaseClassifier, ClassifyRequest, ClassifyResponse
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_bind_security(host: str, allow_unauthenticated: bool = False) -> None:
+    """Refuse to expose the unauthenticated classifier beyond loopback.
+
+    The service has no auth on /classify or /health, so a non-loopback bind
+    publishes a command-safety oracle to the network (#777). Operators who
+    really need that must opt in explicitly.
+    """
+    if not allow_unauthenticated and not _is_loopback_host(host):
+        raise ValueError(
+            f"Cannot bind to non-loopback host '{host}' without authentication. "
+            "To fix, bind 127.0.0.1 (default) or pass --allow-unauthenticated."
+        )
 
 
 class ModelHost:
@@ -75,6 +100,11 @@ def parse_args() -> argparse.Namespace:
     )
     serve_parser.add_argument("--host", default=DEFAULT_BIND_HOST, help=f"Bind host (default: {DEFAULT_BIND_HOST})")
     serve_parser.add_argument("--port", type=int, default=DEFAULT_BIND_PORT, help=f"Bind port (default: {DEFAULT_BIND_PORT})")
+    serve_parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow a non-loopback bind even though the service has no authentication",
+    )
 
     # Download subcommand
     download_parser = subparsers.add_parser("download", help="Pre-download model weights from HuggingFace")
@@ -110,6 +140,7 @@ def main() -> None:
         return
 
     # Serve command
+    validate_bind_security(args.host, args.allow_unauthenticated)
     host = ModelHost()
     threading.Thread(
         target=host.load,

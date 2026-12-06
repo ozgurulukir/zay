@@ -200,6 +200,34 @@ fn isSelectQuery(sql: []const u8) bool {
     return std.ascii.eqlIgnoreCase(first, "select") or std.ascii.eqlIgnoreCase(first, "with");
 }
 
+/// Reject data-modifying statements on the read-only `query` path (#768).
+/// A `WITH`-leading statement can hide a mutation: SQLite accepts
+/// `WITH d AS (SELECT 1) DELETE FROM t`, and Postgres-family backends allow
+/// data-modifying CTEs. The `SqlScanner` skips comments, string literals, and
+/// quoted identifiers, so only real keywords are rejected.
+fn containsDataModifyingKeyword(sql: []const u8) bool {
+    const forbidden = [_][]const u8{
+        "insert", "update", "delete", "merge", "create", "drop", "alter", "grant", "truncate",
+    };
+    var scanner = SqlScanner{ .sql = sql };
+    var saw_replace = false;
+    while (scanner.next()) |token| {
+        if (token.kind != .word) {
+            saw_replace = false;
+            continue;
+        }
+        for (forbidden) |keyword| {
+            if (token.isWord(keyword)) return true;
+        }
+        // `REPLACE INTO` is a SQLite write verb, but `replace(...)` is a
+        // scalar function used in read-only SELECTs. Require the adjacent
+        // `INTO` so legitimate `SELECT replace(...)` queries still pass.
+        if (saw_replace and token.isWord("into")) return true;
+        saw_replace = token.isWord("replace");
+    }
+    return false;
+}
+
 const SqlToken = struct {
     const Kind = enum { word, quoted_identifier, symbol };
 
@@ -1045,6 +1073,9 @@ pub fn runTool(
             if (!isSelectQuery(sql)) {
                 return common.failFmt(gpa, 2, "Database query must be a SELECT statement.\n", .{});
             }
+            if (containsDataModifyingKeyword(sql)) {
+                return common.failFmt(gpa, 2, "Database query must not modify data; use action='exec' for writes.\n", .{});
+            }
             if (try containsProtectedResultTable(gpa, sql)) {
                 return common.failFmt(gpa, 2, "Large tool-result tables are private; use action='search_tool_result' or 'read_tool_result' with the result id from the tool output.\n", .{});
             }
@@ -1130,6 +1161,47 @@ pub fn display(
         .label = label,
         .expanded_label = expanded_label,
     };
+}
+
+test "isSelectQuery accepts only read-only statements (#768)" {
+    try std.testing.expect(isSelectQuery("SELECT 1"));
+    try std.testing.expect(isSelectQuery("WITH d AS (SELECT 1) SELECT * FROM d"));
+    try std.testing.expect(!isSelectQuery("DELETE FROM t"));
+}
+
+test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" {
+    const blocked = [_][]const u8{
+        "DELETE FROM t",
+        "WITH d AS (SELECT 1) DELETE FROM t",
+        "WITH del AS (DELETE FROM sessions RETURNING 1) SELECT count(*) FROM del",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1",
+        "CREATE TABLE t (a int)",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN b int",
+        "GRANT ALL ON t TO u",
+        "TRUNCATE t",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "REPLACE INTO t VALUES (1)",
+        "WITH d AS (SELECT 1) REPLACE INTO t VALUES (1)",
+        // Keywords inside comments and string literals are ignored.
+        "SELECT 'delete' FROM t -- update",
+        "SELECT \"delete\" FROM t",
+    };
+    for (blocked) |sql| {
+        const expected = !std.mem.startsWith(u8, sql, "SELECT '") and !std.mem.startsWith(u8, sql, "SELECT \"");
+        try std.testing.expectEqual(expected, containsDataModifyingKeyword(sql));
+    }
+
+    const allowed = [_][]const u8{
+        "SELECT 1",
+        "SELECT replace(name, 'a', 'b') FROM t",
+        "WITH d AS (SELECT 1) SELECT * FROM d",
+        "SELECT last_update, deleted_at FROM t",
+    };
+    for (allowed) |sql| {
+        try std.testing.expect(!containsDataModifyingKeyword(sql));
+    }
 }
 
 test "database tool parseArgs validates actions" {

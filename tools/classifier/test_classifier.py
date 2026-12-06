@@ -63,3 +63,29 @@ def test_classifier_server_has_no_unused_reload_flag(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["server.py", "serve", "--reload"])
     with pytest.raises(SystemExit):
         server.parse_args()
+
+
+def test_validate_bind_security_allows_loopback():
+    from tools.classifier.server import validate_bind_security
+
+    for host in ("127.0.0.1", "localhost", "::1"):
+        validate_bind_security(host, allow_unauthenticated=False)
+
+
+def test_validate_bind_security_rejects_public_bind_without_optin():
+    from tools.classifier.server import validate_bind_security
+
+    with pytest.raises(ValueError):
+        validate_bind_security("0.0.0.0", allow_unauthenticated=False)
+    with pytest.raises(ValueError):
+        validate_bind_security("192.0.2.10", allow_unauthenticated=False)
+    # Explicit opt-in is the escape hatch for container networking.
+    validate_bind_security("0.0.0.0", allow_unauthenticated=True)
+
+
+def test_accesslog_entrypoint_enforces_bind_guard(monkeypatch):
+    from tools.classifier import serve_accesslog
+
+    monkeypatch.setattr(sys, "argv", ["serve_accesslog.py", "--host", "0.0.0.0"])
+    with pytest.raises(ValueError):
+        serve_accesslog.main()
