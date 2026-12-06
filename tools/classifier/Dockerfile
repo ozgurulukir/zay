@@ -16,9 +16,16 @@ RUN uv pip install --system --no-cache -r pyproject.toml
 COPY . /app/tools/classifier/
 
 ENV OMP_WAIT_POLICY=PASSIVE
-EXPOSE 8765
 
 # Bind loopback by default: the service is unauthenticated (#777). Publishing
 # it on 0.0.0.0 requires an explicit `--host 0.0.0.0 --allow-unauthenticated`
 # override and a network-level access control in front of it.
+#
+# Deliberately no `EXPOSE 8765` (#788): the default CMD listens on 127.0.0.1,
+# and `EXPOSE` cannot express "loopback only" — it documents a port as
+# publishable, which is exactly the reachability the loopback bind denies.
+# To expose it anyway, bind 0.0.0.0 with the override above, add a proxy or
+# access control in front, and publish the port with `docker run -p` (which
+# works without EXPOSE). Docker Desktop on macOS/Windows has no
+# `--network host`, so that Linux-only route is not the answer there.
 CMD ["python", "-m", "tools.classifier.server", "serve", "--host", "127.0.0.1", "--port", "8765", "--model", "modernbert"]
