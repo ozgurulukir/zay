@@ -916,6 +916,36 @@ test "callToolHandler rejects an out-of-range handler_ref without panicking" {
     try std.testing.expectEqualStrings("ok", result.text);
 }
 
+test "registerTool rejects a duplicate name and keeps the first handler (#788)" {
+    const gpa = std.testing.allocator;
+    const sandbox = @import("sandbox.zig");
+    var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
+    defer sandbox.destroySandboxedState(&L);
+
+    try expectLuaOk(&L,
+        \\local ok1, err1 = zay.register_tool({
+        \\  name = "dup_tool", description = "first",
+        \\  handler = function(params) return "first handler" end,
+        \\})
+        \\assert(ok1 == true, "first registration must succeed: " .. tostring(err1))
+        \\local ok2, err2 = zay.register_tool({
+        \\  name = "dup_tool", description = "second",
+        \\  handler = function(params) return "second handler" end,
+        \\})
+        \\assert(ok2 == nil, "duplicate registration must return nil")
+        \\assert(err2 ~= nil and err2:find("already registered") ~= nil, tostring(err2))
+        \\return "OK"
+    );
+    // The rejected second entry left no extra record behind.
+    try std.testing.expectEqual(@as(u32, 1), countTools(L.handle));
+
+    // Dispatch takes the first match, so the FIRST handler must still answer.
+    var result = try callToolHandler(L.handle, gpa, 1, "{}");
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+    try std.testing.expectEqualStrings("first handler", result.text);
+}
+
 test "onEvent rejects unknown event names (T6)" {
     const sandbox = @import("sandbox.zig");
     var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
@@ -1922,8 +1952,13 @@ test "plugin_api: sanitizePath honors the dispatch context cwd" {
     try std.Io.Dir.cwd().createDirPath(io, fake_worktree);
     defer std.Io.Dir.cwd().deleteTree(io, fake_worktree) catch {};
 
-    const abs_worktree = try std.fs.path.resolve(gpa, &.{fake_worktree});
+    // A dispatch cwd is absolute, so build the fixture from the process cwd
+    // rather than a bare relative path; the assertion below pins that.
+    const root = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(root);
+    const abs_worktree = try std.fs.path.join(gpa, &.{ root, fake_worktree });
     defer gpa.free(abs_worktree);
+    try std.testing.expect(std.fs.path.isAbsolute(abs_worktree));
 
     const sanitized = try sanitizePath(io, "file.txt", abs_worktree);
     defer std.heap.page_allocator.free(sanitized);

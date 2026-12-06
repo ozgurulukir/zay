@@ -7,6 +7,7 @@
 //! width).
 
 const std = @import("std");
+
 const text_fit = @import("../text_fit.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -92,6 +93,30 @@ pub const StatusBarHits = struct {
 /// Progressively drops lower-priority segments when available columns are constrained.
 const LayoutAttempt = enum { full, compact };
 
+/// The text a segment renders in a given attempt, or null when it renders
+/// nothing at all.
+///
+/// This is THE text-selection predicate: `measure.needed`, `countActive`, and
+/// the fill loop in `layoutSegments` must agree exactly, because the fill loop
+/// writes into a buffer that `countActive` sized. When they drifted apart the
+/// buffer was left with undefined tail entries (#765). Centralizing it here
+/// makes a future edit to the compact rule impossible to apply to only one of
+/// the three call sites (#791).
+fn selectSegmentText(cand: BarSegment, attempt: LayoutAttempt) ?[]const u8 {
+    const text = switch (attempt) {
+        .full => cand.text,
+        .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
+    };
+    return if (text.len == 0) null else text;
+}
+
+/// The rendered cell width of a selected segment, or 0 when it is skipped
+/// because it measures empty.
+fn segmentWidth(cand: BarSegment, attempt: LayoutAttempt) u16 {
+    const text = selectSegmentText(cand, attempt) orelse return 0;
+    return @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+}
+
 pub fn layoutSegments(
     arena: std.mem.Allocator,
     available_width: u16,
@@ -107,21 +132,13 @@ pub fn layoutSegments(
             var total: u16 = 0;
             for (cands) |cand| {
                 if (@intFromEnum(cand.priority) > ceiling) continue;
-                const text = chooseText(cand, attempt);
-                if (text.len == 0) continue;
-                const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+                const w = segmentWidth(cand, attempt);
                 if (w == 0) continue;
                 const gap: u16 = if (active_count > 0) cand.gap_before else 0;
                 total +|= gap +| w;
                 active_count += 1;
             }
             return total;
-        }
-        fn chooseText(cand: BarSegment, attempt: LayoutAttempt) []const u8 {
-            return switch (attempt) {
-                .full => cand.text,
-                .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
-            };
         }
     };
 
@@ -140,9 +157,12 @@ pub fn layoutSegments(
                 var drawn_width: u16 = 0;
                 for (candidates) |cand| {
                     if (@intFromEnum(cand.priority) > priority_ceiling) continue;
-                    const text = measure.chooseText(cand, attempt);
-                    if (text.len == 0) continue;
-                    const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+                    const text = selectSegmentText(cand, attempt) orelse continue;
+                    const w = segmentWidth(cand, attempt);
+                    // Same predicate as `countActive`/`measure.needed`: a
+                    // non-empty but zero-width segment must be skipped here too,
+                    // or `idx` overruns the `active_count`-sized buffer in
+                    // ReleaseFast (the assert this replaces was compiled out).
                     if (w == 0) continue;
                     const gap: u16 = if (idx > 0) cand.gap_before else 0;
                     segs[idx] = .{ .text = text, .style = cand.style, .width = w, .gap_before = gap, .target = cand.target };
@@ -180,17 +200,9 @@ fn countActive(candidates: []const BarSegment, ceiling: u8, attempt: LayoutAttem
     var active_count: usize = 0;
     for (candidates) |cand| {
         if (@intFromEnum(cand.priority) > ceiling) continue;
-        // Apply the SAME predicate as `measure.needed` and the fill loop: a
-        // candidate whose chosen (possibly compact) text is empty or measures
-        // zero is skipped there, so it must not be counted here or `segs` is
-        // left with undefined tail entries (#765).
-        const text = switch (attempt) {
-            .full => cand.text,
-            .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
-        };
-        if (text.len == 0) continue;
-        const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
-        if (w == 0) continue;
+        // `segmentWidth` is the same predicate `measure.needed` and the fill
+        // loop use, so the buffer this sizes can never be over- or under-filled.
+        if (segmentWidth(cand, attempt) == 0) continue;
         active_count += 1;
     }
     return active_count;
@@ -734,6 +746,56 @@ test "layoutSegments falls back to compact text before dropping" {
 }
 
 const status_bar_target_lanes_sentinel: StatusBarTarget = .lanes;
+
+test "layoutSegments never leaks an undefined tail when compact text is empty" {
+    // Regression for #765/#791: `countActive` sizes the segment buffer and the
+    // fill loop writes into it. If the two ever disagree on the compact-text
+    // predicate, the tail of the buffer is left undefined (or the fill
+    // overflows). A segment whose compact text is `""` is the sharpest case:
+    // it is "active" by priority but renders nothing.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const candidates = [_]BarSegment{
+        .{ .id = "status", .text = "idle", .style = .{}, .priority = .critical },
+        // Empty compact text: drops in the compact attempt even though its
+        // priority would otherwise survive.
+        .{ .id = "meter", .text = "ctx 12%", .compact_text = "", .style = .{}, .priority = .high, .target = .none },
+        .{ .id = "lanes", .text = "3 lanes", .compact_text = "L3", .style = .{}, .priority = .high, .target = .lanes },
+        .{ .id = "velocity", .text = "1.2k tok/s", .compact_text = "1.2k", .style = .{}, .priority = .low },
+    };
+
+    // Wide enough for everything: full forms, all four segments.
+    const wide = layoutSegments(arena.allocator(), 60, &candidates);
+    try std.testing.expectEqual(@as(usize, 4), wide.segments.len);
+
+    // Narrow: the meter's compact form is empty, so it must vanish rather than
+    // contribute a zero-width or undefined segment, and the lanes compact form
+    // must still be laid out contiguously after it.
+    const narrow = layoutSegments(arena.allocator(), 18, &candidates);
+    var seen_empty_compact = false;
+    var seen_lanes = false;
+    var width_total: u16 = 0;
+    for (narrow.segments, 0..) |seg, i| {
+        // Every emitted segment must be fully initialized and non-empty: this
+        // is what an undefined tail entry would violate.
+        try std.testing.expect(seg.text.len > 0);
+        try std.testing.expect(seg.width > 0);
+        if (i == 0) try std.testing.expectEqual(@as(u16, 0), seg.gap_before);
+        if (std.mem.eql(u8, seg.text, "ctx 12%")) seen_empty_compact = true;
+        if (seg.target == .lanes) {
+            seen_lanes = true;
+            try std.testing.expectEqualStrings("L3", seg.text);
+        }
+        width_total +|= seg.width;
+        if (i > 0) width_total +|= seg.gap_before;
+    }
+    // The empty-compact segment must be dropped, not emitted as a blank.
+    try std.testing.expect(!seen_empty_compact);
+    try std.testing.expect(seen_lanes);
+    try std.testing.expectEqual(narrow.total_width, width_total);
+    try std.testing.expect(narrow.total_width <= 18);
+}
 
 test "StatusBarWidget.draw records click rects for targeted segments" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

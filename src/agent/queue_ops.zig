@@ -20,6 +20,7 @@
 //! expansion / skill prefixing.
 
 const std = @import("std");
+const log = std.log.scoped(.agent);
 const agent_mod = @import("../agent.zig");
 const agent_queue = @import("queue.zig");
 
@@ -119,7 +120,11 @@ fn requeueFront(self: *Agent, message: QueuedUserMessage) void {
     defer self.message_queue_mutex.unlock(self.io);
     // We popped one, so the queue has room; if it somehow does not, the
     // caller already owns the prompt and it is dropped rather than leaked.
+    // Dropping a user message is data loss, so say so: the failure is silent
+    // otherwise, and 64 concurrent enqueues refilling the queue during the
+    // OOM window is exactly when the user is least likely to retype (#790).
     if (!self.message_queue.pushFront(&self.message_queue_storage, message)) {
+        log.warn("queued message dropped: the queue refilled while re-queueing after an insertion failure", .{});
         self.gpa.free(message.prompt);
     }
 }

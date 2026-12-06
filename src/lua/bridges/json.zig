@@ -93,17 +93,12 @@ const JsonWriteError = std.Io.Writer.Error || error{PluginExecutionStopped};
 
 /// Honor the dispatch budget while the C-side encode walk runs. The Lua
 /// instruction hook never ticks here, so a wide or repetitious table could
-/// otherwise allocate output without bound (#772).
+/// otherwise allocate output without bound (#772). Memory accounting lives in
+/// `execution.checkMemoryLimit` so the instruction hook and this walk share
+/// the "0 means unlimited" and finalizer handling (#791).
 fn checkpointDispatch(L: *c.lua_State) JsonWriteError!void {
     execution.check(L);
-    if (execution.budget(L)) |budget| {
-        if (budget.stop_reason == .none and budget.memory_limit > 0) {
-            const mem_kb = c.lua_gc(L, c.LUA_GCCOUNT, @as(c_int, 0));
-            if (mem_kb >= 0 and @as(usize, @intCast(mem_kb)) * 1024 >= budget.memory_limit) {
-                budget.stop_reason = .memory_limit;
-            }
-        }
-    }
+    execution.checkMemoryLimit(L);
     if (execution.stopped(L)) return error.PluginExecutionStopped;
 }
 
@@ -173,6 +168,15 @@ fn writeJsonString(writer: *std.Io.Writer, s: []const u8) JsonWriteError!void {
 }
 
 /// Serialize a Lua table, inferring array vs object from its key shape.
+///
+/// The output form must be chosen before any bytes are written, and `lua_next`
+/// yields keys in arbitrary order, so a table that mixes array and
+/// non-integer keys can only be classified after counting every pair. A fully
+/// single-pass encoder is therefore impossible for mixed tables; the counting
+/// walk below is the classification. Two cases avoid the extra walk entirely:
+/// an empty table (no pairs to classify) and a table with `lua_rawlen == 0`
+/// (it cannot be an array, so it must be an object or empty) - the common
+/// whole-store round-trip of an object map (#772 item 4).
 fn writeTableJson(
     writer: *std.Io.Writer,
     L: *c.lua_State,
@@ -187,16 +191,41 @@ fn writeTableJson(
     const abs_idx = c.lua_absindex(L, index);
     const array_len = c.lua_rawlen(L, abs_idx);
 
-    var total: usize = 0;
-    c.lua_pushnil(L);
-    while (c.lua_next(L, abs_idx) != 0) : (total += 1) {
-        c.lua_pop(L, 1);
-    }
-
-    if (total == 0) {
-        try writer.writeAll("[]");
+    if (array_len == 0) {
+        // No array part: the table can only be an empty array or an object.
+        // One `lua_next` peek settles the form without a counting pass; the
+        // object writer then continues from that first pair, so the table is
+        // walked exactly once.
+        c.lua_pushnil(L);
+        if (c.lua_next(L, abs_idx) == 0) {
+            try writer.writeAll("[]");
+            return;
+        }
+        try writeTableAsObjectPending(writer, L, abs_idx, pretty, depth);
         return;
     }
+
+    // Count every pair: equal to the array length means contiguous integer
+    // keys 1..len, so the table is an array; anything else is an object.
+    // `array_len > 0` above guarantees at least one pair, so the count cannot
+    // come out zero here.
+    var total: usize = 0;
+    c.lua_pushnil(L);
+    while (c.lua_next(L, abs_idx) != 0) {
+        c.lua_pop(L, 1);
+        total += 1;
+        // The instruction hook never ticks during this C walk, so a huge
+        // table could otherwise pin the host. Checking every 256 entries
+        // keeps `lua_gc` off the per-entry path while still bounding the
+        // work between cancellation points (#791).
+        if (total % 256 == 0) {
+            checkpointDispatch(L) catch |err| {
+                c.lua_pop(L, 1); // drop the pending key so the stack stays balanced
+                return err;
+            };
+        }
+    }
+    std.debug.assert(total > 0);
 
     if (array_len == total) {
         try writeTableAsArray(writer, L, abs_idx, pretty, depth, @intCast(array_len));
@@ -228,7 +257,8 @@ fn writeTableAsArray(
     try writer.writeByte(']');
 }
 
-/// Serialize a table as a JSON object, iterating all key/value pairs.
+/// Serialize a table as a JSON object, iterating all key/value pairs from
+/// scratch.
 fn writeTableAsObject(
     writer: *std.Io.Writer,
     L: *c.lua_State,
@@ -241,56 +271,89 @@ fn writeTableAsObject(
     var first = true;
     c.lua_pushnil(L);
     while (c.lua_next(L, abs_idx) != 0) {
-        const key_type = c.lua_type(L, -2);
-        var num_buf: [64]u8 = undefined;
-        var key_buf: ?[]const u8 = null;
-
-        switch (key_type) {
-            c.LUA_TSTRING => {
-                var klen: usize = 0;
-                const kptr = c.lua_tolstring(L, -2, &klen);
-                if (kptr) |p| key_buf = p[0..klen];
-            },
-            c.LUA_TNUMBER => {
-                // Do NOT call lua_tolstring directly on key at -2: Lua mutates
-                // the key in-place to string on the stack, which corrupts subsequent
-                // lua_next calls. Push a temporary copy to convert, copy bytes,
-                // and pop the copy immediately.
-                c.lua_pushvalue(L, -2);
-                var klen: usize = 0;
-                const kptr = c.lua_tolstring(L, -1, &klen);
-                if (kptr) |p| {
-                    const slice = p[0..klen];
-                    if (slice.len <= num_buf.len) {
-                        @memcpy(num_buf[0..slice.len], slice);
-                        key_buf = num_buf[0..slice.len];
-                    }
-                }
-                c.lua_pop(L, 1);
-            },
-            c.LUA_TBOOLEAN => {
-                key_buf = if (c.lua_toboolean(L, -2) != 0) "true" else "false";
-            },
-            else => {},
-        }
-
-        const valid_key = key_buf orelse {
-            // Unserializable key: pop value so key remains at top for next lua_next.
-            c.lua_pop(L, 1);
-            continue;
-        };
-
-        if (!first) try writer.writeByte(',');
-        first = false;
-        if (pretty) try writeIndent(writer, depth + 1);
-
-        try writeJsonString(writer, valid_key);
-        if (pretty) try writer.writeAll(": ") else try writer.writeByte(':');
-        try writeLuaValueJson(writer, L, c.lua_gettop(L), pretty, depth + 1);
-        c.lua_pop(L, 1);
+        try writeObjectPair(writer, L, pretty, depth, &first);
     }
     if (pretty and !first) try writeIndent(writer, depth);
     try writer.writeByte('}');
+}
+
+/// Finish an object walk whose first key/value pair is already on the stack
+/// (key at -2, value at -1), as left by the `lua_next` peek in
+/// `writeTableJson`. Owns the opening brace, so the caller has written
+/// nothing yet.
+fn writeTableAsObjectPending(
+    writer: *std.Io.Writer,
+    L: *c.lua_State,
+    abs_idx: c_int,
+    pretty: bool,
+    depth: usize,
+) JsonWriteError!void {
+    try writer.writeByte('{');
+    var first = true;
+    try writeObjectPair(writer, L, pretty, depth, &first);
+    while (c.lua_next(L, abs_idx) != 0) {
+        try writeObjectPair(writer, L, pretty, depth, &first);
+    }
+    if (pretty and !first) try writeIndent(writer, depth);
+    try writer.writeByte('}');
+}
+
+/// Emit the pair currently on top of the stack (key at -2, value at -1) as
+/// one object member, then pop the value so the key stays for `lua_next`.
+fn writeObjectPair(
+    writer: *std.Io.Writer,
+    L: *c.lua_State,
+    pretty: bool,
+    depth: usize,
+    first: *bool,
+) JsonWriteError!void {
+    const key_type = c.lua_type(L, -2);
+    var num_buf: [64]u8 = undefined;
+    var key_buf: ?[]const u8 = null;
+
+    switch (key_type) {
+        c.LUA_TSTRING => {
+            var klen: usize = 0;
+            const kptr = c.lua_tolstring(L, -2, &klen);
+            if (kptr) |p| key_buf = p[0..klen];
+        },
+        c.LUA_TNUMBER => {
+            // Do NOT call lua_tolstring directly on key at -2: Lua mutates
+            // the key in-place to string on the stack, which corrupts subsequent
+            // lua_next calls. Push a temporary copy to convert, copy bytes,
+            // and pop the copy immediately.
+            c.lua_pushvalue(L, -2);
+            var klen: usize = 0;
+            const kptr = c.lua_tolstring(L, -1, &klen);
+            if (kptr) |p| {
+                const slice = p[0..klen];
+                if (slice.len <= num_buf.len) {
+                    @memcpy(num_buf[0..slice.len], slice);
+                    key_buf = num_buf[0..slice.len];
+                }
+            }
+            c.lua_pop(L, 1);
+        },
+        c.LUA_TBOOLEAN => {
+            key_buf = if (c.lua_toboolean(L, -2) != 0) "true" else "false";
+        },
+        else => {},
+    }
+
+    const valid_key = key_buf orelse {
+        // Unserializable key: pop value so key remains at top for next lua_next.
+        c.lua_pop(L, 1);
+        return;
+    };
+
+    if (!first.*) try writer.writeByte(',');
+    first.* = false;
+    if (pretty) try writeIndent(writer, depth + 1);
+
+    try writeJsonString(writer, valid_key);
+    if (pretty) try writer.writeAll(": ") else try writer.writeByte(':');
+    try writeLuaValueJson(writer, L, c.lua_gettop(L), pretty, depth + 1);
+    c.lua_pop(L, 1);
 }
 
 /// Write `depth` levels of 2-space indentation (the indent_2 convention).
@@ -463,6 +526,72 @@ test "bridges.json: circular table bounds recursion without host crash" {
         \\local encoded = zay.json_encode(t)
         \\assert(type(encoded) == "string", "should encode to a string")
         \\assert(string.find(encoded, "null"), "circular reference should terminate with null")
+        \\return "OK"
+    );
+}
+
+test "bridges.json: empty table encodes as an empty array (#772)" {
+    const sandbox = @import("../sandbox.zig");
+    var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
+    defer sandbox.destroySandboxedState(&L);
+    try expectLuaOk(&L,
+        \\assert(zay.json_encode({}) == "[]", "empty table must encode as []")
+        \\local decoded = zay.json_decode(zay.json_encode({}))
+        \\assert(type(decoded) == "table", "[] must decode back to a table")
+        \\assert(next(decoded) == nil, "[] must decode back to an empty table")
+        \\return "OK"
+    );
+}
+
+test "bridges.json: pure array round-trips through the counted classification (#772)" {
+    const sandbox = @import("../sandbox.zig");
+    var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
+    defer sandbox.destroySandboxedState(&L);
+    try expectLuaOk(&L,
+        \\local original = { "a", 2, true, { nested = 3 } }
+        \\local encoded = zay.json_encode(original)
+        \\assert(string.sub(encoded, 1, 1) == "[", "array must encode with [ : " .. encoded)
+        \\local decoded = zay.json_decode(encoded)
+        \\assert(decoded[1] == "a" and decoded[2] == 2 and decoded[3] == true)
+        \\assert(decoded[4].nested == 3, "nested object preserved")
+        \\assert(#decoded == 4, "array length preserved")
+        \\return "OK"
+    );
+}
+
+test "bridges.json: mixed array and object keys encode as an object with every pair (#772)" {
+    const sandbox = @import("../sandbox.zig");
+    var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
+    defer sandbox.destroySandboxedState(&L);
+    try expectLuaOk(&L,
+        \\local t = { 10, 20, key = "v" }
+        \\local encoded = zay.json_encode(t)
+        \\assert(string.sub(encoded, 1, 1) == "{", "mixed table must encode as an object: " .. encoded)
+        \\local decoded = zay.json_decode(encoded)
+        \\assert(decoded["1"] == 10, "integer key 1 must survive as a string key")
+        \\assert(decoded["2"] == 20, "integer key 2 must survive as a string key")
+        \\assert(decoded.key == "v", "string key must survive")
+        \\local count = 0
+        \\for _ in pairs(decoded) do count = count + 1 end
+        \\assert(count == 3, "every pair must be present, got " .. count)
+        \\return "OK"
+    );
+}
+
+test "bridges.json: object with 10k keys encodes without the array counting pass (#772)" {
+    const sandbox = @import("../sandbox.zig");
+    var L = try sandbox.createSandboxedStateWithIo(.{}, std.testing.io);
+    defer sandbox.destroySandboxedState(&L);
+    try expectLuaOk(&L,
+        \\local t = {}
+        \\for i = 1, 10000 do t["k" .. i] = i end
+        \\local encoded = zay.json_encode(t)
+        \\assert(string.sub(encoded, 1, 1) == "{", "object must encode with {")
+        \\local decoded = zay.json_decode(encoded)
+        \\assert(decoded.k1 == 1 and decoded.k10000 == 10000, "bounds must round-trip")
+        \\local count = 0
+        \\for _ in pairs(decoded) do count = count + 1 end
+        \\assert(count == 10000, "every key must round-trip, got " .. count)
         \\return "OK"
     );
 }

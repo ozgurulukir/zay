@@ -56,6 +56,22 @@ pub fn clearWorkspaceBorrowForPath(app: *App, path: []const u8) !void {
     }
 }
 
+/// Precondition check for `clearWorkspaceBorrowForPath` that changes nothing.
+///
+/// Split out so `mergeLane` can verify the borrow is releasable before it
+/// performs an irreversible `vcs.merge`; the clear itself still re-checks
+/// under the same rules (#791).
+fn requireWorkspaceBorrowClearable(app: *App, path: []const u8) !void {
+    std.debug.assert(app.threads.len() <= max_threads);
+    std.debug.assert(path.len > 0);
+    for (app.threads.slice()) |other| {
+        const agent = other.agent orelse continue;
+        const ws = agent.workspaceBorrow() orelse continue;
+        if (!lanes_util.pathsEqual(ws, path)) continue;
+        if (other.turn.isActive() or other.cancel_job != null) return error.InFlightTurn;
+    }
+}
+
 pub fn clearWorkspaceBorrows(app: *App, lane: *Thread) !void {
     const path = if (lanes_util.workingLaneOf(lane)) |w| w.path else return;
     return clearWorkspaceBorrowForPath(app, path);
@@ -285,6 +301,12 @@ pub fn mergeLane(app: *App, source: lanes_util.MergeSource, dest: *Thread) !void
         .dirty => return error.DirtyDestinationLane,
         .unverifiable => return error.DestinationUnverifiable,
     }
+
+    // The borrow can only be released while the borrowing thread is idle, so
+    // check that precondition BEFORE merging: checking it afterwards returned
+    // `InFlightTurn` for a merge that had already landed, leaving the caller
+    // with a completed merge reported as a failure (#791).
+    try requireWorkspaceBorrowClearable(app, source.path);
 
     switch (try vcs.merge(app.gpa, app.io, dest_dir, source.branch)) {
         .conflict => return error.MergeConflict,

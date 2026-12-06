@@ -166,7 +166,14 @@ pub const SessionWriter = struct {
         if (self.thread) |thread| thread.join();
         if (self.write_failure) |failure| {
             const unwritten_count = self.entry_queue.len() + @as(u32, @intFromBool(self.failed_entry != null));
-            log.warn("session writer stopped with {d} unpersisted entries: {s}", .{ unwritten_count, @errorName(failure) });
+            // Written as user-facing toast copy: a warn routes verbatim to the
+            // toast bus in TUI mode, so the phrasing must say what the user
+            // lost, not which subsystem logged it. The entries are freed below
+            // and this is the last chance to surface them (#774).
+            log.warn(
+                "Session ended with {d} item(s) not saved ({s}). The transcript on disk is incomplete.",
+                .{ unwritten_count, @errorName(failure) },
+            );
         }
         if (self.failed_entry) |*entry| {
             entry.deinit(self.gpa);
@@ -178,6 +185,15 @@ pub const SessionWriter = struct {
         self.gpa.free(self.queue);
         self.manager.deinit();
         self.* = undefined;
+    }
+
+    /// The terminal write failure that suspended persistence, if any.
+    ///
+    /// Exposed so a caller can react (toast, exit code) instead of only
+    /// finding it in the log. `deinit` emits the user-facing warning and then
+    /// frees the queued entries, so this must be read before teardown (#774).
+    pub fn writeFailure(self: *const SessionWriter) ?anyerror {
+        return self.write_failure;
     }
 
     pub fn append(self: *SessionWriter, message: ai.ChatMessage) Error!void {

@@ -46,7 +46,7 @@ pub fn reconcilePluginPrompts(self: *AgentRuntime, manager: *const plugin_manage
     // so an allocation failure cannot leave the client on the new prompt while
     // the history still carries the old one (#775).
     var replacement = try self.agent.prepareSystemMessage(next);
-    errdefer replacement.deinit(self.gpa);
+    errdefer replacement.deinit(self.agent.preparedMessageAllocator());
     try self.client.updateSystemPrompt(next);
     self.agent.applySystemMessage(replacement);
     plugin_prompt.deinitAll(self.gpa, self.plugin_prompts);
@@ -95,7 +95,7 @@ pub fn refreshSystemPrompt(self: *AgentRuntime, cwd: []const u8) !void {
     // both sides on the old prompt; once the client update succeeds, installing
     // the cached message cannot fail (#775).
     var replacement = try self.agent.prepareSystemMessage(next);
-    errdefer replacement.deinit(self.gpa);
+    errdefer replacement.deinit(self.agent.preparedMessageAllocator());
     try self.client.updateSystemPrompt(next);
     self.agent.applySystemMessage(replacement);
 
