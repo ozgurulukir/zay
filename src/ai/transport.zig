@@ -218,18 +218,22 @@ pub const Transport = struct {
         // the C2 path swaps `payload` for a fresh buffer — comparing against
         // the new buffer at exit would free the (already-freed) old one.
         const written = payload.written();
+        // Never log credential-bearing query strings from a configured base_url.
+        const safe_url_owned: ?[]u8 = http.redactUrlForLog(self.gpa, self.url) catch null;
+        defer if (safe_url_owned) |safe| self.gpa.free(safe);
+        const safe_url = safe_url_owned orelse "(redacted)";
         if (http.wireBodyLoggingEnabled()) {
             const req_body_log = try http.logBytesToolsTail(self.gpa, written);
             defer if (req_body_log.ptr != written.ptr) self.gpa.free(req_body_log);
-            log.info("{s}.request POST {s} {s} body={s}", .{ self.log_tag, self.url, self.log_context, req_body_log });
+            log.info("{s}.request POST {s} {s} body={s}", .{ self.log_tag, safe_url, self.log_context, req_body_log });
         } else {
-            log.info("{s}.request POST {s} {s} bytes={d}", .{ self.log_tag, self.url, self.log_context, written.len });
+            log.info("{s}.request POST {s} {s} bytes={d}", .{ self.log_tag, safe_url, self.log_context, written.len });
         }
         // L2: when this client carries no tools, say so next to the request
         // log — it tells the main agent apart from the summarizer/naming
         // clients (which are correctly tool-less) when several are alive.
         if (source.isToolLess(source.context)) {
-            log.info("{s}.no_tools client {s} url={s}", .{ self.log_tag, self.log_context, self.url });
+            log.info("{s}.no_tools client {s} url={s}", .{ self.log_tag, self.log_context, safe_url });
         }
 
         // C2: a cache-related 400 earns exactly ONE cache-stripped re-send,
@@ -343,7 +347,9 @@ pub const Transport = struct {
         var body_writer = req.sendBodyUnflushed(&body_buffer) catch |err| return headFailure(&req, err);
         body_writer.writer.writeAll(payload) catch |err| return headFailure(&req, err);
         body_writer.end() catch |err| return headFailure(&req, err);
-        req.connection.?.flush() catch |err| return headFailure(&req, err);
+        if (req.connection) |conn| {
+            conn.flush() catch |err| return headFailure(&req, err);
+        } else return headFailure(&req, error.ConnectionFailed);
 
         var redirect_buffer: [redirect_buffer_bytes]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buffer) catch |err| {

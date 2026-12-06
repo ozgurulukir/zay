@@ -86,7 +86,9 @@ pub fn listModels(
     // the setsockopt inside `setSocketTimeout`; the probe runs on a worker
     // thread, so a connect-phase hang stays off the UI thread.
     if (request.connection) |conn| http.setSocketTimeout(conn, probe_timeout_seconds);
-    log.info("openai_compatible.models.request GET {s}", .{url});
+    const safe_url_owned: ?[]u8 = http.redactUrlForLog(gpa, url) catch null;
+    defer if (safe_url_owned) |safe| gpa.free(safe);
+    log.info("openai_compatible.models.request GET {s}", .{safe_url_owned orelse "(redacted)"});
 
     var redirect_buffer: [redirect_buffer_bytes]u8 = undefined;
     var response = try request.receiveHead(&redirect_buffer);

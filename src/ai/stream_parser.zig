@@ -539,6 +539,7 @@ fn parseTextValue(gpa: std.mem.Allocator, scanner: *Scanner, field_name: []const
     // are independent bytes and must survive even when their text is equal.
     if (change.reasoning_start) |start| {
         if (start < reasoning_before and std.mem.eql(u8, reasoning.items[start..reasoning_before], reasoning.items[reasoning_before..])) {
+            log.warn("stream: dropped byte-equal reasoning alias segment (possible distinct-part loss)", .{});
             reasoning.shrinkRetainingCapacity(reasoning_before);
             var kept = parts_before;
             for (stream.parts.items[parts_before..]) |part| {

@@ -65,6 +65,10 @@ pub fn recoverTextToolCalls(self: *Agent, assistant: *ai.ChatMessage) ![]ai.Tool
     }
     for (assistant.assistant.content) |*block| {
         if (block.* != .text) continue;
+        // A truncated envelope yields no extracted call, but its literal
+        // `<tool_call>` marker must still be excised or it re-enters history
+        // on the next request. Decide from the opener, not from `found` (#770).
+        const has_envelope = text_tool_call.hasToolCallEnvelope(block.text.text);
         const found = try text_tool_call.extractFromText(self.gpa, block.text.text, &self.text_tool_seq);
         var moved = false;
         defer {
@@ -73,12 +77,14 @@ pub fn recoverTextToolCalls(self: *Agent, assistant: *ai.ChatMessage) ![]ai.Tool
             }
             self.gpa.free(found);
         }
-        if (found.len > 0) {
+        if (found.len > 0 or has_envelope) {
             const stripped = try text_tool_call.stripToolCalls(self.gpa, block.text.text);
             self.gpa.free(block.text.text);
             block.text.text = stripped;
-            try all.appendSlice(self.gpa, found);
-            moved = true;
+            if (found.len > 0) {
+                try all.appendSlice(self.gpa, found);
+                moved = true;
+            }
         }
     }
     return all.toOwnedSlice(self.gpa);
@@ -143,6 +149,27 @@ test "recoverTextToolCalls recovers from a text block when there are zero struct
     try std.testing.expect(std.mem.startsWith(u8, recovered[0].call_id.slice(), "textcall_"));
     // The text block has had the envelope excised
     try std.testing.expectEqualStrings("", assistant.assistant.content[0].text.text);
+}
+
+test "recoverTextToolCalls strips a lone truncated envelope (#770)" {
+    const gpa = std.testing.allocator;
+    var agent = Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+
+    const blocks = try gpa.alloc(ai.ContentBlock, 1);
+    blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, "partial prose <tool_call>bash<arg_key=\"command\">echo cut") } };
+    var assistant: ai.ChatMessage = .{ .assistant = .{ .content = blocks } };
+    defer assistant.deinit(gpa);
+
+    const recovered = try recoverTextToolCalls(&agent, &assistant);
+    defer {
+        for (recovered) |*c| c.deinit(gpa);
+        gpa.free(recovered);
+    }
+    // No complete call to extract, but the marker must not survive into
+    // the next request.
+    try std.testing.expectEqual(@as(usize, 0), recovered.len);
+    try std.testing.expectEqualStrings("partial prose", assistant.assistant.content[0].text.text);
 }
 
 test "injectRecoveredToolCalls appends without dropping existing blocks" {

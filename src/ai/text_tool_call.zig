@@ -74,7 +74,14 @@ pub fn stripToolCalls(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     while (true) {
         const open = findOpenTagIgnoreCase(text, cursor) orelse break;
         const body_start = open + open_tag.len;
-        const close = findCloseTagIgnoreCase(text, body_start) orelse break;
+        const close = findCloseTagIgnoreCase(text, body_start) orelse {
+            // Truncated envelope: keep the prose before the opener, but drop
+            // the literal `<tool_call>` and its partial body so they never
+            // reach the user or re-enter history on the next request (#770).
+            try out.appendSlice(gpa, text[cursor..open]);
+            cursor = text.len;
+            break;
+        };
         try out.appendSlice(gpa, text[cursor..open]);
         cursor = close + close_tag.len;
     }
@@ -87,6 +94,13 @@ pub fn stripToolCalls(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     const result = try gpa.dupe(u8, trimmed);
     out.deinit(gpa);
     return result;
+}
+
+/// True when text contains a `<tool_call>` opener, including envelopes whose
+/// closing tag was truncated by the stream. Callers use this to decide
+/// whether to strip markers even when no complete call could be extracted.
+pub fn hasToolCallEnvelope(text: []const u8) bool {
+    return findOpenTagIgnoreCase(text, 0) != null;
 }
 
 /// Case-insensitive scan for the next `<tool_call>` opening tag.
