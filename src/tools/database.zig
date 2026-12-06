@@ -1208,9 +1208,13 @@ test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" 
         "SELECT replace(name, 'a', 'b') FROM t",
         "WITH d AS (SELECT 1) SELECT * FROM d",
         "SELECT last_update, deleted_at FROM t",
-        // A subquery's `INTO` is not a top-level write statement.
+        // A subquery's `INTO` is not a top-level write statement: the depth
+        // guard only rejects `INTO` at paren depth 0. The first case is not
+        // valid SQL in most dialects, but it pins the depth guard's
+        // false-negative side so a future refactor cannot drop it silently.
         "SELECT * FROM (SELECT * FROM t WHERE id IN (SELECT id FROM u)) x",
         "SELECT name FROM t WHERE id IN (1, 2, 3)",
+        "SELECT * FROM (SELECT * INTO y FROM t) z",
     };
     for (allowed) |sql| {
         try std.testing.expect(!containsDataModifyingKeyword(sql));
