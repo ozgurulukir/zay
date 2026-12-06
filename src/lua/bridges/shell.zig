@@ -43,6 +43,37 @@ fn pluginDirBestEffort(L: *c.lua_State) []const u8 {
     return if (ptr) |p| p[0..len] else "";
 }
 
+/// Whether `path` is an absolute path that `std.fs.path.resolve` would return
+/// unchanged: no repeated separators, no trailing separator (except the root),
+/// and no `.`/`..` components. The executor hands plugin dispatches such a
+/// path, so the sanitize hot path can skip its per-call `resolve` allocation
+/// (#772 item 3). A non-normalized absolute path (the process-cwd fallback, a
+/// test fixture) still pays for the normalization.
+fn isNormalizedAbsolute(path: []const u8) bool {
+    if (!std.fs.path.isAbsolute(path)) return false;
+    // An alternate separator (`C:/dir` on Windows) is one `resolve` would
+    // canonicalize, so it counts as not normalized here.
+    if (std.fs.path.sep != '/' and std.mem.indexOfScalar(u8, path, '/') != null) return false;
+    // `resolve` drops `.`/`..` components and collapses repeated separators,
+    // so a path carrying either is not already in its output form.
+    var prev_sep = false;
+    for (path) |byte| {
+        if (byte == std.fs.path.sep) {
+            if (prev_sep) return false; // repeated separator
+            prev_sep = true;
+            continue;
+        }
+        prev_sep = false;
+    }
+    if (prev_sep and path.len > 1) return false; // trailing separator
+    var it = std.mem.tokenizeScalar(u8, path, std.fs.path.sep);
+    while (it.next()) |component| {
+        if (std.mem.eql(u8, component, ".")) return false;
+        if (std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
+}
+
 /// Sanitize a path: resolve `..` and `.` segments, reject traversal.
 /// `ctx_cwd` is the dispatch context's cwd (borrowed); null falls back to the
 /// process cwd.
@@ -60,9 +91,14 @@ pub fn sanitizePath(io: std.Io, path: []const u8, ctx_cwd: ?[]const u8) ![]u8 {
     defer resolved_cwd.deinit();
     const raw_cwd = resolved_cwd.path;
 
-    // Unconditionally normalize cwd through resolve so separators match resolved path.
-    const cwd = try std.fs.path.resolve(std.heap.page_allocator, &.{raw_cwd});
-    defer std.heap.page_allocator.free(cwd);
+    // The executor normalizes the dispatch cwd, so re-running `resolve` on it
+    // buys nothing; only a non-normalized or relative cwd needs the
+    // normalization leg. Keeping `cwd` normalized keeps the boundary check
+    // below byte-exact with `resolved` (#772 item 3).
+    std.debug.assert(std.fs.path.isAbsolute(raw_cwd));
+    const cwd_owned: ?[]u8 = if (isNormalizedAbsolute(raw_cwd)) null else try std.fs.path.resolve(std.heap.page_allocator, &.{raw_cwd});
+    defer if (cwd_owned) |owned| std.heap.page_allocator.free(owned);
+    const cwd = cwd_owned orelse raw_cwd;
 
     const resolved = try std.fs.path.resolve(std.heap.page_allocator, &.{ cwd, path });
     errdefer std.heap.page_allocator.free(resolved);
@@ -72,6 +108,12 @@ pub fn sanitizePath(io: std.Io, path: []const u8, ctx_cwd: ?[]const u8) ![]u8 {
     // The realpath leg, up to the deepest existing ancestor so a symlink
     // escaping the workspace cannot hide behind a nonexistent leaf (#415).
     // POSIX only; Windows keeps the lexical check above authoritative.
+    //
+    // Deliberately not cached across calls in a dispatch window: the base's
+    // realpath is recomputed here on every call. Caching it would key a
+    // resolution on a path a plugin can retarget mid-window, so a stale entry
+    // could accept an escape and weaken #415. The redundant cwd `resolve`
+    // above was the safe half of the allocation cost (#772 item 3).
     if (!os.is_windows) {
         var scratch: bridge.RealPathScratch = .{};
         if (!try bridge.isWithinRealPath(cwd, resolved, &scratch)) return error.PathTraversal;
@@ -459,4 +501,40 @@ test "get_env full-access states serve anything without denial" {
         \\assert(err == nil, "trusted host build is not denied: " .. tostring(err))
         \\return "OK"
     ));
+}
+
+test "sanitizePath still rejects .. traversal and resolves an in-workspace path (fast path #772)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    // The fixture root is absolute and normalized, so it takes the allocation-free
+    // `isNormalizedAbsolute` branch.
+    try std.testing.expect(isNormalizedAbsolute(root));
+
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "../escape.txt", root));
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "sub/../../escape.txt", root));
+
+    const resolved = try sanitizePath(io, "sub/file.txt", root);
+    defer std.heap.page_allocator.free(resolved);
+    try std.testing.expect(std.mem.startsWith(u8, resolved, root));
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "sub/file.txt"));
+
+    // A `.`-carrying path inside the workspace is normalized, not rejected.
+    const dotted = try sanitizePath(io, ".//sub/./file.txt", root);
+    defer std.heap.page_allocator.free(dotted);
+    try std.testing.expectEqualStrings(resolved, dotted);
+}
+
+test "isNormalizedAbsolute distinguishes already-resolved forms" {
+    if (os.is_windows) return error.SkipZigTest;
+    try std.testing.expect(isNormalizedAbsolute("/a/b"));
+    try std.testing.expect(isNormalizedAbsolute("/"));
+    try std.testing.expect(!isNormalizedAbsolute("a/b")); // relative
+    try std.testing.expect(!isNormalizedAbsolute("/a//b")); // repeated separator
+    try std.testing.expect(!isNormalizedAbsolute("/a/b/")); // trailing separator
+    try std.testing.expect(!isNormalizedAbsolute("/a/./b"));
+    try std.testing.expect(!isNormalizedAbsolute("/a/../b"));
 }

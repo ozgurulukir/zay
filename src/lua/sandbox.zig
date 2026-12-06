@@ -74,9 +74,7 @@ fn instructionHook(L: ?*c.lua_State, ar: [*c]c.lua_Debug) callconv(.c) void {
     if (data.stop_reason == .none) {
         data.instruction_count +|= 1;
         if (data.instruction_count >= data.instruction_limit) data.stop_reason = .instruction_limit;
-        const mem_kb = c.lua_gc(L_ptr, c.LUA_GCCOUNT, @as(c_int, 0));
-        // Lua rejects GC queries during finalizers with -1.
-        if (mem_kb >= 0 and @as(usize, @intCast(mem_kb)) * 1024 >= data.memory_limit) data.stop_reason = .memory_limit;
+        execution.checkMemoryLimit(L_ptr);
     }
     execution.raiseIfStopped(L_ptr);
 }
@@ -813,6 +811,8 @@ test "sandbox gates zay shell and destructive path bridges on manifest permissio
         try std.testing.expect(L.doString(
             \\assert(zay.run_bash == nil, "run_bash must be hidden without allow_os_execute")
             \\assert(zay.run_shell == nil, "run_shell must be hidden without allow_os_execute")
+            \\assert(zay.git_add == nil, "git_add must be hidden without allow_os_execute")
+            \\assert(zay.git_commit == nil, "git_commit must be hidden without allow_os_execute")
             \\assert(zay.delete_path == nil, "delete_path must be hidden without allow_os_remove")
             \\assert(zay.move_path == nil, "move_path must be hidden without allow_os_remove")
         ));
@@ -823,8 +823,21 @@ test "sandbox gates zay shell and destructive path bridges on manifest permissio
         try std.testing.expect(L.doString(
             \\assert(type(zay.run_bash) == "function")
             \\assert(type(zay.run_shell) == "function")
+            \\assert(type(zay.git_add) == "function")
+            \\assert(type(zay.git_commit) == "function")
             \\assert(type(zay.delete_path) == "function")
             \\assert(type(zay.move_path) == "function")
+        ));
+    }
+    // The mutating git bridges track shell permission, not the remove flag:
+    // allow_os_remove alone must not expose them (#788).
+    {
+        var L = try createSandboxedStateWithIo(.{ .allow_os_remove = true }, io);
+        defer destroySandboxedState(&L);
+        try std.testing.expect(L.doString(
+            \\assert(zay.git_add == nil, "git_add must track allow_os_execute")
+            \\assert(zay.git_commit == nil, "git_commit must track allow_os_execute")
+            \\assert(type(zay.delete_path) == "function")
         ));
     }
 }
