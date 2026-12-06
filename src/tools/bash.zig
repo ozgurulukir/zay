@@ -35,10 +35,11 @@ pub const Backend = struct {
     /// rejected outright (they'd bypass the guard).
     pub const cd_guard_functions =
         \\readonly _zay_root;
-        \\cd() { while [ $# -gt 0 ] && { [ "$1" = -P ] || [ "$1" = -L ] || [ "$1" = -- ]; }; do shift; done; local _prev="$PWD"; builtin cd "$@" || return 1; local _phys="$(pwd -P)"; if [ "$_zay_root" != "/" ] && [ "$_phys" != "$_zay_root" ] && [ "${_phys#"$_zay_root"/}" = "$_phys" ]; then printf 'cd: %s escapes the workspace root\n' "$_phys" >&2; builtin cd "$_prev" 2>/dev/null || builtin cd "$_zay_root"; return 1; fi; return 0; };
+        \\cd() { while [ $# -gt 0 ] && { [ "$1" = -P ] || [ "$1" = -L ] || [ "$1" = -- ]; }; do shift; done; local _prev="$PWD"; builtin cd "$@" || return 1; local _phys="$(builtin pwd -P)"; if [ "$_zay_root" != "/" ] && [ "$_phys" != "$_zay_root" ] && [ "${_phys#"$_zay_root"/}" = "$_phys" ]; then printf 'cd: %s escapes the workspace root\n' "$_phys" >&2; builtin cd "$_prev" 2>/dev/null || builtin cd "$_zay_root"; return 1; fi; return 0; };
         \\pushd() { printf 'pushd: not allowed in this workspace\n' >&2; return 1; };
         \\popd() { printf 'popd: not allowed in this workspace\n' >&2; return 1; };
-        \\readonly -f cd pushd popd;
+        \\pwd() { builtin pwd "$@"; };
+        \\readonly -f cd pushd popd pwd;
         \\
     ;
 
@@ -49,6 +50,9 @@ pub const Backend = struct {
     /// because bash strips them before command lookup (#439, #677), and fails
     /// closed on `$`-prefixed expansion forms (`$'builtin'`, `$v cd`).
     pub fn hasCdGuardBypass(command: []const u8) bool {
+        // A `pwd` function definition would let the model forge the physical
+        // cwd the `cd` guard compares against (#762).
+        if (definesPwdFunction(command)) return true;
         var seg_it = SegmentIterator{ .source = command };
         while (seg_it.next()) |segment| {
             var it = WordIterator{ .source = segment };
@@ -80,7 +84,7 @@ pub const Backend = struct {
                 if (is_unset or is_enable) {
                     // Check all remaining words in this segment.
                     while (true) {
-                        if (isCdTarget(next)) return true;
+                        if (isCdTarget(next) or tokenMatchesKeyword(next, "pwd")) return true;
                         next = it.next() orelse break;
                     }
                     break;
@@ -267,6 +271,37 @@ fn isCdTarget(token: []const u8) bool {
     return tokenMatchesKeyword(token, "cd") or
         tokenMatchesKeyword(token, "pushd") or
         tokenMatchesKeyword(token, "popd");
+}
+
+/// Detect a `pwd` function definition (`pwd()`, `pwd ()`, or `function pwd`)
+/// anywhere in the command (#762). The guard script defines `pwd` as a
+/// read-only function and uses `builtin pwd` internally, so a model-supplied
+/// override cannot forge the physical cwd — but flagging the attempt fails
+/// closed on shells that do not enforce `readonly -f`.
+fn definesPwdFunction(command: []const u8) bool {
+    var index: usize = 0;
+    while (index < command.len) {
+        while (index < command.len and !isShellWordByte(command[index])) : (index += 1) {}
+        const start = index;
+        while (index < command.len and isShellWordByte(command[index])) : (index += 1) {}
+        if (start == index) break;
+        if (!std.mem.eql(u8, command[start..index], "pwd")) continue;
+
+        var after = index;
+        while (after < command.len and (command[after] == ' ' or command[after] == '\t')) : (after += 1) {}
+        if (after < command.len and command[after] == '(') return true;
+
+        var before = start;
+        while (before > 0 and (command[before - 1] == ' ' or command[before - 1] == '\t' or command[before - 1] == '\n' or command[before - 1] == '\r')) : (before -= 1) {}
+        const prev_end = before;
+        while (before > 0 and isShellWordByte(command[before - 1])) : (before -= 1) {}
+        if (std.mem.eql(u8, command[before..prev_end], "function")) return true;
+    }
+    return false;
+}
+
+fn isShellWordByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$';
 }
 
 /// Compare a token against `target` while skipping bash quote, backslash, and
@@ -777,6 +812,41 @@ test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {
     for (allowed) |command| {
         try std.testing.expect(!Backend.hasCdGuardBypass(command));
     }
+}
+
+test "hasCdGuardBypass flags pwd function overrides (#762)" {
+    // Pure matcher test — runs on every platform so Linux CI enforces it.
+    const flagged = [_][]const u8{
+        "pwd() { echo \"$_zay_root\"; }; cd /etc",
+        "pwd () { echo x; }; cd /etc",
+        "function pwd { echo x; }; cd /etc",
+        "unset -f pwd; cd /etc",
+        "enable -n pwd; cd /etc",
+        "unset pwd; cd /etc",
+    };
+    for (flagged) |command| {
+        try std.testing.expect(Backend.hasCdGuardBypass(command));
+    }
+
+    const allowed = [_][]const u8{
+        "pwd",
+        "builtin pwd -P",
+        "echo $(pwd)",
+        "echo pwd",
+    };
+    for (allowed) |command| {
+        try std.testing.expect(!Backend.hasCdGuardBypass(command));
+    }
+}
+
+test "prependCdGuard uses builtin pwd and pins a read-only pwd function" {
+    const gpa = std.testing.allocator;
+    const guarded = try Backend.prependCdGuard(gpa, "/home/u/repo", "printf hi");
+    defer gpa.free(guarded);
+
+    try std.testing.expect(std.mem.indexOf(u8, guarded, "local _phys=\"$(builtin pwd -P)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guarded, "pwd() { builtin pwd \"$@\"; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guarded, "readonly -f cd pushd popd pwd;") != null);
 }
 
 test "hasCdGuardBypass flags expansion-capable and line-continued spellings (#677)" {

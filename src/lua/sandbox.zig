@@ -243,8 +243,6 @@ fn registerPluginApi(L: *c.lua_State, permissions: Permissions) void {
         .{ .name = "git_diff", .func = plugin_api.gitDiff },
         .{ .name = "git_log", .func = plugin_api.gitLog },
         .{ .name = "git_branch", .func = plugin_api.gitBranch },
-        .{ .name = "git_add", .func = plugin_api.gitAdd },
-        .{ .name = "git_commit", .func = plugin_api.gitCommit },
         .{ .name = "think", .func = plugin_api.think },
     };
 
@@ -265,6 +263,12 @@ fn registerPluginApi(L: *c.lua_State, permissions: Permissions) void {
         c.lua_setfield(L, -2, "run_bash");
         execution.pushGuardedFunction(L, plugin_api.runShell);
         c.lua_setfield(L, -2, "run_shell");
+        // The mutating git bridges change the index/history and run repo hooks,
+        // so they require the same permission as shell execution (#771).
+        execution.pushGuardedFunction(L, plugin_api.gitAdd);
+        c.lua_setfield(L, -2, "git_add");
+        execution.pushGuardedFunction(L, plugin_api.gitCommit);
+        c.lua_setfield(L, -2, "git_commit");
     }
 
     // Set zay as a global

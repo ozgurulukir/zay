@@ -144,8 +144,15 @@ To run it in Docker:
 
 ```bash
 docker build -t zay-classifier -f tools/classifier/Dockerfile tools/classifier
-docker run -d -p 8765:8765 --name zay-classifier zay-classifier
+docker run -d --network host --name zay-classifier zay-classifier
 ```
+
+The container binds `127.0.0.1` because the service has no authentication
+(#777). `--network host` makes that loopback address reachable from the host
+on Linux. Publishing the port with `-p 0.0.0.0:8765:8765` would expose an
+unauthenticated command-safety oracle; if you must expose it, override the
+bind explicitly (`--host 0.0.0.0 --allow-unauthenticated`) and put an
+authenticated proxy in front of it.
 
 ## Configure Zay
 

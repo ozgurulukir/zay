@@ -712,7 +712,7 @@ test "gitCommit with opts.files prefixes git add -- instead of executing file pa
     defer gpa.free(dir_path);
 
     const sandbox = @import("../sandbox.zig");
-    var L = try sandbox.createSandboxedStateWithIo(.{}, io);
+    var L = try sandbox.createSandboxedStateWithIo(.{ .allow_os_execute = true }, io);
     defer sandbox.destroySandboxedState(&L);
     execution.setDispatchCtx(L.handle, .{ .cwd = dir_path });
 

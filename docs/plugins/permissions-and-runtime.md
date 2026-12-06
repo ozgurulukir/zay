@@ -113,16 +113,19 @@ matches every `.zig` file at any depth. gitignore is NOT honored.
 | `zay.git_diff(path?)` | `path` (optional) | `string` | Git diff |
 | `zay.git_log(n)` | `n` (default 10) | `string` | Recent commits |
 | `zay.git_branch()` | - | `string` | Current branch name |
-| `zay.git_add(files)` | one path `string` or array of paths | `{success, output}` | Stage files for commit |
-| `zay.git_commit(msg, opts?)` | `msg`, `opts.files`, `opts.staged_only` | `{success, output}` | Create commit; with neither option it runs `git add -A` first (see the API reference) |
+| `zay.git_add(files)` | one path `string` or array of paths | `{success, output}` | Stage files for commit *(requires `allow_os_execute`; `nil` otherwise)* |
+| `zay.git_commit(msg, opts?)` | `msg`, `opts.files`, `opts.staged_only` | `{success, output}` | Create commit *(requires `allow_os_execute`; `nil` otherwise)*; with neither option it runs `git add -A` first (see the API reference) |
 
 Unlike `zay.run_bash`, the git bridges do **not** go through the shell safety
 classifier - they don't prompt. They are safe by construction instead: each
 bridge builds a fixed `git <subcommand>` invocation, plugin-supplied values
 reach the command line only through `zay.shell_quote`-style quoting
 (`quoteShellArg`) or over stdin (the commit message never touches the shell),
-and command injection has regression tests. Mutating bridges still respect
-the manifest permission system.
+and command injection has regression tests. The read-only bridges
+(`git_status`, `git_diff`, `git_log`, `git_branch`) are always available;
+the mutating bridges (`git_add`, `git_commit`) are gated behind
+`allow_os_execute` because they change the index/history and run the
+repository's hooks.
 
 Rule for future bridges: a new git bridge must either keep this fixed-verb
 shape (fixed subcommand, quoted args or stdin for every plugin value) or

@@ -449,6 +449,28 @@ pub fn registerTool(L: ?*c.lua_State) callconv(.c) c_int {
     }
     const tools_table = c.lua_gettop(L_ptr);
 
+    // Reject a duplicate name: dispatch takes the first match, so a second
+    // silent entry would advertise a tool that can never run (#772).
+    const existing_count = c.lua_rawlen(L_ptr, tools_table);
+    var existing_index: c_int = 1;
+    while (existing_index <= existing_count) : (existing_index += 1) {
+        _ = c.lua_rawgeti(L_ptr, tools_table, existing_index);
+        var duplicate = false;
+        if (state.isTable(-1)) {
+            if (bridge.getTableString(&state, -1, "name")) |existing_name| {
+                duplicate = std.mem.eql(u8, existing_name, name);
+            }
+        }
+        state.pop(1);
+        if (duplicate) {
+            c.luaL_unref(L_ptr, c.LUA_REGISTRYINDEX, handler_ref);
+            state.pop(1);
+            state.pushNil();
+            state.pushString("register_tool: a tool with this name is already registered");
+            return 2;
+        }
+    }
+
     // Count existing entries to get next index
     const next_idx = c.lua_rawlen(L_ptr, tools_table) + 1;
 
@@ -2167,7 +2189,8 @@ test "plugin_api: zay.require loads modules, caches results, and rejects breakou
 test "plugin_api: zay.git_add and selective zay.git_commit validate arguments" {
     const io = std.testing.io;
     const sandbox = @import("sandbox.zig");
-    var L = try sandbox.createSandboxedStateWithIo(.{}, io);
+    // Mutating git bridges require shell-execute permission (#771).
+    var L = try sandbox.createSandboxedStateWithIo(.{ .allow_os_execute = true }, io);
     defer sandbox.destroySandboxedState(&L);
 
     // git_add requires files argument

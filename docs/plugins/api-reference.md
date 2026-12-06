@@ -266,8 +266,8 @@ local r = zay.run_bash("grep -c " .. q .. " src/*.zig")
 | `zay.git_diff(path?)` | `path` (optional) | `string` | Git diff |
 | `zay.git_log(n)` | `n` (default 10) | `string` | Recent commits |
 | `zay.git_branch()` | - | `string` | Current branch name |
-| `zay.git_add(files)` | `files` (string or array) | `{success, output}` | Stage specific files or patterns |
-| `zay.git_commit(msg, opts?)` | `msg`, `opts.files`, `opts.staged_only` | `{success, output}` | Create commit. `opts.files` → `git add -- <files> && git commit -F -`; `opts.staged_only = true` → `git commit -F -` (no add); **neither → `git add -A && git commit -F -` (staging everything is the default).** There is no `stage_all` option. The message is passed over stdin, so it never reaches the shell. |
+| `zay.git_add(files)` | `files` (string or array) | `{success, output}` | Stage specific files or patterns *(requires `allow_os_execute`)* |
+| `zay.git_commit(msg, opts?)` | `msg`, `opts.files`, `opts.staged_only` | `{success, output}` | Create commit *(requires `allow_os_execute`)*. `opts.files` → `git add -- <files> && git commit -F -`; `opts.staged_only = true` → `git commit -F -` (no add); **neither → `git add -A && git commit -F -` (staging everything is the default).** There is no `stage_all` option. The message is passed over stdin, so it never reaches the shell. |
 
 The git bridges bypass the shell safety classifier - they run fixed `git`
 invocations without prompting; see [Permissions and runtime](permissions-and-runtime.md)
