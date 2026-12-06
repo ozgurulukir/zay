@@ -784,3 +784,45 @@ test "project pruning breaks ties by session identity" {
     defer chunks.deinit();
     try std.testing.expectEqual(@as(i64, @intCast(project_result_limit)), try integer(chunks.rows[0][0]));
 }
+
+// #800: the local backend runs each batch statement in its own autocommit, so
+// `storeAt` wraps the whole store in BEGIN/COMMIT; on failure it skips the
+// per-result cleanup because ROLLBACK already discards the partial writes
+// (#790). The observable contract either way is that NO partial rows survive,
+// so this pins that: a trigger aborts the FINAL `update ... complete = 1`,
+// which means the header insert and every chunk insert already executed, yet
+// none of them may remain. It also pins that the rollback released
+// `transaction_depth`, so a later store is not silently downgraded to
+// non-transactional writes.
+test "store rolls back every partial row when a statement fails inside the transaction" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const connection = try db.Connection.open(":memory:", .{});
+    var backend = try SessionBackend.openLocal(gpa, connection, "test-host", ":memory:");
+    defer backend.deinit();
+    if (backend.local) |*local| try migration.migrate(local, io);
+    try backend.exec(io, "insert into sessions(id, cwd, project_key, created_at_ms, updated_at_ms) values (?, ?, ?, 1, 1)", &.{ .{ .text = "session-a" }, .{ .text = "/project/a" }, .{ .text = "project-a" } });
+    // Abort the completion UPDATE so the failure lands after the header and
+    // both chunk inserts executed — the strongest form of a mid-batch failure.
+    try backend.exec(io, "create trigger reject_complete before update of complete on tool_results when new.complete = 1 begin select raise(abort, 'blocked'); end", &.{});
+
+    const content = try gpa.alloc(u8, chunk_bytes + 1);
+    defer gpa.free(content);
+    @memset(content, 'x');
+
+    try std.testing.expectError(
+        error.ConstraintFailed,
+        storeAt(gpa, io, &backend, "session-a", "call-rollback", "bash", 0, content, 1000),
+    );
+    // ROLLBACK ran and released the depth counter, so later stores are not
+    // silently downgraded to non-transactional writes.
+    try std.testing.expectEqual(@as(u32, 0), backend.transaction_depth);
+
+    var headers = try backend.query(io, "select count(*) from tool_results where session_id = ? and id = ?", &.{ .{ .text = "session-a" }, .{ .text = "call-rollback" } });
+    defer headers.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try integer(headers.rows[0][0]));
+
+    var chunks = try backend.query(io, "select count(*) from tool_result_chunks where session_id = ? and result_id = ?", &.{ .{ .text = "session-a" }, .{ .text = "call-rollback" } });
+    defer chunks.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try integer(chunks.rows[0][0]));
+}

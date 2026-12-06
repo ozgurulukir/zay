@@ -183,3 +183,51 @@ test "allowsInPlaceMutationAndPeeking_viaAtAndPeek" {
     try std.testing.expect(!item_next.?.steer);
     try std.testing.expectEqualStrings("msg2", item_next.?.prompt);
 }
+
+// #790: `requeueFront` (queue_ops.zig) relies on `pushFront` putting a popped
+// message back at the logical head across a ring wrap; pin the data-structure
+// contract directly so a queue change cannot silently reorder user messages.
+test "pushFront restores the head across a ring wrap and refuses at full" {
+    // Arrange: capacity-1 live, head advanced past the start.
+    var buffer: [4]QueuedUserMessage = undefined;
+    var queue: MessageQueue = .{};
+    var a = "a".*;
+    var b = "b".*;
+    var c = "c".*;
+    var restored = "a".*;
+    var extra = "d".*;
+
+    try std.testing.expect(queue.push(&buffer, .{ .prompt = &a }));
+    try std.testing.expect(queue.push(&buffer, .{ .prompt = &b }));
+    try std.testing.expect(queue.push(&buffer, .{ .prompt = &c }));
+
+    // Pop twice: head now points at slot 2, so the next push and this
+    // pushFront both wrap the backing buffer.
+    try std.testing.expectEqualStrings("a", queue.pop(&buffer).?.prompt);
+    try std.testing.expectEqualStrings("b", queue.pop(&buffer).?.prompt);
+
+    // Act: re-queue the just-popped head, then fill the tail.
+    try std.testing.expect(queue.pushFront(&buffer, .{ .prompt = &restored }));
+    try std.testing.expect(queue.push(&buffer, .{ .prompt = &extra }));
+
+    // Assert: pushFront reinserted at the logical front, FIFO order holds
+    // across the wrap, and `at` agrees with `pop`.
+    try std.testing.expectEqual(@as(u32, 3), queue.len());
+    try std.testing.expectEqualStrings("a", queue.at(&buffer, 0).?.prompt);
+    try std.testing.expectEqualStrings("c", queue.at(&buffer, 1).?.prompt);
+    try std.testing.expectEqualStrings("d", queue.at(&buffer, 2).?.prompt);
+    try std.testing.expectEqualStrings("a", queue.pop(&buffer).?.prompt);
+    try std.testing.expectEqualStrings("c", queue.pop(&buffer).?.prompt);
+    try std.testing.expectEqualStrings("d", queue.pop(&buffer).?.prompt);
+
+    // A full queue refuses pushFront without dropping or corrupting entries.
+    while (!queue.full(&buffer)) {
+        try std.testing.expect(queue.push(&buffer, .{ .prompt = &a }));
+    }
+    try std.testing.expect(!queue.pushFront(&buffer, .{ .prompt = &restored }));
+    try std.testing.expectEqual(@as(u32, 4), queue.len());
+    try std.testing.expect(queue.full(&buffer));
+    var popped: u32 = 0;
+    while (queue.pop(&buffer)) |_| popped += 1;
+    try std.testing.expectEqual(@as(u32, 4), popped);
+}

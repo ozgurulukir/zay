@@ -432,3 +432,28 @@ test "takeQueuedUserMessage refuses to pop a newer entry after clearQueue + enqu
     try std.testing.expectEqualStrings("second", agent.messages()[0].text());
     try std.testing.expectEqual(@as(u32, 0), agent.message_queue.len());
 }
+
+// #790: a drain that pops the front and then fails to insert into history
+// must put the message back at the head, not the tail — otherwise the user's
+// first queued prompt is delivered out of order. Exercise `requeueFront`
+// directly so the assertion is about ordering, not the failure injection.
+test "requeueFront restores a popped message at the logical head" {
+    const gpa = std.testing.allocator;
+    var agent = Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+
+    _ = try enqueueUser(&agent, "first");
+    _ = try enqueueUser(&agent, "second");
+
+    // Advance the ring so head no longer sits at slot 0 before the requeue.
+    const popped = takeQueuedUserMessageForDelivery(&agent, false).?;
+    try std.testing.expectEqualStrings("first", popped.prompt);
+    requeueFront(&agent, popped);
+
+    try std.testing.expectEqual(@as(u32, 2), agent.message_queue.len());
+    try std.testing.expectEqualStrings("first", agent.message_queue.at(&agent.message_queue_storage, 0).?.prompt);
+    try std.testing.expectEqualStrings("second", agent.message_queue.at(&agent.message_queue_storage, 1).?.prompt);
+
+    try std.testing.expectEqual(@as(u32, 1), try drainQueuedUserMessage(&agent, false));
+    try std.testing.expectEqualStrings("first", agent.messages()[0].text());
+}

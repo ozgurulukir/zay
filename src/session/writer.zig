@@ -41,6 +41,14 @@ pub const SessionWriter = struct {
     title_written: bool = false,
     thread: ?std.Thread = null,
     leaf_entry_id: ?session_type.EntryId = null,
+    /// The terminal write failure that suspended persistence, if any.
+    ///
+    /// `deinit` is the single surfacing point: it emits the user-facing
+    /// "item(s) not saved" warning (routed verbatim to the toast bus by
+    /// `root.toastSink` in TUI mode) before freeing the queued entries, and
+    /// the toast bus is process-global and still live at that point. No
+    /// external accessor exists because nothing outside this struct can react
+    /// to the failure in a way `deinit` does not already cover (#800).
     write_failure: ?anyerror = null,
     failed_entry: ?QueuedEntry = null,
 
@@ -185,15 +193,6 @@ pub const SessionWriter = struct {
         self.gpa.free(self.queue);
         self.manager.deinit();
         self.* = undefined;
-    }
-
-    /// The terminal write failure that suspended persistence, if any.
-    ///
-    /// Exposed so a caller can react (toast, exit code) instead of only
-    /// finding it in the log. `deinit` emits the user-facing warning and then
-    /// frees the queued entries, so this must be read before teardown (#774).
-    pub fn writeFailure(self: *const SessionWriter) ?anyerror {
-        return self.write_failure;
     }
 
     pub fn append(self: *SessionWriter, message: ai.ChatMessage) Error!void {
@@ -416,12 +415,6 @@ pub const SessionWriter = struct {
             => true,
             else => false,
         };
-    }
-
-    pub fn unsavedCount(self: *SessionWriter) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.entry_queue.len() + @intFromBool(self.failed_entry != null);
     }
 
     fn retryFailedEntry(self: *SessionWriter) Error!void {
