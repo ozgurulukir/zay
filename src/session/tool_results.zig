@@ -192,6 +192,14 @@ fn storeAtWithLimit(
         .params = parameters[complete_index][0..2],
     };
 
+    // The local backend runs each statement in its own autocommit, so the
+    // multi-batch store could be left half-written by a crash. Wrap the whole
+    // store in one transaction on that path; remote backends already execute
+    // an atomic batch per call (#773).
+    const use_transaction = backend.kind == .local_sqlite and backend.transaction_depth == 0;
+    if (use_transaction) try backend.beginTransaction(io);
+    errdefer if (use_transaction) backend.rollbackTransaction(io) catch {};
+
     var complete = false;
     errdefer if (!complete) cleanupResult(backend, io, session_id, result_id) catch |err| {
         log.warn("incomplete result cleanup failed err={s}", .{@errorName(err)});
@@ -203,6 +211,7 @@ fn storeAtWithLimit(
         try executeStatements(backend, io, statements[batch_start..batch_end]);
         batch_start = batch_end;
     }
+    if (use_transaction) try backend.commitTransaction(io);
     complete = true;
 
     maintain(backend, io, created_at_ms) catch |err| {

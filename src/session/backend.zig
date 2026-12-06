@@ -4,6 +4,8 @@
 //! and remote database services (HTTP/REST via `db.Service`) for roaming users.
 
 const std = @import("std");
+
+const log = std.log.scoped(.session);
 const db = @import("../db.zig");
 const session_type = @import("types.zig");
 const database_backend = @import("../config/database_backend.zig");
@@ -14,6 +16,11 @@ const database_backend = @import("../config/database_backend.zig");
 /// selections. The remap switches below are compiler-exhaustive: a new leaf
 /// tag fails to compile here instead of silently falling through the
 /// config→store boundary.
+/// Hard cap on rows materialized by a local query. Remote backends are
+/// bounded by the response byte budget; the local path needs its own bound so
+/// a long-lived session cannot fully materialize an unbounded result (#774).
+pub const local_query_max_rows: usize = 100_000;
+
 pub const BackendKind = enum {
     local_sqlite,
     remote_service,
@@ -78,6 +85,9 @@ pub const SessionBackend = struct {
     /// starts as `null` until `migrateBackend` probes it and sets `.sqlite` or
     /// `.postgres`.
     dialect: ?Dialect = null,
+    /// Nesting depth of explicit local transactions. `storeAt` consults this so
+    /// it never opens a second BEGIN inside a caller-managed transaction.
+    transaction_depth: u32 = 0,
 
     pub fn openLocal(gpa: std.mem.Allocator, conn: db.Connection, host_id: []const u8, path: []const u8) !SessionBackend {
         const owned_path = try gpa.dupe(u8, path);
@@ -264,16 +274,13 @@ pub const SessionBackend = struct {
                 const num_cols: usize = @intCast(stmt.columnCount());
                 for (0..num_cols) |i| {
                     try columns_list.append(self.gpa, try aa.dupe(u8, stmt.columnName(@intCast(i))));
-                    try types_list.append(self.gpa, .text);
+                    // Infer from the first NON-NULL cell, mirroring Turso/D1;
+                    // a leading NULL must not report the column as `.null` (#774).
+                    try types_list.append(self.gpa, .null);
                 }
 
                 while (try stmt.step()) |row| {
-                    if (rows_list.items.len == 0) {
-                        for (0..num_cols) |i| {
-                            types_list.items[i] = row.columnType(@intCast(i));
-                        }
-                    }
-
+                    if (rows_list.items.len >= local_query_max_rows) return error.QueryTooManyRows;
                     var cells = try aa.alloc(Value, num_cols);
                     for (0..num_cols) |i| {
                         const col_i: i32 = @intCast(i);
@@ -284,8 +291,20 @@ pub const SessionBackend = struct {
                             .text => .{ .text = try aa.dupe(u8, row.text(col_i)) },
                             .blob => .{ .blob = try aa.dupe(u8, row.blob(col_i)) },
                         };
+                        if (types_list.items[i] == .null) {
+                            types_list.items[i] = switch (cells[i]) {
+                                .null => .null,
+                                .int => .int,
+                                .float => .float,
+                                .text => .text,
+                                .blob => .blob,
+                            };
+                        }
                     }
                     try rows_list.append(self.gpa, cells);
+                }
+                for (types_list.items) |*column_type| {
+                    if (column_type.* == .null) column_type.* = .text;
                 }
 
                 const columns_slice = try aa.alloc([]const u8, columns_list.items.len);
@@ -322,25 +341,37 @@ pub const SessionBackend = struct {
     pub fn beginTransaction(self: *SessionBackend, io: std.Io) !void {
         if (self.kind != .local_sqlite) return error.UnsupportedTransaction;
         try self.exec(io, "BEGIN", &.{});
+        self.transaction_depth += 1;
     }
 
     pub fn commitTransaction(self: *SessionBackend, io: std.Io) !void {
         if (self.kind != .local_sqlite) return error.UnsupportedTransaction;
         try self.exec(io, "COMMIT", &.{});
+        if (self.transaction_depth > 0) self.transaction_depth -= 1;
     }
 
     pub fn rollbackTransaction(self: *SessionBackend, io: std.Io) !void {
         if (self.kind != .local_sqlite) return error.UnsupportedTransaction;
         try self.exec(io, "ROLLBACK", &.{});
+        if (self.transaction_depth > 0) self.transaction_depth -= 1;
     }
 };
 
 /// Resolve a persistent host/machine identifier for roaming session grouping.
-pub fn resolveHostId(gpa: std.mem.Allocator, env_map: ?*const std.process.Environ.Map) ![]u8 {
+/// Prefer an explicit env override, then the OS machine id, then the hostname.
+/// A shared "default-host" silently merges unrelated machines, so it is the
+/// last resort and is logged (#774).
+pub fn resolveHostId(gpa: std.mem.Allocator, io: std.Io, env_map: ?*const std.process.Environ.Map) ![]u8 {
     if (env_map) |em| {
         if (em.get("ZAY_HOST_ID")) |h| {
             if (h.len > 0) return try gpa.dupe(u8, h);
         }
+    }
+    // Hostname first: existing roaming sessions are keyed by it, and the
+    // machine id is only a fallback for launches with no env (services, bare
+    // containers) where the old code collapsed every machine into
+    // "default-host" (#774).
+    if (env_map) |em| {
         if (em.get("COMPUTERNAME")) |c| {
             if (c.len > 0) return try gpa.dupe(u8, c);
         }
@@ -348,7 +379,31 @@ pub fn resolveHostId(gpa: std.mem.Allocator, env_map: ?*const std.process.Enviro
             if (h.len > 0) return try gpa.dupe(u8, h);
         }
     }
+    if (machineId(gpa, io)) |id| return id;
+    log.warn("session.host_id: no machine id or hostname; using shared 'default-host' (set ZAY_HOST_ID to disambiguate)", .{});
     return try gpa.dupe(u8, "default-host");
+}
+
+/// Read the OS machine id (`/etc/machine-id`, then `/var/lib/dbus/machine-id`).
+/// Returns null on platforms without one or on read failure. Caller owns the
+/// result.
+fn machineId(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
+    const candidates = [_][]const u8{ "/etc/machine-id", "/var/lib/dbus/machine-id" };
+    for (candidates) |path| {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256)) catch continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            gpa.free(raw);
+            continue;
+        }
+        const owned = std.fmt.allocPrint(gpa, "machine:{s}", .{trimmed}) catch {
+            gpa.free(raw);
+            return null;
+        };
+        gpa.free(raw);
+        return owned;
+    }
+    return null;
 }
 
 test "BackendKind correctly identifies turso_http" {

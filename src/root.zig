@@ -221,7 +221,7 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // Host identity: resolved ONCE at the process boundary and carried
     // through every runtime below (INV-HOST-ID) — never re-derived from a
     // null env_map deeper in the stack, which used to record "default-host".
-    const resolved_host: ?[]u8 = session.resolveHostId(runtime_gpa, init.environ_map) catch blk: {
+    const resolved_host: ?[]u8 = session.resolveHostId(runtime_gpa, init.io, init.environ_map) catch blk: {
         // Only allocation failure lands here; the sentinel merges this host
         // into the shared "default-host" bucket, so say so in the log.
         log.warn("session.host_id.resolve_failed; using default-host", .{});
