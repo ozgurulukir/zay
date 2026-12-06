@@ -157,7 +157,7 @@ jobs:
 
   # `scripts/verify_plugin_quality.ps1` and the Windows runtime smoke step were
   # written on a POSIX box and could only be reviewed statically (#792). Run the
-  # quality gate on a real Windows runner so a broken `rg` exit-code branch, a
+  # quality gate on a real Windows runner so a broken exit-code branch, a
   # missing `pwsh`, or a bad path separator fails here instead of in a release.
   windows-gates:
     name: windows quality gate
@@ -189,13 +189,6 @@ jobs:
         shell: bash
         run: zig build --fetch
 
-      # ripgrep ships on windows-latest, but assert it so a runner-image change
-      # surfaces as a clear error rather than a confusing exit-2 branch.
-      - name: Require ripgrep
-        shell: pwsh
-        run: |
-          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) { throw "rg is required by verify_plugin_quality.ps1" }
-
       # -SkipBuild: the suites already run in the `test` job above; this job
       # exists to prove the PowerShell gate itself executes correctly.
       - name: Plugin quality gate
@@ -220,7 +213,7 @@ jobs:
             Remove-Item -Force $probe
           }
 
-      # The rg exit-2 branch: an unreadable scan path must fail the gate, not
+      # The grep exit-2 branch: an unreadable scan path must fail the gate, not
       # silently pass as "no matches". Run a copy of the script so the tracked
       # file is never modified during the job.
       - name: Quality gate rejects an unreadable scan path
@@ -234,7 +227,7 @@ jobs:
             ./verify-plugin-quality-probe.ps1 -SkipBuild
             throw "gate passed with an unreadable scan path"
           } catch {
-            if ("$_" -notmatch "rg failed") { throw }
+            if ("$_" -notmatch "grep failed") { throw }
             Write-Host "gate correctly rejected an unreadable path"
           } finally {
             Remove-Item -Force ./verify-plugin-quality-probe.ps1
