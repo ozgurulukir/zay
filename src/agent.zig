@@ -936,6 +936,34 @@ test "interrupted tool calls get synthetic cancelled results" {
     try std.testing.expectEqual(@as(usize, 3), agent.messages().len);
 }
 
+test "parallel unresolved tool calls keep their original order (#775)" {
+    const gpa = std.testing.allocator;
+    var agent = Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+
+    // One assistant message carrying three parallel calls, none answered.
+    const calls = try gpa.alloc(ai.ContentBlock, 3);
+    const ids = [_][]const u8{ "call_a", "call_b", "call_c" };
+    const names = [_][]const u8{ "read", "bash", "search" };
+    for (ids, names, 0..) |id, name, i| {
+        calls[i] = .{ .tool_call = .{
+            .call_id = .{ .value = try gpa.dupe(u8, id) },
+            .name = try gpa.dupe(u8, name),
+            .arguments = try gpa.dupe(u8, "{}"),
+        } };
+    }
+    try agent.context_manager.appendUnpersisted(.{ .assistant = .{ .content = calls } });
+
+    try agent.reconcileInterruptedToolCalls();
+
+    const items = agent.messages();
+    try std.testing.expectEqual(@as(usize, 4), items.len);
+    for (ids, 1..) |id, i| {
+        try std.testing.expect(items[i] == .tool);
+        try std.testing.expectEqualStrings(id, items[i].tool.call_id.slice());
+    }
+}
+
 test "addUser auto-reconciles dangling assistant tool calls before appending" {
     const gpa = std.testing.allocator;
     var agent = Agent.init(gpa, std.testing.io, ".", .none);

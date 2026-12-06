@@ -417,7 +417,14 @@ pub fn reconcileUnresolvedToolCalls(self: *Agent, result_text: []const u8, displ
         switch (history[index]) {
             .tool => |t| try resolved.put(t.call_id.slice(), {}),
             .assistant => |a| {
-                for (a.content) |block| {
+                // Walk THIS message's blocks backwards too, so `missing` is
+                // strictly newest-first across both message and block order.
+                // A single assistant message can carry N parallel calls; a
+                // forward walk here would reverse them at the final flip.
+                var block_index: usize = a.content.len;
+                while (block_index > 0) {
+                    block_index -= 1;
+                    const block = a.content[block_index];
                     if (block != .tool_call) continue;
                     if (resolved.contains(block.tool_call.call_id.slice())) continue;
                     try missing.append(self.gpa, try self.gpa.dupe(u8, block.tool_call.call_id.slice()));
