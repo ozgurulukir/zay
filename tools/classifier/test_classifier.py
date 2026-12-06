@@ -81,3 +81,11 @@ def test_validate_bind_security_rejects_public_bind_without_optin():
         validate_bind_security("192.0.2.10", allow_unauthenticated=False)
     # Explicit opt-in is the escape hatch for container networking.
     validate_bind_security("0.0.0.0", allow_unauthenticated=True)
+
+
+def test_accesslog_entrypoint_enforces_bind_guard(monkeypatch):
+    from tools.classifier import serve_accesslog
+
+    monkeypatch.setattr(sys, "argv", ["serve_accesslog.py", "--host", "0.0.0.0"])
+    with pytest.raises(ValueError):
+        serve_accesslog.main()

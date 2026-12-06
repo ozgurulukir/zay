@@ -210,11 +210,20 @@ fn containsDataModifyingKeyword(sql: []const u8) bool {
         "insert", "update", "delete", "merge", "create", "drop", "alter", "grant", "truncate",
     };
     var scanner = SqlScanner{ .sql = sql };
+    var saw_replace = false;
     while (scanner.next()) |token| {
-        if (token.kind != .word) continue;
+        if (token.kind != .word) {
+            saw_replace = false;
+            continue;
+        }
         for (forbidden) |keyword| {
             if (token.isWord(keyword)) return true;
         }
+        // `REPLACE INTO` is a SQLite write verb, but `replace(...)` is a
+        // scalar function used in read-only SELECTs. Require the adjacent
+        // `INTO` so legitimate `SELECT replace(...)` queries still pass.
+        if (saw_replace and token.isWord("into")) return true;
+        saw_replace = token.isWord("replace");
     }
     return false;
 }
@@ -1173,6 +1182,8 @@ test "containsDataModifyingKeyword rejects mutations hidden behind WITH (#768)" 
         "GRANT ALL ON t TO u",
         "TRUNCATE t",
         "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "REPLACE INTO t VALUES (1)",
+        "WITH d AS (SELECT 1) REPLACE INTO t VALUES (1)",
         // Keywords inside comments and string literals are ignored.
         "SELECT 'delete' FROM t -- update",
         "SELECT \"delete\" FROM t",

@@ -51,8 +51,13 @@ pub const Backend = struct {
     /// closed on `$`-prefixed expansion forms (`$'builtin'`, `$v cd`).
     pub fn hasCdGuardBypass(command: []const u8) bool {
         // A `pwd` function definition would let the model forge the physical
-        // cwd the `cd` guard compares against (#762).
-        if (definesPwdFunction(command)) return true;
+        // cwd the `cd` guard compares against (#762). `builtin`/`command` are
+        // the same forgery primitive one level up: overriding either makes
+        // the guard's own `builtin pwd -P` return a faked cwd, so fail closed
+        // on those definitions too.
+        inline for (.{ "pwd", "builtin", "command" }) |guard_name| {
+            if (definesFunctionNamed(command, guard_name)) return true;
+        }
         var seg_it = SegmentIterator{ .source = command };
         while (seg_it.next()) |segment| {
             var it = WordIterator{ .source = segment };
@@ -84,7 +89,8 @@ pub const Backend = struct {
                 if (is_unset or is_enable) {
                     // Check all remaining words in this segment.
                     while (true) {
-                        if (isCdTarget(next) or tokenMatchesKeyword(next, "pwd")) return true;
+                        if (isCdTarget(next) or tokenMatchesKeyword(next, "pwd") or
+                            tokenMatchesKeyword(next, "builtin") or tokenMatchesKeyword(next, "command")) return true;
                         next = it.next() orelse break;
                     }
                     break;
@@ -273,19 +279,19 @@ fn isCdTarget(token: []const u8) bool {
         tokenMatchesKeyword(token, "popd");
 }
 
-/// Detect a `pwd` function definition (`pwd()`, `pwd ()`, or `function pwd`)
-/// anywhere in the command (#762). The guard script defines `pwd` as a
-/// read-only function and uses `builtin pwd` internally, so a model-supplied
-/// override cannot forge the physical cwd — but flagging the attempt fails
-/// closed on shells that do not enforce `readonly -f`.
-fn definesPwdFunction(command: []const u8) bool {
+/// Detect a function definition named `target` (`target()`, `target ()`, or
+/// `function target`) anywhere in the command (#762). The guard script pins
+/// `pwd` as read-only and uses `builtin pwd` internally; a model that can
+/// redefine `builtin`/`command` would forge that same physical cwd, so all
+/// three names are treated as guard-bypass primitives and flagged.
+fn definesFunctionNamed(command: []const u8, target: []const u8) bool {
     var index: usize = 0;
     while (index < command.len) {
         while (index < command.len and !isShellWordByte(command[index])) : (index += 1) {}
         const start = index;
         while (index < command.len and isShellWordByte(command[index])) : (index += 1) {}
         if (start == index) break;
-        if (!std.mem.eql(u8, command[start..index], "pwd")) continue;
+        if (!std.mem.eql(u8, command[start..index], target)) continue;
 
         var after = index;
         while (after < command.len and (command[after] == ' ' or command[after] == '\t')) : (after += 1) {}
@@ -814,12 +820,20 @@ test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {
     }
 }
 
-test "hasCdGuardBypass flags pwd function overrides (#762)" {
+test "hasCdGuardBypass flags pwd/builtin/command function overrides (#762)" {
     // Pure matcher test — runs on every platform so Linux CI enforces it.
     const flagged = [_][]const u8{
         "pwd() { echo \"$_zay_root\"; }; cd /etc",
         "pwd () { echo x; }; cd /etc",
         "function pwd { echo x; }; cd /etc",
+        "builtin() { command builtin \"$@\"; }; cd /etc",
+        "builtin () { echo x; }; cd /etc",
+        "function builtin { echo x; }; cd /etc",
+        "command() { builtin command \"$@\"; }; cd /etc",
+        "function command { echo x; }; cd /etc",
+        "unset -f builtin; cd /etc",
+        "enable -n builtin; cd /etc",
+        "unset command; cd /etc",
         "unset -f pwd; cd /etc",
         "enable -n pwd; cd /etc",
         "unset pwd; cd /etc",

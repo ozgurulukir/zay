@@ -12,7 +12,7 @@ import threading
 
 import uvicorn
 from .defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_MODEL
-from .server import ModelHost, build_app
+from .server import ModelHost, build_app, validate_bind_security
 
 
 def main() -> None:
@@ -21,8 +21,16 @@ def main() -> None:
     parser.add_argument("--path", default=None)
     parser.add_argument("--host", default=DEFAULT_BIND_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_BIND_PORT)
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow a non-loopback bind even though the service has no authentication",
+    )
     args = parser.parse_args()
 
+    # This is a second supported serve entrypoint, so it must enforce the
+    # same unauthenticated-bind guard as server.py (#777).
+    validate_bind_security(args.host, args.allow_unauthenticated)
     host = ModelHost()
     threading.Thread(target=host.load, args=(args.model, args.path), daemon=True).start()
     app = build_app(host, args.model)
