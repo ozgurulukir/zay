@@ -435,7 +435,7 @@ pub const SessionManager = struct {
         custom_path: ?[]const u8,
         env_map: ?*const std.process.Environ.Map,
     ) Error!SessionManager {
-        const host_id = backend_mod.resolveHostId(gpa, env_map) catch null;
+        const host_id = backend_mod.resolveHostId(gpa, io, env_map) catch null;
         defer if (host_id) |h| gpa.free(h);
         const host_slice = host_id orelse "default-host";
 
