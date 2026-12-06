@@ -683,3 +683,116 @@ test "runDiffRefresh outside a git repository reports an empty ready diff" {
     };
     try std.testing.expectEqualStrings("", raw);
 }
+
+/// Stand-in for `runDiffRefresh` that returns a canned payload instead of
+/// shelling out to git. Only the fetch is replaced: the Job protocol, the
+/// `was_cold_load` capture, the `viewer_waiting` gate, and the
+/// `populateDiffFromCache` call still run exactly as in production.
+const FakeDiffJob = struct {
+    gpa: std.mem.Allocator,
+    payload: []const u8,
+
+    fn run(self: FakeDiffJob, _: *const std.atomic.Value(bool)) DiffRefreshOutcome {
+        return .{ .ready = self.gpa.dupe(u8, self.payload) catch return .failed };
+    }
+};
+
+/// Arm a cold load on `app.metrics.diff` and block the UI thread until the
+/// worker marks it done, so the test starts from the exact post-fetch state
+/// `drainDiffRefresh` consumes.
+fn awaitColdDiffLoad(app: *App, payload: []const u8) !void {
+    app.metrics.diff = .{ .loading = .{ .job = .{} } };
+    const ctx: FakeDiffJob = .{ .gpa = app.gpa, .payload = payload };
+    try app.metrics.diff.loading.job.spawnCancelable(app.io, ctx, FakeDiffJob.run);
+
+    var spins: usize = 0;
+    while (!app.metrics.diff.loading.job.isDone()) {
+        spins += 1;
+        if (spins > 5_000) return error.TestTimeout;
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+const cold_load_diff =
+    \\diff --git a/cold.zig b/cold.zig
+    \\--- a/cold.zig
+    \\+++ b/cold.zig
+    \\@@ -1,1 +1,2 @@
+    \\ const a = 1;
+    \\+const b = 2;
+;
+
+test "a cold diff load drains into the open viewer and populates app.diff" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // The cold `/diff` entry state: viewer mode, no parsed rows, fetch armed.
+    enterDiffMode(&app);
+    app.diff.deinit(gpa);
+    app.diff = .{};
+    try awaitColdDiffLoad(&app, cold_load_diff);
+    try std.testing.expect(app.metrics.diff == .loading);
+
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    // The fetch installed its cache and the viewer was populated from it:
+    // rows exist and the mode stayed on the viewer (#763 regression).
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expect(!app.diff.isEmpty());
+    try std.testing.expectEqualStrings(cold_load_diff, app.diff.raw);
+    try std.testing.expectEqualStrings("cold.zig", app.diff.files.items[0].path);
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    // The same fetch feeds the status-bar counts.
+    try std.testing.expectEqual(@as(u32, 1), app.metrics.diff_counts.additions);
+    try std.testing.expectEqual(@as(u32, 0), app.metrics.diff_counts.deletions);
+}
+
+test "a cold diff load with an empty cache exits the viewer with the notice" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    enterDiffMode(&app);
+    app.diff.deinit(gpa);
+    app.diff = .{};
+    try awaitColdDiffLoad(&app, "");
+
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    // Nothing to review: the viewer backs out to `.normal` (rather than
+    // stranding an empty full-screen view) and says so in the transcript.
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expect(app.diff.isEmpty());
+    try std.testing.expect(app.isNormalMode());
+    try std.testing.expect(app.thread.transcript.containsText("No changes to review."));
+}
+
+test "a cold diff load does not populate a viewer that is not open" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // A refresh can finish while the user is elsewhere (`/diff` then Esc).
+    // The cache must install, but no rows may appear behind the user's back.
+    try std.testing.expect(app.getMode() == .normal);
+    try awaitColdDiffLoad(&app, cold_load_diff);
+
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expect(app.diff.isEmpty());
+    try std.testing.expect(app.isNormalMode());
+}
