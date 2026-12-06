@@ -1207,3 +1207,66 @@ test "sendRequestStdio times out in bounded time when server drips notifications
     const elapsed_ms = @divTrunc(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 5_000);
 }
+
+// ---------------------------------------------------------------------------
+// Response-id matching (#769): only the response whose id equals ours is a
+// response. A string id, a missing id, or a different integer id is other
+// traffic and must be skipped, never returned to the caller.
+// ---------------------------------------------------------------------------
+
+/// Spawn `/bin/sh -c <script>`, hand it a request, and return the line
+/// `sendRequestStdio` matched. The scripts below emit decoys that are NOT our
+/// response (id 1 is the first id after init) ahead of the real one, so the
+/// returned body proves the decoys were skipped. POSIX-only: `/bin/sh` and the
+/// pipe semantics this leans on are not the Windows transport.
+fn sendRequestToScript(gpa: std.mem.Allocator, io: std.Io, script: []const u8) ![]u8 {
+    var client = try McpClient.init(gpa, "decoy", "/bin/sh", &.{ "-c", script }, null);
+    defer client.deinit(io);
+    try client.startStdio(io);
+    defer client.stop(io);
+    return sendRequestStdio(&client, io, "tools/list", null);
+}
+
+test "sendRequestStdio skips a response whose id is a string (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"decoy\":\"string-id\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}
+
+test "sendRequestStdio skips a response with no id (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // No `method` and no `id`, but a `result` — looks like a response yet
+    // belongs to nothing. It must be dropped, not matched by order.
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"result\":{\"decoy\":\"no-id\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}
+
+test "sendRequestStdio skips a mismatched integer id (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":424242,\"result\":{\"decoy\":\"wrong-int\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}

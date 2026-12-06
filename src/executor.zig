@@ -1369,7 +1369,7 @@ fn addPluginModeTool(gpa: std.mem.Allocator, registry: *tools.ToolRegistry) !voi
 /// which lives on this frame's stack): `McpTool.deinit` frees each property's
 /// `name`/`description` and reads the array back when the manager is torn
 /// down, long after this helper has returned.
-fn addTestMcpSearchTool(gpa: std.mem.Allocator, manager: *mcp_mod.McpManager) !void {
+fn addTestMcpSearchTool(gpa: std.mem.Allocator, io: std.Io, manager: *mcp_mod.McpManager) !void {
     const props = try gpa.alloc(tools.Schema.Property, 1);
     errdefer gpa.free(props);
     props[0] = .{
@@ -1386,7 +1386,7 @@ fn addTestMcpSearchTool(gpa: std.mem.Allocator, manager: *mcp_mod.McpManager) !v
         },
     };
     try client.addTool("search", "Search the index", .{ .properties = props }, null);
-    try manager.addClient(client);
+    try manager.addClient(io, client);
 }
 
 fn makeCall(gpa: std.mem.Allocator, id: []const u8, name: []const u8, args: []const u8) !ai.ToolCall {
@@ -1848,7 +1848,7 @@ test "executor rejects MCP tool call with missing required field" {
     const gpa = std.testing.allocator;
     var manager = mcp_mod.McpManager.init(gpa);
     defer manager.deinit(std.testing.io);
-    try addTestMcpSearchTool(gpa, &manager);
+    try addTestMcpSearchTool(gpa, std.testing.io, &manager);
 
     // MCP tools dispatch through the registry now — sync the records first.
     var reg = try tools.ToolRegistry.init(gpa, tools.builtinRegistry());
@@ -1880,7 +1880,7 @@ test "valid MCP tool call reaches the registry bridge, not unknown-tool" {
     const gpa = std.testing.allocator;
     var manager = mcp_mod.McpManager.init(gpa);
     defer manager.deinit(std.testing.io);
-    try addTestMcpSearchTool(gpa, &manager);
+    try addTestMcpSearchTool(gpa, std.testing.io, &manager);
 
     var reg = try tools.ToolRegistry.init(gpa, tools.builtinRegistry());
     defer reg.deinit(gpa);
@@ -1991,7 +1991,7 @@ test "executor rejects MCP tool call with wrong type" {
     const gpa = std.testing.allocator;
     var manager = mcp_mod.McpManager.init(gpa);
     defer manager.deinit(std.testing.io);
-    try addTestMcpSearchTool(gpa, &manager);
+    try addTestMcpSearchTool(gpa, std.testing.io, &manager);
 
     // MCP tools dispatch through the registry now — sync the records first.
     var reg = try tools.ToolRegistry.init(gpa, tools.builtinRegistry());
@@ -2017,7 +2017,7 @@ test "executor rejects MCP tool call with invalid JSON" {
     const gpa = std.testing.allocator;
     var manager = mcp_mod.McpManager.init(gpa);
     defer manager.deinit(std.testing.io);
-    try addTestMcpSearchTool(gpa, &manager);
+    try addTestMcpSearchTool(gpa, std.testing.io, &manager);
 
     // MCP tools dispatch through the registry now — sync the records first.
     var reg = try tools.ToolRegistry.init(gpa, tools.builtinRegistry());

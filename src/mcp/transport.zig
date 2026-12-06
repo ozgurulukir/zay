@@ -167,26 +167,76 @@ pub fn classifySseLine(line: []const u8) SseLine {
 
 const sse_event_type_max: usize = 4096;
 
+/// One request-scoped deadline: the monotonic start, the `Io` whose clock
+/// defines "now", and the total budget. Bundled so the
+/// "`start` set but `io` absent" state is unrepresentable — the pre-#791
+/// `deadline_start`/`deadline_io` pair allowed it and reached
+/// `deadline_io.?` (a panic on a reachable failure).
+pub const Deadline = struct {
+    start: std.Io.Timestamp,
+    io: std.Io,
+    timeout_ns: i96,
+
+    /// True once the budget is spent.
+    pub fn expired(self: Deadline) bool {
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        return self.start.durationTo(now).nanoseconds >= self.timeout_ns;
+    }
+};
+
 /// Read one `\n`-terminated SSE line (delimiter stripped), bounded by `max_bytes`.
 /// Returns null at end of stream when no trailing bytes remain.
-fn readSseLine(gpa: std.mem.Allocator, reader: *std.Io.Reader, max_bytes: usize) !?[]u8 {
+///
+/// When `deadline` is present the whole line read is billed against it: the
+/// loop consumes buffered bytes first, otherwise pulls one bounded OS chunk,
+/// and re-checks the budget between chunks (#769, #791). A server that
+/// trickles bytes on a single unterminated line can no longer hold the
+/// request open past the deadline.
+///
+/// The strict bound is `deadline + one socket recv slot`: the underlying
+/// reader is a raw POSIX socket with `SO_RCVTIMEO = read_timeout_ms`
+/// (`applyHttpTimeout`), so a single blocked recv cannot exceed one timeout
+/// period, but it also cannot be interrupted mid-recv. That is a real bound,
+/// unlike the pre-#791 unbounded `streamDelimiterLimit`.
+fn readSseLine(
+    gpa: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    max_bytes: usize,
+    deadline: ?Deadline,
+) !?[]u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
     errdefer line.deinit();
-    _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => return error.McpStreamTooLarge,
-        error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    const delimiter = reader.take(1) catch |err| switch (err) {
-        error.EndOfStream => {
-            if (line.written().len == 0) return null;
+    while (true) {
+        if (deadline) |d| if (d.expired()) return error.Timeout;
+
+        // A chunk already buffered by the last recv — drain up to the newline.
+        const buffered_bytes = reader.buffered();
+        if (std.mem.indexOfScalar(u8, buffered_bytes, '\n')) |newline_index| {
+            if (line.written().len + newline_index > max_bytes) return error.McpStreamTooLarge;
+            line.writer.writeAll(buffered_bytes[0..newline_index]) catch return error.OutOfMemory;
+            reader.toss(newline_index + 1);
             return try line.toOwnedSlice();
-        },
-        else => |e| return e,
-    };
-    std.debug.assert(delimiter.len == 1);
-    std.debug.assert(delimiter[0] == '\n');
-    return try line.toOwnedSlice();
+        }
+        // No newline buffered: keep the bytes as part of this line and pull
+        // more. The line cap applies across chunks.
+        if (line.written().len + buffered_bytes.len > max_bytes) return error.McpStreamTooLarge;
+        if (buffered_bytes.len > 0) {
+            line.writer.writeAll(buffered_bytes) catch return error.OutOfMemory;
+            reader.tossBuffered();
+        }
+
+        // Pull exactly one underlying chunk so the deadline is re-checked per
+        // recv rather than once per line.
+        reader.fillMore() catch |err| switch (err) {
+            // The stream ended with the delimiter missing: a final partial
+            // line is still a line (the reader sizes the frame itself).
+            error.EndOfStream => {
+                if (line.written().len == 0) return null;
+                return try line.toOwnedSlice();
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
+    }
 }
 
 /// Extract the JSON-RPC response `id` from a payload, or null when the
@@ -255,8 +305,6 @@ pub fn readSseResponse(
         sse_notification_max,
         sse_notification_bytes_max,
         null,
-        null,
-        0,
     );
 }
 
@@ -279,9 +327,11 @@ pub fn readSseResponseWithTimeout(
         notifications,
         sse_notification_max,
         sse_notification_bytes_max,
-        std.Io.Timestamp.now(io, .awake),
-        io,
-        @as(i96, timeout_ms) * std.time.ns_per_ms,
+        .{
+            .start = std.Io.Timestamp.now(io, .awake),
+            .io = io,
+            .timeout_ns = @as(i96, timeout_ms) * std.time.ns_per_ms,
+        },
     );
 }
 
@@ -295,9 +345,7 @@ fn readSseResponseBounded(
     notifications: *std.ArrayList(Notification),
     notification_count_max: u32,
     notification_bytes_max: usize,
-    deadline_start: ?std.Io.Timestamp,
-    deadline_io: ?std.Io,
-    timeout_ns: i96,
+    deadline: ?Deadline,
 ) ![]u8 {
     var event_type: std.ArrayList(u8) = .empty;
     defer event_type.deinit(gpa);
@@ -308,11 +356,8 @@ fn readSseResponseBounded(
     var notifications_seen: u32 = 0;
     var notification_bytes_total: usize = 0;
     while (events_seen < sse_event_max) {
-        if (deadline_start) |start| {
-            const now = std.Io.Timestamp.now(deadline_io.?, .awake);
-            if (start.durationTo(now).nanoseconds >= timeout_ns) return error.Timeout;
-        }
-        const line = (try readSseLine(gpa, reader, sse_data_bytes_max)) orelse return error.McpStreamEndedEarly;
+        if (deadline) |d| if (d.expired()) return error.Timeout;
+        const line = (try readSseLine(gpa, reader, sse_data_bytes_max, deadline)) orelse return error.McpStreamEndedEarly;
         defer gpa.free(line);
         switch (classifySseLine(line)) {
             .event => |e| {
@@ -662,7 +707,59 @@ test "readSseLine aborts with McpStreamTooLarge on oversized line (#412)" {
     const gpa = std.testing.allocator;
     const payload = "data: " ++ ("x" ** 64);
     var reader: std.Io.Reader = .fixed(payload);
-    try std.testing.expectError(error.McpStreamTooLarge, readSseLine(gpa, &reader, 32));
+    try std.testing.expectError(error.McpStreamTooLarge, readSseLine(gpa, &reader, 32, null));
+}
+
+test "readSseLine errors instead of looping on an endless newline-free line (#791)" {
+    const gpa = std.testing.allocator;
+    // A reader that always yields fresh bytes and NEVER a newline: the
+    // deadline-aware loop must stop at `max_bytes` instead of spinning
+    // forever stacking chunks into `line`.
+    var reader: std.Io.Reader = .fixed("x" ** 4096);
+    try std.testing.expectError(error.McpStreamTooLarge, readSseLine(gpa, &reader, 64, null));
+}
+
+/// Endless SSE comment stream: emits `: keep-alive\n\n` forever and never a
+/// `data:` line, so a response matcher can never complete. Used to prove the
+/// request deadline (not the per-line check) ends keep-alive traffic.
+const KeepAliveReader = struct {
+    const chunk = ": keep-alive\n\n";
+    interface: std.Io.Reader,
+
+    fn init(self: *KeepAliveReader, buffer: []u8) void {
+        self.interface = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        _ = r;
+        const want = @min(limit.toInt() orelse chunk.len, chunk.len);
+        w.writeAll(chunk[0..want]) catch return error.WriteFailed;
+        return want;
+    }
+};
+
+test "readSseResponseWithTimeout expires under endless keep-alive traffic (#791)" {
+    const gpa = std.testing.allocator;
+    // Pre-#791 the deadline was checked once per completed SSE line; endless
+    // keep-alive lines each complete, so the request ran to `sse_event_max`.
+    // The request-scoped deadline must fire on a short budget instead.
+    var keep_alive: KeepAliveReader = undefined;
+    var buffer: [64]u8 = undefined;
+    keep_alive.init(&buffer);
+    var notifications: std.ArrayList(Notification) = .empty;
+    defer {
+        for (notifications.items) |*n| n.deinit(gpa);
+        notifications.deinit(gpa);
+    }
+    try std.testing.expectError(
+        error.Timeout,
+        readSseResponseWithTimeout(gpa, &keep_alive.interface, 1, &notifications, std.testing.io, 20),
+    );
 }
 
 test "readSseResponse aborts with McpStreamTooLarge on oversized event type (#412)" {
@@ -755,7 +852,7 @@ test "readSseResponse aborts when notification bytes flood past the aggregate by
         for (notifications.items) |*n| n.deinit(gpa);
         notifications.deinit(gpa);
     }
-    try std.testing.expectError(error.McpStreamTooLarge, readSseResponseBounded(gpa, &reader, 1, &notifications, sse_notification_max, bytes_max, null, null, 0));
+    try std.testing.expectError(error.McpStreamTooLarge, readSseResponseBounded(gpa, &reader, 1, &notifications, sse_notification_max, bytes_max, null));
 }
 
 test "formatRequest and formatNotification reject raw newlines in params_json (#631)" {

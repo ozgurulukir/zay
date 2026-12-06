@@ -76,21 +76,40 @@ pub const McpManager = struct {
         self.* = undefined;
     }
 
-    /// Append a client to the list, taking ownership. Heap slot per the
-    /// `clients` field doc (#385).
-    pub fn addClient(self: *McpManager, client: client_mod.McpClient) !void {
-        const slot = try self.gpa.create(client_mod.McpClient);
+    /// Append a client to the list, taking ownership on EVERY path (#385,
+    /// #769). Heap slot per the `clients` field doc.
+    ///
+    /// The client is consumed whether or not the call succeeds: an OOM in the
+    /// slot allocation or in `clients.append` deinits the client's owned
+    /// fields (name, argv, discovery cache, any live transport) itself. The
+    /// pre-#769 code destroyed only the slot, leaking everything the client
+    /// owned. Callers therefore must NOT `errdefer client.deinit(io)` across
+    /// this call — that would double-free.
+    pub fn addClient(self: *McpManager, io: std.Io, client: client_mod.McpClient) !void {
+        const slot = self.gpa.create(client_mod.McpClient) catch |err| {
+            var owned = client;
+            owned.deinit(io);
+            return err;
+        };
         errdefer self.gpa.destroy(slot);
         slot.* = client;
+        // Declared after the slot owns the client so it runs before the
+        // destroy above on an append failure (errdefers run LIFO).
+        errdefer slot.deinit(io);
         slot.generation = self.next_client_generation;
         self.next_client_generation += 1;
         try self.clients.append(self.gpa, slot);
     }
 
     fn addClientLocked(self: *McpManager, io: std.Io, client: client_mod.McpClient) !void {
-        const slot = try self.gpa.create(client_mod.McpClient);
+        const slot = self.gpa.create(client_mod.McpClient) catch |err| {
+            var owned = client;
+            owned.deinit(io);
+            return err;
+        };
         errdefer self.gpa.destroy(slot);
         slot.* = client;
+        errdefer slot.deinit(io);
         slot.generation = self.next_client_generation;
         self.next_client_generation += 1;
         self.clients_mutex.lockUncancelable(io);
@@ -250,12 +269,18 @@ pub const McpManager = struct {
                     args,
                     url,
                 );
-                errdefer c.deinit(io);
+                // addClientLocked consumes the client on every path — it deinits
+                // the fields itself when the slot or the append (OOM) fails
+                // (#769). Disarm the caller errdefer BEFORE the call so a
+                // failure does not double-free.
+                var client_transferred = false;
+                errdefer if (!client_transferred) c.deinit(io);
                 if (server_cfg.request_timeout_ms) |ms| c.read_timeout_ms = @max(ms, 1);
                 if (c.transport == .sse) {
                     c.transport.sse.headers = try config_mod.cloneHeaders(self.gpa, expanded.transport.sse.headers);
                 }
                 if (server_cfg.enabled) c.markConnecting(io);
+                client_transferred = true;
                 try self.addClientLocked(io, c);
             }
         }
@@ -1115,6 +1140,39 @@ test "McpManager syncFromConfig surfaces injected allocation failure cleanly" {
     }
     try std.testing.expect(hit_failure);
     try std.testing.expect(hit_client);
+}
+
+test "McpManager addClient frees the client's owned fields when the list append OOMs (#769)" {
+    // Pre-#769 addClient's only errdefer was `gpa.destroy(slot)`, so a failed
+    // `clients.append` dropped the client's name/argv/discovery allocations on
+    // the floor. The slot and the client share one allocator, so a fixed
+    // fail_index leaves no room to tell "freed" from "freed": sweep instead,
+    // and count the runs where addClient failed with OutOfMemory and the
+    // manager stayed empty. Any leak trips the backing testing allocator.
+    const underlying = std.testing.allocator;
+    const io = std.testing.io;
+    var hit_append_failure = false;
+    var fail_index: usize = 0;
+    while (fail_index <= 8) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(underlying, .{ .fail_index = fail_index });
+        var manager = McpManager.init(failing.allocator());
+        defer manager.deinit(io);
+
+        // The client owns heap name/argv; it is built with the failing
+        // allocator so a mid-init failure aborts this iteration cleanly.
+        const client = client_mod.McpClient.init(failing.allocator(), "alloc-probe", "probe", &.{"arg"}, null) catch continue;
+
+        if (manager.addClient(io, client)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), manager.clients.items.len);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), manager.clients.items.len);
+            // The client was consumed — addClient deinit'd it on the failure
+            // path. A double free here would panic the backing allocator.
+            hit_append_failure = true;
+        }
+    }
+    try std.testing.expect(hit_append_failure);
 }
 
 test "McpManager does not reconnect already connected clients" {
@@ -2035,7 +2093,7 @@ test "McpManager acquireConnectedClient pins client against retireClient until r
     var client = try client_mod.initMockClient(gpa, "srv", "default");
     try client.startStdio(io);
     try client.initialize(io);
-    try manager.addClient(client);
+    try manager.addClient(io, client);
 
     const acquired = manager.acquireConnectedClient(io, "srv").?;
     try std.testing.expectEqual(@as(u32, 1), acquired.in_flight_requests.load(.acquire));
@@ -2060,7 +2118,7 @@ test "McpManager releaseClient closes pipes parked by stop while the pin was hel
     var client = try client_mod.initMockClient(gpa, "pin-park", "default");
     try client.startStdio(io);
     try client.initialize(io);
-    try manager.addClient(client);
+    try manager.addClient(io, client);
 
     // Pin the client, then stop: stop sees the pin (in_flight > 0) and
     // parks the pipes instead of closing them.
@@ -2118,7 +2176,7 @@ test "McpManager syncFromConfigEx clears stale tools after worker-thread failure
     try client.initialize(io);
     try client.listTools(io);
     try std.testing.expect(client.discovery.tools.items.len > 0);
-    try manager.addClient(client);
+    try manager.addClient(io, client);
 
     // Simulate worker-thread crash recovery: transitions to `.failed` without
     // touching `discovery.tools` (main-thread-owned).
