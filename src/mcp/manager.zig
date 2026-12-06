@@ -812,12 +812,12 @@ pub const McpManager = struct {
                 job.fresh = .empty;
             },
             .failed => {
-                // The log trail the old synchronous path kept (#385 review) —
-                // the lifecycle failure itself is UI-visible, the warn is for
-                // the log archaeologist.
+                // One timeout/malformed page must not kill a healthy server:
+                // keep the previous discovery cache and let the next real tool
+                // call surface a hard transport failure (#769). The warn is
+                // for the log archaeologist.
                 const err = job.err orelse error.McpInvalidToolsResponse;
-                log.warn("MCP '{s}': list_changed re-discovery failed err={s}", .{ target.name, @errorName(err) });
-                target.setError(io, "list_changed re-discovery failed: {s}", .{@errorName(err)});
+                log.warn("MCP '{s}': list_changed re-discovery failed err={s}; keeping previous tool cache", .{ target.name, @errorName(err) });
             },
         }
     }
@@ -1715,7 +1715,7 @@ test "launchToolRefresh initializes every RefreshJob field" {
     try std.testing.expect(!job.done.load(.acquire));
 }
 
-test "McpManager tool refresh failure marks the client failed at drain and recovers" {
+test "McpManager keeps the previous tool cache when a refresh fails" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var manager = McpManager.init(gpa);
@@ -1735,31 +1735,17 @@ test "McpManager tool refresh failure marks the client failed at drain and recov
 
     // Kill the child process directly (the client's own lifecycle stays
     // `.connected`) while the refresh worker is inside its request: the
-    // worker fails loudly, and the DRAIN (main thread) — never the worker —
-    // routes the failure through setError, failing the lifecycle. (Calling
-    // `stop` here would disable the client, and the drain would discard the
-    // outcome instead of exercising the failure arm.)
+    // worker fails, and the drain must keep the previous discovery cache
+    // rather than fail a healthy-looking server on one transient error (#769).
     client.discovery.storeRefreshPending();
     manager.launchToolRefresh(io, "die-refresh");
     try io.sleep(.fromMilliseconds(50), .awake);
     client.lifecycle.stdio.process.kill(io);
 
     try drainUntilRefreshed(&manager, io);
-    try std.testing.expectEqual(client_mod.ServerStatus.failed, client.status());
-    switch (client.lifecycle) {
-        .failed => |f| try std.testing.expect(std.mem.indexOf(u8, f.reason, "list_changed re-discovery failed") != null),
-        else => return error.UnexpectedLifecycle,
-    }
-
-    // The #384 recovery contract extends to the async path: still enabled
-    // in config, the reconcile relaunches a connect for the failed server.
-    manager.syncFromConfigEx(io, &cfg);
-    try std.testing.expect(manager.hasPendingConnects());
-    try drainUntilConnected(&manager, io);
-    try std.testing.expectEqual(client_mod.ServerStatus.connected, manager.clients.items[0].status());
-    try std.testing.expectEqual(@as(usize, 1), manager.clients.items[0].discovery.tools.items.len);
+    try std.testing.expectEqual(client_mod.ServerStatus.connected, client.status());
+    try std.testing.expectEqual(@as(usize, 1), client.discovery.tools.items.len);
 }
-
 test "McpManager discards a refresh outcome when the client is disconnected mid-flight" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

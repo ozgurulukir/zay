@@ -259,9 +259,10 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
             client.gpa.free(line);
             continue;
         }
-        if (id_val != null and id_val.? == .integer and id_val.?.integer != id) {
-            // A response for another request — e.g. a late answer to one
-            // that already timed out — is never ours; keep reading.
+        // Only a response whose id matches ours may be returned. A string id,
+        // a missing id, or a different integer id all belong to other traffic
+        // (e.g. a late answer) and must never masquerade as this response (#769).
+        if (id_val == null or id_val.? != .integer or id_val.?.integer != id) {
             client.gpa.free(line);
             continue;
         }
@@ -505,7 +506,7 @@ fn sendRequestHttpUnbounded(client: *McpClient, io: std.Io, method: []const u8, 
             for (notifications.items) |*n| n.deinit(client.gpa);
             notifications.deinit(client.gpa);
         }
-        const response_body = try transport.readSseResponse(client.gpa, reader, id, &notifications);
+        const response_body = try transport.readSseResponseWithTimeout(client.gpa, reader, id, &notifications, io, client.read_timeout_ms);
         // Route accumulated server notifications — they may mark the
         // discovery cache stale, which the App polls on the next tick.
         for (notifications.items) |n| client.handleNotification(n.method, n.payload);
@@ -589,7 +590,11 @@ pub fn customHttpHeaders(client: *const McpClient) []const config_mod.McpHeader 
     };
 }
 
-pub fn buildExtraHeaders(client: *const McpClient, gpa: std.mem.Allocator) ![]std.http.Header {
+/// Test-only convenience that borrows the live `session_id`. Production
+/// request paths must use `buildExtraHeadersWith` with an owned
+/// `snapshotSessionId` copy (#385); keep this private so no new caller can
+/// introduce the borrow race (#769).
+fn buildExtraHeaders(client: *const McpClient, gpa: std.mem.Allocator) ![]std.http.Header {
     return buildExtraHeadersWith(gpa, customHttpHeaders(client), client.session_id);
 }
 
