@@ -13,8 +13,9 @@ Exit code 0 = all links resolve; 1 = at least one broken link.
 import os
 import re
 import subprocess
-import unicodedata
 import sys
+import unicodedata
+import urllib.parse
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -45,37 +46,79 @@ def strip_fenced_blocks(text):
     return "\n".join(out_lines)
 
 
+RAW_HTML_RE = re.compile(r"<[^>]+>")
+MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+
+
 def github_slug(heading_text):
-    """Slugify a heading the way GitHub does for #anchor links."""
-    text = unicodedata.normalize("NFKD", heading_text.strip().lower())
-    # GitHub drops combining marks (café -> cafe) and keeps unicode letters,
-    # digits, spaces, hyphens, and underscores.
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = "".join(ch for ch in text if ch.isalnum() or ch in " _-")
+    """Slugify heading text closely following GitHub's slugger for `#anchor` links.
+
+    GitHub does not fold compatibility forms (no NFKD) and does not strip
+    combining marks: `café` and `Über` keep their accents, so `#cafe` is a
+    404. It lowercases, drops anything that is not a Unicode letter, mark,
+    number, space, hyphen, or underscore, and only then maps spaces to
+    hyphens. Raw HTML tags and the target part of inline links are dropped
+    because they never reach the rendered heading text. This approximates the
+    rendered-text slugger for the constructs used in this repo; image alt text,
+    autolinks, and reference links are not reconstructed.
+    """
+    text = MD_LINK_RE.sub(r"\1", heading_text)
+    text = RAW_HTML_RE.sub("", text)
+    text = text.strip().lower()
+    text = "".join(
+        ch
+        for ch in text
+        if ch in " _-" or unicodedata.category(ch)[0] in ("L", "M", "N")
+    )
     return text.replace(" ", "-")
 
 
 def heading_slugs(path):
     """Return the set of GitHub-style slugs for every heading in a file.
 
-    Repeated headings get GitHub's `-1`, `-2`, … dedup suffixes.
+    Repeated headings get GitHub's `-1`, `-2`, … dedup suffixes. The counter
+    is seeded with the generated slugs too: `Hello / Hello 1 / Hello` yields
+    `hello`, `hello-1`, and `hello-2` (the second heading's own slug occupies
+    `hello-1`, so the third cannot reuse it). A naive base-only counter would
+    emit a duplicate `hello-1` and silently accept a broken anchor.
     """
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         body = strip_fenced_blocks(handle.read())
     slugs = set()
-    seen = {}
     for line in body.splitlines():
         match = HEADING_RE.match(line)
         if not match:
             continue
         base = github_slug(match.group(2))
-        if base in seen:
-            seen[base] += 1
-            slugs.add(f"{base}-{seen[base]}")
-        else:
-            seen[base] = 0
-            slugs.add(base)
+        slug = base
+        suffix = 0
+        while slug in slugs:
+            suffix += 1
+            slug = f"{base}-{suffix}"
+        slugs.add(slug)
     return slugs
+
+
+def _lookup_anchor(anchor, slugs):
+    """Resolve an in-link `#fragment` against a file's heading slugs.
+
+    Returns the slug that matched, or None. Browsers percent-decode a URL
+    fragment before GitHub's anchor script looks it up, so `#caf%C3%A9` lands
+    on the same heading as `#café`. Both the raw and decoded forms are tried,
+    and each is compared directly and after slugifying. The slugified form
+    keeps the checker lenient about anchors that differ only by case or
+    spacing (e.g. `#Hello` resolving to `hello`); it never rejects a link
+    GitHub would accept.
+    """
+    candidates = [anchor]
+    decoded = urllib.parse.unquote(anchor)
+    if decoded != anchor:
+        candidates.append(decoded)
+    for candidate in candidates:
+        for form in (candidate, github_slug(candidate)):
+            if form in slugs:
+                return form
+    return None
 
 
 def iter_markdown_files():
@@ -113,9 +156,8 @@ def check_file(path, slugs_cache, failures):
             continue
         if path_part == "":
             # Same-file anchor: verify against this file's headings.
-            if anchor is not None and github_slug(anchor) not in slugs_cache.setdefault(
-                path, heading_slugs(path)
-            ):
+            same_file_slugs = slugs_cache.setdefault(path, heading_slugs(path))
+            if anchor is not None and _lookup_anchor(anchor, same_file_slugs) is None:
                 print(f"{path}: broken same-file anchor #{anchor}")
                 failures.append(path)
             continue
@@ -126,7 +168,8 @@ def check_file(path, slugs_cache, failures):
             continue
         if anchor is not None and not os.path.isdir(resolved):
             target_slugs = slugs_cache.setdefault(resolved, heading_slugs(resolved))
-            if github_slug(anchor) not in target_slugs:
+            matched = _lookup_anchor(anchor, target_slugs)
+            if matched is None:
                 print(f"{path}: broken anchor {target} (no heading slugifies to {github_slug(anchor)})")
                 failures.append(path)
 

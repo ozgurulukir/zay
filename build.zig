@@ -347,6 +347,14 @@ pub fn build(b: *std.Build) void {
         // Discover every `plugins/packages/*/test.lua` at configure time so a
         // newly added plugin cannot ship untested just because nobody updated
         // a hardcoded list (#776).
+        //
+        // A plugin directory with no `test.lua` is a configure failure, not a
+        // silent skip: the old `access(...) catch continue` only enforced the
+        // "no untested plugins" rule for plugins that already had a test, so a
+        // brand-new directory slipped through (#792). The exemption list below
+        // is the only escape hatch, and it must stay empty unless a plugin is
+        // genuinely untestable - adding a name is a reviewable change.
+        const plugin_test_exemptions = [_][]const u8{};
         var packages_dir = b.build_root.handle.openDir(b.graph.io, "plugins/packages", .{ .iterate = true }) catch
             @panic("plugins/packages directory is missing");
         defer packages_dir.close(b.graph.io);
@@ -355,10 +363,18 @@ pub fn build(b: *std.Build) void {
         var it = packages_dir.iterate();
         while (it.next(b.graph.io) catch @panic("iterate plugins/packages failed")) |entry| {
             if (entry.kind != .directory) continue;
-            const rel = std.fs.path.join(b.allocator, &.{ entry.name, "test.lua" }) catch continue;
+            var exempt = false;
+            for (plugin_test_exemptions) |name| {
+                if (std.mem.eql(u8, name, entry.name)) exempt = true;
+            }
+            if (exempt) continue;
+            const rel = std.fs.path.join(b.allocator, &.{ entry.name, "test.lua" }) catch
+                @panic("OOM building plugin test path");
             defer b.allocator.free(rel);
-            packages_dir.access(b.graph.io, rel, .{}) catch continue;
-            const name = b.allocator.dupe(u8, entry.name) catch continue;
+            packages_dir.access(b.graph.io, rel, .{}) catch
+                @panic(b.fmt("plugins/packages/{s}/test.lua is missing; add a test.lua or list {s} in plugin_test_exemptions", .{ entry.name, entry.name }));
+            const name = b.allocator.dupe(u8, entry.name) catch
+                @panic("OOM collecting plugin tests");
             plugin_names.append(b.allocator, name) catch @panic("OOM collecting plugin tests");
         }
         if (plugin_names.items.len == 0) @panic("no plugin test.lua files found under plugins/packages");
