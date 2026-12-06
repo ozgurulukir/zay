@@ -13,8 +13,7 @@ on:
 permissions:
   contents: read
 
-# Superseded runs on the same ref are wasted work; same-repo PRs also
-# double-trigger on push + pull_request (#776).
+# Cancel superseded pushes to main and re-pushes of the same PR (#776).
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

@@ -325,10 +325,10 @@ Key points:
 
 1. Create a `test.lua` file in your plugin directory
 2. Use the `test_runner` global (pre-loaded by the test runner)
-3. Run with: `zig build test-plugin` - the build step runs every shipped
-   example's `test.lua` (add a new plugin's file to the arg list in
-   `build.zig`). Appending a path after `--` runs your file *in addition to*
-   the shipped suite, not instead of it.
+3. Run with: `zig build test-plugin` - the build step discovers every
+   `test.lua` under `plugins/packages/*/` automatically at configure time.
+   Appending a path after `--` runs your file *in addition to* the shipped
+   suite, not instead of it.
 
 ```lua
 local test = test_runner
