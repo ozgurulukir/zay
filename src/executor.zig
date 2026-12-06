@@ -1371,14 +1371,26 @@ fn addPluginModeTool(gpa: std.mem.Allocator, registry: *tools.ToolRegistry) !voi
 /// down, long after this helper has returned.
 fn addTestMcpSearchTool(gpa: std.mem.Allocator, io: std.Io, manager: *mcp_mod.McpManager) !void {
     const props = try gpa.alloc(tools.Schema.Property, 1);
-    errdefer gpa.free(props);
+    // Disarm each guard as ownership transfers, so a later `addClient` OOM
+    // (which deinits the client and its tools, freeing the schema) cannot
+    // double-free, and a mid-construction OOM leaks nothing (#797).
+    var props_transferred = false;
+    errdefer if (!props_transferred) gpa.free(props);
+    const name = try gpa.dupe(u8, "query");
+    var name_transferred = false;
+    errdefer if (!name_transferred) gpa.free(name);
+    const description = try gpa.dupe(u8, "Query text");
+    var description_transferred = false;
+    errdefer if (!description_transferred) gpa.free(description);
     props[0] = .{
-        .name = try gpa.dupe(u8, "query"),
+        .name = name,
         .kind = .string,
-        .description = try gpa.dupe(u8, "Query text"),
+        .description = description,
         .required = true,
     };
     var client = try mcp_client_mod.McpClient.init(gpa, "test", "echo", &.{}, null);
+    var client_transferred = false;
+    errdefer if (!client_transferred) client.deinit(io);
     client.lifecycle = .{
         .stdio = .{
             .process = mcp_client_mod.zeroedChild(),
@@ -1386,7 +1398,34 @@ fn addTestMcpSearchTool(gpa: std.mem.Allocator, io: std.Io, manager: *mcp_mod.Mc
         },
     };
     try client.addTool("search", "Search the index", .{ .properties = props }, null);
+    // The tool record now owns props/name/description.
+    props_transferred = true;
+    name_transferred = true;
+    description_transferred = true;
+    client_transferred = true;
     try manager.addClient(io, client);
+}
+
+test "addTestMcpSearchTool transfers schema ownership without double-free under OOM (#797)" {
+    // `addClient` consumes the client on every path and deinits its tools on an
+    // append OOM, freeing the schema `props` array. A caller errdefer that
+    // still owned `props` would double-free. Sweep the allocator so every
+    // allocation site is exercised; the backing testing allocator traps any
+    // leak or double free.
+    const underlying = std.testing.allocator;
+    const io = std.testing.io;
+    var saw_failure = false;
+    var fail_index: usize = 0;
+    while (fail_index <= 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(underlying, .{ .fail_index = fail_index });
+        var manager = mcp_mod.McpManager.init(failing.allocator());
+        defer manager.deinit(io);
+        addTestMcpSearchTool(failing.allocator(), io, &manager) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_failure = true;
+        };
+    }
+    try std.testing.expect(saw_failure);
 }
 
 fn makeCall(gpa: std.mem.Allocator, id: []const u8, name: []const u8, args: []const u8) !ai.ToolCall {

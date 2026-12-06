@@ -173,7 +173,14 @@ fn readStdioLineBounded(
 /// the caller's capture bracket (request_mutex held) — no new locking — and
 /// callers swallow the error so a write failure never masks the read
 /// outcome.
-fn replyMethodNotFound(client: *McpClient, io: std.Io, stdin_file: std.Io.File, message: std.json.Value) !void {
+fn replyMethodNotFound(
+    client: *McpClient,
+    io: std.Io,
+    stdin_file: std.Io.File,
+    message: std.json.Value,
+    start_time: std.Io.Timestamp,
+    timeout_ns: i96,
+) !void {
     const obj = message.object;
     const id_val = obj.get("id") orelse return;
     if (id_val != .integer) return;
@@ -181,7 +188,11 @@ fn replyMethodNotFound(client: *McpClient, io: std.Io, stdin_file: std.Io.File, 
     const method_str = if (method_val == .string) method_val.string else "unknown";
     const reply = try transport.formatErrorResponse(client.gpa, id_val.integer, method_str);
     defer client.gpa.free(reply);
-    try stdin_file.writeStreamingAll(io, reply);
+    // Bound this write by the same request deadline as the main request:
+    // otherwise a server that emits a request and then stops draining stdin
+    // wedges `request_mutex` for every later request, the exact DoS the
+    // bounded request write closes (#769).
+    try writeStdioBounded(io, stdin_file, reply, start_time, timeout_ns);
 }
 
 /// stdio transport: write the request line to the child's stdin and read
@@ -257,7 +268,7 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
         }
         if (method_val != null) {
             // Server-initiated request — decline and keep reading.
-            replyMethodNotFound(client, io, stdin_file, parsed.value) catch {};
+            replyMethodNotFound(client, io, stdin_file, parsed.value, start_time, timeout_ns) catch {};
             client.gpa.free(line);
             continue;
         }
@@ -307,7 +318,6 @@ pub fn writeStdioBounded(
             .{ .fd = file.handle, .events = std.posix.POLL.OUT, .revents = 0 },
         };
         const ready = std.posix.poll(&poll_fds, 50) catch return error.McpTransportWriteFailed;
-        if (ready < 0) return error.McpTransportWriteFailed;
         if (ready == 0) continue;
         if ((poll_fds[0].revents & std.posix.POLL.OUT) == 0) {
             // HUP/ERR/NVAL while we still have bytes to write: the child is
@@ -321,7 +331,12 @@ pub fn writeStdioBounded(
         // Cap each write at PIPE_BUF. POLLOUT only guarantees that much space
         // is available; handing the whole remainder to a blocking fd would
         // block again once the buffer fills, which is exactly the hang this
-        // helper exists to prevent.
+        // helper exists to prevent. Residual bound: POLLOUT can fire with a
+        // partially-filled head page (fewer than PIPE_BUF bytes free), so a
+        // single ≤PIPE_BUF write may still block until the child drains — the
+        // same "deadline + one blocking write slot" bound `readSseLine`
+        // documents. The dominant case (a server that never reads, pipe full,
+        // POLLOUT clear) is bounded by the deadline above.
         const chunk_len = @min(bytes.len - written, pipe_buf_bytes);
         const rc = std.c.write(file.handle, bytes.ptr + written, chunk_len);
         if (rc < 0) {

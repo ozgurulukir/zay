@@ -491,15 +491,15 @@ fn managerWithRichServer(gpa: std.mem.Allocator, io: std.Io) !mcp_mod.McpManager
     var client = try client_mod.McpClient.init(gpa, "rich", @import("mcp_mock_server").path, &.{"rich_schema"}, null);
     // addClient consumes the client on every path — including an OOM in the
     // list append, where it deinits the client's owned fields and stops the
-    // spawned server (#769). A caller errdefer here would double-free, so
-    // ownership transfers at the call.
+    // spawned server (#769). Disarm the caller errdefer BEFORE the call so a
+    // failure does not double-free; keeping it armed across `startStdio` also
+    // plugs the leak when the handshake never starts.
+    var client_transferred = false;
+    errdefer if (!client_transferred) client.deinit(io);
     try client.startStdio(io);
-    errdefer client.deinit(io);
     try client.initialize(io);
     try client.listTools(io);
-    // Ownership moved intact: the handshake and discovery above ran against a
-    // live client, and the list (or addClient's own failure path) stops the
-    // spawned server from here.
+    client_transferred = true;
     try manager.addClient(io, client);
     return manager;
 }
