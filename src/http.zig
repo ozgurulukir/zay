@@ -20,24 +20,119 @@ pub const media_type_event_stream = "text/event-stream";
 /// RFC 6750 authorization scheme prefix for `Authorization` header values.
 pub const bearer_prefix = "Bearer ";
 
-/// Copy `url` for logging with the query string, fragment, and `userinfo@`
-/// prefix removed: both `https://host/v1?key=secret` and
-/// `https://user:pass@host/v1` carry credentials into persistent logs.
-/// Returns an owned copy. Shared by every client so redaction cannot drift
-/// between transports.
+/// Substrings that mark a path segment as credential-bearing in a configured
+/// `base_url`. Providers that authenticate in the path (rather than a header)
+/// put the token there, e.g. `https://gateway/v1/sk-live-.../chat`. Matching
+/// is case-insensitive and deliberately broad: a false positive only costs log
+/// detail, while a false negative writes a live token to disk. The heuristic
+/// still misses short opaque tokens and percent-encoded markers; see
+/// `isCredentialPathSegment`.
+const credential_path_markers = [_][]const u8{
+    "token", "key",     "secret",  "auth",   "password", "passwd", "apikey", "credential",
+    "sk-",   "sk_live", "sk_test", "bearer", "eyJ",
+};
+
+/// Case-insensitive substring search that does not allocate, so a marker is
+/// found in a segment of any length (the previous 256-byte stack buffer
+/// skipped the marker scan for longer segments).
+fn containsMarkerIgnoreCase(segment: []const u8, marker: []const u8) bool {
+    if (marker.len == 0) return true;
+    if (segment.len < marker.len) return false;
+    var index: usize = 0;
+    while (index + marker.len <= segment.len) : (index += 1) {
+        var matched = true;
+        for (marker, 0..) |marker_ch, offset| {
+            if (std.ascii.toLower(segment[index + offset]) != std.ascii.toLower(marker_ch)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+/// True when a path segment looks credential-bearing: it contains one of
+/// `credential_path_markers`, or it is a long unbroken high-entropy run (a bare
+/// opaque token such as `a1b2c3d4e5...` or a dotted JWT `eyJ....eyJ....sig`).
+fn isCredentialPathSegment(segment: []const u8) bool {
+    if (segment.len == 0) return false;
+    for (credential_path_markers) |marker| {
+        if (containsMarkerIgnoreCase(segment, marker)) return true;
+    }
+    // Opaque tokens: long, no separators beyond `-`/`_`/`.`, and at least one
+    // letter or digit. Dots are allowed so JWTs (`eyJ...eyJ...sig`) match.
+    if (segment.len < 32) return false;
+    var has_alpha = false;
+    var has_digit = false;
+    for (segment) |ch| {
+        if (std.ascii.isAlphabetic(ch)) {
+            has_alpha = true;
+        } else if (std.ascii.isDigit(ch)) {
+            has_digit = true;
+        } else if (ch != '-' and ch != '_' and ch != '.') {
+            return false;
+        }
+    }
+    return has_alpha or has_digit;
+}
+
+/// Replace every credential-looking path segment with `***`, keeping the
+/// surrounding structure so the log still identifies the endpoint shape.
+fn redactPathSegments(allocator: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) !void {
+    // Segments are separated by '/'. Copy each separator first so empty
+    // segments (a leading or doubled '/') survive, and never append a
+    // separator after the final segment.
+    var index: usize = 0;
+    while (index < path.len) {
+        if (path[index] == '/') {
+            try out.append(allocator, '/');
+            index += 1;
+            continue;
+        }
+        const next_slash = std.mem.indexOfScalarPos(u8, path, index, '/') orelse path.len;
+        const segment = path[index..next_slash];
+        if (isCredentialPathSegment(segment)) {
+            try out.appendSlice(allocator, "***");
+        } else {
+            try out.appendSlice(allocator, segment);
+        }
+        index = next_slash;
+    }
+}
+
+/// Copy `url` for logging with every credential-bearing part removed: the
+/// query string, the fragment, the `userinfo@` prefix, and any path segment
+/// that looks like a token.
+///
+/// All four carry credentials into persistent logs: `https://host/v1?key=secret`,
+/// `https://user:pass@host/v1`, and a gateway that authenticates in the path
+/// (`https://host/v1/sk-live-.../chat`). Returns an owned copy. Shared by every
+/// client so redaction cannot drift between transports.
 pub fn redactUrlForLog(gpa: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error![]u8 {
     var end = url.len;
     if (std.mem.indexOfScalar(u8, url, '?')) |i| end = @min(end, i);
     if (std.mem.indexOfScalar(u8, url, '#')) |i| end = @min(end, i);
     const no_query = url[0..end];
-    if (std.mem.indexOf(u8, no_query, "://")) |scheme_end| {
-        const auth_start = scheme_end + 3;
-        const path_start = std.mem.indexOfScalarPos(u8, no_query, auth_start, '/') orelse no_query.len;
-        if (std.mem.indexOfScalarPos(u8, no_query[0..path_start], auth_start, '@')) |at_pos| {
-            return std.fmt.allocPrint(gpa, "{s}***@{s}", .{ no_query[0..auth_start], no_query[at_pos + 1 ..] });
-        }
-    }
-    return gpa.dupe(u8, no_query);
+
+    const scheme_end = std.mem.indexOf(u8, no_query, "://");
+    const authority_start = if (scheme_end) |i| i + 3 else 0;
+    // The first `/` after the authority ends the host[:port] portion.
+    const path_start = std.mem.indexOfScalarPos(u8, no_query, authority_start, '/') orelse no_query.len;
+
+    // `userinfo@` is everything before the LAST `@` in the authority, so a
+    // password containing `@` cannot leak the tail.
+    const authority = no_query[authority_start..path_start];
+    const at_pos = std.mem.lastIndexOfScalar(u8, authority, '@');
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (scheme_end) |i| try out.appendSlice(gpa, no_query[0 .. i + 3]);
+    if (at_pos != null) try out.appendSlice(gpa, "***@");
+    const host_start = if (at_pos) |relative| authority_start + relative + 1 else authority_start;
+    try out.appendSlice(gpa, no_query[host_start..path_start]);
+    try redactPathSegments(gpa, &out, no_query[path_start..]);
+    return out.toOwnedSlice(gpa);
 }
 
 /// Log truncation budgets shared by the AI wire clients: request/response
@@ -101,7 +196,7 @@ test "isSuccess accepts exactly the 2xx band" {
     try std.testing.expect(!isSuccess(300));
 }
 
-test "redactUrlForLog strips query, fragment, and userinfo credentials" {
+test "redactUrlForLog strips query, fragment, userinfo, and path credentials" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
         .{ .input = "https://host/v1?key=secret", .expected = "https://host/v1" },
@@ -109,11 +204,67 @@ test "redactUrlForLog strips query, fragment, and userinfo credentials" {
         .{ .input = "https://user:pass@host/v1?key=secret", .expected = "https://***@host/v1" },
         .{ .input = "https://user@host", .expected = "https://***@host" },
         .{ .input = "https://host/v1", .expected = "https://host/v1" },
+        .{ .input = "https://host:8443/v1/chat", .expected = "https://host:8443/v1/chat" },
+        // Path tokens: a gateway that authenticates in the URL path.
+        .{ .input = "https://host/v1/sk-live-a1b2c3/chat", .expected = "https://host/v1/***/chat" },
+        .{ .input = "https://host/v1/token/chat", .expected = "https://host/v1/***/chat" },
+        .{ .input = "https://host/keys/v1", .expected = "https://host/***/v1" },
+        // An opaque high-entropy segment with no telltale word.
+        .{ .input = "https://host/v1/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6/v1", .expected = "https://host/v1/***/v1" },
+        // A password containing '@' must not leak its tail.
+        .{ .input = "https://user:p@ss@host/v1", .expected = "https://***@host/v1" },
+        // IPv6 authorities keep their brackets and port.
+        .{ .input = "http://[::1]:8080/v1?k=v", .expected = "http://[::1]:8080/v1" },
     };
     for (cases) |c| {
         const redacted = try redactUrlForLog(gpa, c.input);
         defer gpa.free(redacted);
         try std.testing.expectEqualStrings(c.expected, redacted);
+    }
+}
+
+test "redactUrlForLog redacts long, dotted, and all-alpha path tokens (#794)" {
+    const gpa = std.testing.allocator;
+
+    // A marker past the old 256-byte stack buffer must still be caught.
+    const long_marker = try gpa.alloc(u8, 305);
+    defer gpa.free(long_marker);
+    @memcpy(long_marker[0..5], "TOKEN");
+    @memset(long_marker[5..], 'a');
+    const long_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{long_marker});
+    defer gpa.free(long_url);
+    const redacted_long = try redactUrlForLog(gpa, long_url);
+    defer gpa.free(redacted_long);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_long);
+
+    // A dotted JWT-shaped segment is opaque even without a marker word.
+    const jwt = "aaa.bbb.ccc0123456789012345678901234567890123456789";
+    const jwt_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{jwt});
+    defer gpa.free(jwt_url);
+    const redacted_jwt = try redactUrlForLog(gpa, jwt_url);
+    defer gpa.free(redacted_jwt);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_jwt);
+
+    // A long all-alphabetic run (no digit) is still treated as opaque.
+    const alpha = "abcdefghijklmnopqrstuvwxyzabcdef";
+    const alpha_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{alpha});
+    defer gpa.free(alpha_url);
+    const redacted_alpha = try redactUrlForLog(gpa, alpha_url);
+    defer gpa.free(redacted_alpha);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_alpha);
+}
+
+test "redactUrlForLog leaves ordinary path segments intact" {
+    const gpa = std.testing.allocator;
+    const cases = [_][]const u8{
+        "https://api.openai.com/v1/chat/completions",
+        "https://gateway.example.com/openai/v1",
+        "https://host/backend-api/codex/responses",
+    };
+    for (cases) |input| {
+        const redacted = try redactUrlForLog(gpa, input);
+        defer gpa.free(redacted);
+        try std.testing.expectEqualStrings(input, redacted);
     }
 }
 

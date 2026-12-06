@@ -93,7 +93,24 @@ pub const Client = struct {
         try self.core_client.updateSystemPrompt(prompt_text);
     }
 
+    /// Whether the Codex WebSocket transport is usable for this client.
+    ///
+    /// The handshake requires an `Authorization` header, and an anonymous
+    /// client (empty api_key) has none — `authorization` is null in exactly
+    /// that case. `prompt` branches on this so an anonymous client goes
+    /// straight to HTTP instead of failing a handshake first and emitting a
+    /// misleading `MissingApiKey` warn every turn (#789).
+    pub fn usesWebSocket(self: *const Client) bool {
+        return self.core_client.authorization != null;
+    }
+
     pub fn prompt(self: *Client, messages: []const ai.MessageView, observer: anytype) !ai.Turn {
+        // An anonymous client (empty api_key) has no Authorization header, and
+        // the Codex WebSocket handshake requires one. Attempting it anyway made
+        // every turn emit a `codex.websocket.failure ... MissingApiKey` warn
+        // that read like a real fault before the (successful) HTTP fallback
+        // (#789). Skip the doomed attempt without a log line.
+        if (!self.usesWebSocket()) return self.core_client.prompt(messages, observer);
         var bridge: ObserverBridge(@TypeOf(observer)) = .{ .observer = observer };
         return self.promptWebSocket(messages, bridge.streamObserver()) catch |err| {
             log.warn("codex.websocket.failure emitted={} error={s}", .{ bridge.emitted, @errorName(err) });
@@ -553,4 +570,40 @@ test "buildHandshakeHeaders rejects control bytes in header values" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "anonymous codex client reports usesWebSocket false (#789)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base: ai.Config = .{
+        .base_url = default_codex_endpoint,
+        .api_key = "tok",
+        .account_id = "acc",
+        .session_id = "sess",
+        .model = "gpt-5.6-sol",
+        .system_prompt = "sp",
+        .tools = &.{},
+        .mcp_tools = &.{},
+    };
+
+    {
+        var config = base;
+        config.api_key = "";
+        var client: Client = undefined;
+        try client.init(gpa, io, config);
+        defer client.deinit();
+        // No Authorization header means the handshake can never succeed.
+        try std.testing.expect(client.core_client.authorization == null);
+        try std.testing.expect(!client.usesWebSocket());
+    }
+    {
+        var config = base;
+        config.api_key = "tok";
+        var client: Client = undefined;
+        try client.init(gpa, io, config);
+        defer client.deinit();
+        try std.testing.expect(client.core_client.authorization != null);
+        try std.testing.expect(client.usesWebSocket());
+    }
 }
