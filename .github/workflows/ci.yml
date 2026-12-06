@@ -212,6 +212,7 @@ jobs:
           } finally {
             Remove-Item -Force $probe
           }
+          exit 0
 
       # The grep exit-2 branch: an unreadable scan path must fail the gate, not
       # silently pass as "no matches". Run a copy of the script so the tracked
@@ -232,6 +233,10 @@ jobs:
           } finally {
             Remove-Item -Force ./verify-plugin-quality-probe.ps1
           }
+          # The probe script's internal `grep` leaves $LASTEXITCODE at its own
+          # status (1 for "no matches"), and pwsh exits with it unless told
+          # otherwise — so the step would report failure after passing.
+          exit 0
 
       # The Windows runtime smoke step in release.yml runs this exact command;
       # build and run it here so the step is proven, not just reviewed.
