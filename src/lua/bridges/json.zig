@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("c");
 const State = @import("../state.zig").State;
 const bridge = @import("../bridge.zig");
+const execution = @import("../execution.zig");
 
 /// ── zay.json_decode(string) ─────────────────────────────────────────
 ///
@@ -88,7 +89,24 @@ pub fn luaValueToJsonString(
 }
 
 /// Write one Lua value (at `index`) as JSON into `writer`.
-const JsonWriteError = std.Io.Writer.Error;
+const JsonWriteError = std.Io.Writer.Error || error{PluginExecutionStopped};
+
+/// Honor the dispatch budget while the C-side encode walk runs. The Lua
+/// instruction hook never ticks here, so a wide or repetitious table could
+/// otherwise allocate output without bound (#772).
+fn checkpointDispatch(L: *c.lua_State) JsonWriteError!void {
+    execution.check(L);
+    if (execution.budget(L)) |budget| {
+        if (budget.stop_reason == .none and budget.memory_limit > 0) {
+            const mem_kb = c.lua_gc(L, c.LUA_GCCOUNT, @as(c_int, 0));
+            if (mem_kb >= 0 and @as(usize, @intCast(mem_kb)) * 1024 >= budget.memory_limit) {
+                budget.stop_reason = .memory_limit;
+            }
+        }
+    }
+    if (execution.stopped(L)) return error.PluginExecutionStopped;
+}
+
 fn writeLuaValueJson(
     writer: *std.Io.Writer,
     L: *c.lua_State,
@@ -96,6 +114,7 @@ fn writeLuaValueJson(
     pretty: bool,
     depth: usize,
 ) JsonWriteError!void {
+    try checkpointDispatch(L);
     if (depth >= max_json_depth) {
         try writer.writeAll("null");
         return;
