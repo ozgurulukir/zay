@@ -572,7 +572,7 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-test "anonymous codex client does not attempt the websocket transport (#789)" {
+test "anonymous codex client reports usesWebSocket false (#789)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

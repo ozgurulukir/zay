@@ -20,29 +20,48 @@ pub const media_type_event_stream = "text/event-stream";
 /// RFC 6750 authorization scheme prefix for `Authorization` header values.
 pub const bearer_prefix = "Bearer ";
 
-/// Substrings that mark a path segment or earlier segment as a credential in a
-/// configured `base_url`. Providers that authenticate in the path (rather than
-/// a header) put the token there, e.g. `https://gateway/v1/sk-live-.../chat`.
-/// Matching is case-insensitive and deliberately broad: a false positive only
-/// costs log detail, while a false negative writes a live token to disk.
+/// Substrings that mark a path segment as credential-bearing in a configured
+/// `base_url`. Providers that authenticate in the path (rather than a header)
+/// put the token there, e.g. `https://gateway/v1/sk-live-.../chat`. Matching
+/// is case-insensitive and deliberately broad: a false positive only costs log
+/// detail, while a false negative writes a live token to disk. The heuristic
+/// still misses short opaque tokens and percent-encoded markers; see
+/// `isCredentialPathSegment`.
 const credential_path_markers = [_][]const u8{
     "token", "key",     "secret",  "auth",   "password", "passwd", "apikey", "credential",
-    "sk-",   "sk_live", "sk_test", "bearer",
+    "sk-",   "sk_live", "sk_test", "bearer", "eyJ",
 };
+
+/// Case-insensitive substring search that does not allocate, so a marker is
+/// found in a segment of any length (the previous 256-byte stack buffer
+/// skipped the marker scan for longer segments).
+fn containsMarkerIgnoreCase(segment: []const u8, marker: []const u8) bool {
+    if (marker.len == 0) return true;
+    if (segment.len < marker.len) return false;
+    var index: usize = 0;
+    while (index + marker.len <= segment.len) : (index += 1) {
+        var matched = true;
+        for (marker, 0..) |marker_ch, offset| {
+            if (std.ascii.toLower(segment[index + offset]) != std.ascii.toLower(marker_ch)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
 
 /// True when a path segment looks credential-bearing: it contains one of
 /// `credential_path_markers`, or it is a long unbroken high-entropy run (a bare
-/// opaque token such as `a1b2c3d4e5...`).
+/// opaque token such as `a1b2c3d4e5...` or a dotted JWT `eyJ....eyJ....sig`).
 fn isCredentialPathSegment(segment: []const u8) bool {
     if (segment.len == 0) return false;
-    var lowered_buf: [256]u8 = undefined;
-    if (segment.len <= lowered_buf.len) {
-        const lowered = std.ascii.lowerString(lowered_buf[0..segment.len], segment);
-        for (credential_path_markers) |marker| {
-            if (std.mem.indexOf(u8, lowered, marker) != null) return true;
-        }
+    for (credential_path_markers) |marker| {
+        if (containsMarkerIgnoreCase(segment, marker)) return true;
     }
-    // Opaque tokens: long, no separators, mixed letters and digits.
+    // Opaque tokens: long, no separators beyond `-`/`_`/`.`, and at least one
+    // letter or digit. Dots are allowed so JWTs (`eyJ...eyJ...sig`) match.
     if (segment.len < 32) return false;
     var has_alpha = false;
     var has_digit = false;
@@ -51,11 +70,11 @@ fn isCredentialPathSegment(segment: []const u8) bool {
             has_alpha = true;
         } else if (std.ascii.isDigit(ch)) {
             has_digit = true;
-        } else if (ch != '-' and ch != '_') {
+        } else if (ch != '-' and ch != '_' and ch != '.') {
             return false;
         }
     }
-    return has_alpha and has_digit;
+    return has_alpha or has_digit;
 }
 
 /// Replace every credential-looking path segment with `***`, keeping the
@@ -202,6 +221,37 @@ test "redactUrlForLog strips query, fragment, userinfo, and path credentials" {
         defer gpa.free(redacted);
         try std.testing.expectEqualStrings(c.expected, redacted);
     }
+}
+
+test "redactUrlForLog redacts long, dotted, and all-alpha path tokens (#794)" {
+    const gpa = std.testing.allocator;
+
+    // A marker past the old 256-byte stack buffer must still be caught.
+    const long_marker = try gpa.alloc(u8, 305);
+    defer gpa.free(long_marker);
+    @memcpy(long_marker[0..5], "TOKEN");
+    @memset(long_marker[5..], 'a');
+    const long_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{long_marker});
+    defer gpa.free(long_url);
+    const redacted_long = try redactUrlForLog(gpa, long_url);
+    defer gpa.free(redacted_long);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_long);
+
+    // A dotted JWT-shaped segment is opaque even without a marker word.
+    const jwt = "aaa.bbb.ccc0123456789012345678901234567890123456789";
+    const jwt_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{jwt});
+    defer gpa.free(jwt_url);
+    const redacted_jwt = try redactUrlForLog(gpa, jwt_url);
+    defer gpa.free(redacted_jwt);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_jwt);
+
+    // A long all-alphabetic run (no digit) is still treated as opaque.
+    const alpha = "abcdefghijklmnopqrstuvwxyzabcdef";
+    const alpha_url = try std.fmt.allocPrint(gpa, "https://host/v1/{s}/chat", .{alpha});
+    defer gpa.free(alpha_url);
+    const redacted_alpha = try redactUrlForLog(gpa, alpha_url);
+    defer gpa.free(redacted_alpha);
+    try std.testing.expectEqualStrings("https://host/v1/***/chat", redacted_alpha);
 }
 
 test "redactUrlForLog leaves ordinary path segments intact" {
