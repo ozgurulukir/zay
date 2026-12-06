@@ -200,8 +200,13 @@ fn storeAtWithLimit(
     if (use_transaction) try backend.beginTransaction(io);
     errdefer if (use_transaction) backend.rollbackTransaction(io) catch {};
 
+    // Only clean up explicitly when there is no transaction to roll back.
+    // Under `use_transaction` the errdefer ROLLBACK below already discards the
+    // partial writes, so running the cleanup here would issue DELETEs inside an
+    // open transaction and have them undone anyway — wasted work on the failure
+    // path, and it reads as if it were accomplishing something (#790).
     var complete = false;
-    errdefer if (!complete) cleanupResult(backend, io, session_id, result_id) catch |err| {
+    errdefer if (!complete and !use_transaction) cleanupResult(backend, io, session_id, result_id) catch |err| {
         log.warn("incomplete result cleanup failed err={s}", .{@errorName(err)});
     };
 
