@@ -64,28 +64,52 @@ pub fn editTextInEditor(
     initial_text: []const u8,
     env_map: ?*const std.process.Environ.Map,
 ) !EditResult {
-    var hex: [16]u8 = undefined;
-    fillHex(io, &hex);
     const dir = tempDir(env_map);
     const sep = std.fs.path.sep_str;
-    const tmp_path = try std.fmt.allocPrint(gpa, "{s}{s}zay-edit-{s}.md", .{ dir, sep, hex });
-    defer gpa.free(tmp_path);
+    var tmp_path: ?[]u8 = null;
+    defer if (tmp_path) |path| gpa.free(path);
+
+    // The prompt can contain credentials being composed, so create the temp
+    // file owner-only (0600) and exclusively: a pre-planted symlink fails the
+    // create instead of redirecting the write. Retry on the negligible random
+    // name collision (#778).
+    var file: std.Io.File = undefined;
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        if (attempts >= 8) return error.TempFileCollision;
+        if (tmp_path) |path| {
+            gpa.free(path);
+            tmp_path = null;
+        }
+        var hex: [16]u8 = undefined;
+        fillHex(io, &hex);
+        const path = try std.fmt.allocPrint(gpa, "{s}{s}zay-edit-{s}.md", .{ dir, sep, hex });
+        tmp_path = path;
+        file = std.Io.Dir.createFileAbsolute(io, path, .{
+            .exclusive = true,
+            .permissions = if (comptime os.is_windows) .default_file else std.Io.File.Permissions.fromMode(0o600),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        break;
+    }
+    const path = tmp_path.?;
 
     {
-        var f = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true });
-        defer f.close(io);
+        defer file.close(io);
         if (initial_text.len > 0) {
-            try f.writeStreamingAll(io, initial_text);
+            try file.writeStreamingAll(io, initial_text);
         }
     }
-    defer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
 
-    const exit_code = try spawnEditor(gpa, io, editor_cmd, tmp_path, null, env_map);
+    const exit_code = try spawnEditor(gpa, io, editor_cmd, path, null, env_map);
     if (exit_code != 0) {
         return .{ .non_zero_exit = exit_code };
     }
 
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, tmp_path, gpa, .limited(max_editor_bytes)) catch |err| switch (err) {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_editor_bytes)) catch |err| switch (err) {
         error.FileTooBig => return .{ .non_zero_exit = 1 },
         else => return err,
     };

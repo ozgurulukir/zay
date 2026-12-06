@@ -190,6 +190,12 @@ pub fn drainDiffRefresh(app: *App) !bool {
     };
     defer outcome.deinit(app.gpa);
 
+    // Capture whether this was a cold load before the state transition below
+    // erases it. A cold `/diff` has no cache/parsed state yet, so the viewer is
+    // waiting to be populated; a refresh already has a populated viewer (#763).
+    const was_cold_load = app.metrics.diff == .loading;
+    const viewer_waiting = was_cold_load and app.getMode() == .diff_viewer;
+
     var visible_change = false;
     switch (outcome) {
         .ready => |raw| {
@@ -205,7 +211,7 @@ pub fn drainDiffRefresh(app: *App) !bool {
             outcome = .failed;
             if (installDiffCounts(app, diff_utils.countDiff(app.metrics.diff_cache().?))) visible_change = true;
             // Diff viewer was waiting for the cache to populate.
-            if (app.metrics.diff_loading()) {
+            if (viewer_waiting) {
                 try populateDiffFromCache(app);
                 visible_change = true;
             }
@@ -217,7 +223,7 @@ pub fn drainDiffRefresh(app: *App) !bool {
                 .refreshing => |r| app.metrics.diff = .{ .ready = .{ .cache = r.cache } },
                 else => {},
             }
-            if (app.metrics.diff_loading()) {
+            if (viewer_waiting) {
                 app.setMode(.normal);
                 // Tick drains carry no EventContext, so the wrapper-level
                 // syncFocus is unavailable: land on the primary input via the

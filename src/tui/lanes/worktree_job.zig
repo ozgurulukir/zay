@@ -50,9 +50,17 @@ pub const WorktreeJob = struct {
     dest: []u8,
     branch: []u8,
     owner_req: ?*const anyopaque = null,
+    /// Lifetime id of the owning request; distinguishes a reused stack address
+    /// (ABA) from the original owner (#767). Zero when unknown (tests).
+    owner_serial: u64 = 0,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     err: ?anyerror = null,
+    /// Cooperative cancellation: the worker checks this before starting the
+    /// (uninterruptible) `git worktree add`, so a cancel issued before the
+    /// spawn lands does no work. A wedged git cannot be interrupted; shutdown
+    /// waits a bounded time and then detaches instead of hanging forever (#767).
+    cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -84,10 +92,20 @@ pub const WorktreeJob = struct {
     }
 
     fn runWorker(job: *WorktreeJob) void {
+        if (job.cancel_requested.load(.acquire)) {
+            job.done.store(true, .release);
+            return;
+        }
         vcs.worktreeAdd(job.gpa, job.io, job.repo, job.dest, job.branch) catch |err| {
             job.err = err;
         };
         job.done.store(true, .release);
+    }
+
+    /// Ask the worker to skip the work if it has not started yet. Does not
+    /// interrupt an in-progress `git worktree add`.
+    pub fn requestCancel(self: *WorktreeJob) void {
+        self.cancel_requested.store(true, .release);
     }
 
     pub fn join(self: *WorktreeJob) void {

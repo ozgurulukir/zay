@@ -90,6 +90,8 @@ pub const StatusBarHits = struct {
 
 /// Generalized priority-based status bar segment layout.
 /// Progressively drops lower-priority segments when available columns are constrained.
+const LayoutAttempt = enum { full, compact };
+
 pub fn layoutSegments(
     arena: std.mem.Allocator,
     available_width: u16,
@@ -99,9 +101,8 @@ pub fn layoutSegments(
         return .{ .segments = &.{}, .total_width = 0 };
     }
 
-    const Attempt = enum { full, compact };
     const measure = struct {
-        fn needed(cands: []const BarSegment, ceiling: u8, attempt: Attempt) u16 {
+        fn needed(cands: []const BarSegment, ceiling: u8, attempt: LayoutAttempt) u16 {
             var active_count: usize = 0;
             var total: u16 = 0;
             for (cands) |cand| {
@@ -116,7 +117,7 @@ pub fn layoutSegments(
             }
             return total;
         }
-        fn chooseText(cand: BarSegment, attempt: Attempt) []const u8 {
+        fn chooseText(cand: BarSegment, attempt: LayoutAttempt) []const u8 {
             return switch (attempt) {
                 .full => cand.text,
                 .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
@@ -128,11 +129,11 @@ pub fn layoutSegments(
     while (true) {
         // Compact fallback (issue #746): at each priority level, try the full
         // forms first, then the compact forms, and only then drop the level.
-        var attempt: Attempt = .full;
+        var attempt: LayoutAttempt = .full;
         while (true) {
             const needed_width = measure.needed(candidates, priority_ceiling, attempt);
             if (needed_width <= available_width) {
-                const active_count = countActive(candidates, priority_ceiling);
+                const active_count = countActive(candidates, priority_ceiling, attempt);
                 if (active_count == 0) return .{ .segments = &.{}, .total_width = 0 };
                 const segs = arena.alloc(Segment, active_count) catch return .{ .segments = &.{}, .total_width = 0 };
                 var idx: usize = 0;
@@ -175,11 +176,21 @@ pub fn layoutSegments(
     }
 }
 
-fn countActive(candidates: []const BarSegment, ceiling: u8) usize {
+fn countActive(candidates: []const BarSegment, ceiling: u8, attempt: LayoutAttempt) usize {
     var active_count: usize = 0;
     for (candidates) |cand| {
         if (@intFromEnum(cand.priority) > ceiling) continue;
-        if (cand.text.len == 0) continue;
+        // Apply the SAME predicate as `measure.needed` and the fill loop: a
+        // candidate whose chosen (possibly compact) text is empty or measures
+        // zero is skipped there, so it must not be counted here or `segs` is
+        // left with undefined tail entries (#765).
+        const text = switch (attempt) {
+            .full => cand.text,
+            .compact => if (cand.priority == .critical) cand.text else (cand.compact_text orelse cand.text),
+        };
+        if (text.len == 0) continue;
+        const w: u16 = @intCast(@min(text_fit.measure(text), std.math.maxInt(u16)));
+        if (w == 0) continue;
         active_count += 1;
     }
     return active_count;

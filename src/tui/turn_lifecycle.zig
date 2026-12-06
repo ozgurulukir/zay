@@ -342,6 +342,9 @@ const SpawnOpts = struct {
 };
 
 fn spawnTurn(app: *App, lane: *Thread, opts: SpawnOpts) !void {
+    // Every restart entry point must gate on `cancel_job` (see beginSubmit);
+    // this assertion catches a future path that forgets to (#766).
+    std.debug.assert(lane.cancel_job == null);
     resetTurnState(app, lane);
     // Apply a classifier URL parked by a settings save while the previous
     // turn was in flight (#284). The turn boundary is here: the machine is

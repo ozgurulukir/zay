@@ -460,7 +460,10 @@ fn drawDiffHalf(
         }
     }
     if (half.number) |value| {
-        const num = std.fmt.allocPrint(ctx.arena, "{d: >3}", .{value}) catch "   ";
+        // The gutter is exactly 3 columns; clamp so a 4+ digit line number
+        // cannot spill into the sign/bracket/body cells (#763).
+        const shown: u32 = @min(value, @as(u32, 999));
+        const num = std.fmt.allocPrint(ctx.arena, "{d: >3}", .{shown}) catch "   ";
         panel.lineStyledAt(surface, row, num, ctx, half.origin, bgMerged(p.diff_gutter, half.wash)) catch {};
     }
     if (half.sign.len > 0) {

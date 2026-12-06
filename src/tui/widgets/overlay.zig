@@ -221,6 +221,13 @@ const ChromeInner = struct {
 
         // Rows 2..: mode-specific content area.
         const content_h: u16 = ih -| 2;
+        // No content row fits (e.g. the save-message overlay at a near-minimal
+        // terminal). Placing the child at row 2 would be outside the surface,
+        // so return just the search row (#765).
+        if (content_h == 0) {
+            surface.children = children[0..1];
+            return surface;
+        }
         const content_ctx = ctx.withConstraints(
             .{ .width = iw, .height = content_h },
             .{ .width = iw, .height = content_h },

@@ -103,7 +103,10 @@ pub fn deliverPendingBackground(app: *App) !bool {
             continue;
         };
         const composing = lane == active and app.inputs.input.buf.realLength() > 0;
-        if (lane.turn.state != .idle or composing) {
+        // `cancel_job != null` means an interrupted turn's worker is still
+        // unwinding; starting a new turn now would reset the shared cancel flag
+        // and race two workers over the same agent history (#766).
+        if (lane.turn.state != .idle or lane.cancel_job != null or composing) {
             i += 1;
             continue;
         }

@@ -32,7 +32,35 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
         const buf = try tools_common.normalizeDisplayText(app.gpa, text);
         normalized = buf;
         break :blk buf;
-    } else std.mem.trim(u8, text, "\r\n");
+    } else blk: {
+        // Single-line targets: replace interior CR/LF with spaces so a
+        // multiline clipboard can't inject newlines into a filter, key, URL,
+        // or rename buffer (#778). Trim only the line endings at the edges —
+        // trimming spaces would silently drop intentional leading/trailing
+        // spaces in rename and provider-key values.
+        var first: usize = 0;
+        while (first < text.len and (text[first] == '\r' or text[first] == '\n')) : (first += 1) {}
+        var last: usize = text.len;
+        while (last > first and (text[last - 1] == '\r' or text[last - 1] == '\n')) : (last -= 1) {}
+        const body = text[first..last];
+        if (std.mem.indexOfAny(u8, body, "\r\n") == null) break :blk body;
+        const buf = try app.gpa.alloc(u8, body.len);
+        normalized = buf;
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < body.len) {
+            if (body[i] == '\r' and i + 1 < body.len and body[i + 1] == '\n') {
+                buf[j] = ' ';
+                j += 1;
+                i += 2;
+                continue;
+            }
+            buf[j] = if (body[i] == '\r' or body[i] == '\n') ' ' else body[i];
+            j += 1;
+            i += 1;
+        }
+        break :blk buf[0..j];
+    };
     defer if (normalized) |buf| app.gpa.free(buf);
     if (clean_text.len == 0) return;
 
@@ -375,6 +403,21 @@ test "pasteToFocusedInput trims newlines for single-line palette targets" {
     const val = try app.peekPaletteInput();
     defer gpa.free(val);
     try std.testing.expectEqualStrings("filter", val);
+}
+
+test "pasteToFocusedInput preserves edge spaces on single-line targets" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.mode = .model_picker;
+    try pasteToFocusedInput(&app, "  key\r\nvalue  ");
+
+    const val = try app.peekPaletteInput();
+    defer gpa.free(val);
+    try std.testing.expectEqualStrings("  key value  ", val);
 }
 
 test "pasteToFocusedInput inserts text into provider key input in provider form" {
