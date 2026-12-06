@@ -356,12 +356,19 @@ pub const TreeState = struct {
 
     /// Rebuild `self.visible` for the current filter mode, fold set, and search.
     pub fn reflatten(self: *TreeState, search: []const u8) !void {
-        _ = self.arena.reset(.retain_capacity);
         if (self.nodes.len == 0) {
+            _ = self.arena.reset(.retain_capacity);
             self.visible = &.{};
             return;
         }
-        const arena = self.arena.allocator();
+
+        // Build into a fresh arena and publish only after every fallible step
+        // succeeds. Resetting `self.arena` up front would leave `self.visible`
+        // (and each node's `prefix`) pointing into freed arena memory if a later
+        // step failed (#765).
+        var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next_arena.deinit();
+        const arena = next_arena.allocator();
 
         const visible_mask = self.computeVisibilityMask(search);
 
@@ -370,8 +377,11 @@ pub const TreeState = struct {
         try self.buildVisibleTreeStructure(visible_mask, &roots);
 
         const layout = try self.buildLayoutDFS(arena, roots.items);
+        const visible = try self.buildVisibleNodes(arena, layout);
 
-        self.visible = try self.buildVisibleNodes(arena, layout);
+        self.arena.deinit();
+        self.arena = next_arena;
+        self.visible = visible;
     }
 
     /// 1. Visibility mask: filter + search, minus fold-hidden subtrees.

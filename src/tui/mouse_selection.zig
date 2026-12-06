@@ -75,7 +75,9 @@ pub fn transcriptViewport(app: *const App) ?TranscriptViewport {
         .view_width = view_w,
         .view_height = view_h,
         .list_top_pad = list_top_pad,
-        .list_bottom = list_top_pad +| view_h,
+        // Match the other two branches: exclude the bottom pad so hit tests do
+        // not accept clicks in rows the transcript never draws (#779).
+        .list_bottom = view_h -| list_bottom_pad,
     };
 }
 

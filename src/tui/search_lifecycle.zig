@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const tui = @import("../tui.zig");
+const mouse_selection = @import("mouse_selection.zig");
 const panel = @import("widgets/panel.zig");
 const search_widget = @import("widgets/search.zig");
 const ConversationLayout = @import("widgets/message.zig").ConversationLayout;
@@ -87,10 +88,11 @@ fn scrollMatchIntoView(app: *App, match: search_widget.Match) void {
         else => return,
     };
     if (match.start > body.len) return;
-    const vp_w = if (app.frame_geometry.terminal_width > 0)
-        app.frame_geometry.focusedTranscriptViewport(app.focused_worker_index).width
-    else
-        app.thread.transcript_view_width;
+    // Use the same border-inset viewport that hit-testing uses, so split-mode
+    // row counting at the drawn width matches where the match is actually
+    // highlighted (#779). Falls back to the thread's render width before the
+    // first frame has computed geometry.
+    const vp_w = if (mouse_selection.transcriptViewport(app)) |vp| vp.view_width else app.thread.transcript_view_width;
     const view_width = if (vp_w > 0) vp_w else app.thread.transcript_view_width;
     const width = ConversationLayout.contentWidth(view_width, app.presentation.max_content_width);
     var rows_before: u16 = switch (message.*) {

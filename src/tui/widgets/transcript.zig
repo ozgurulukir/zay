@@ -412,14 +412,15 @@ fn scrollbarMetrics(
     presentation: tui_metrics.PresentationConfig,
 ) struct { scroll_pos: u16, total: u16 } {
     const content_width = ConversationLayout.contentWidth(view_width, presentation.max_content_width);
-    var total_rows: usize = 0;
-    for (messages) |*msg| {
-        total_rows += messageRowsCached(msg, content_width, presentation);
-    }
     const top_index = @min(messages.len, scroll_top);
+    var total_rows: usize = 0;
     var scroll_row: usize = @intCast(@max(0, scroll_offset));
-    for (messages[0..top_index]) |*msg| {
-        scroll_row += messageRowsCached(msg, content_width, presentation);
+    // Single pass: accumulate the total and the pre-scroll offset together
+    // instead of walking every message twice per frame (#765).
+    for (messages, 0..) |*msg, index| {
+        const rows = messageRowsCached(msg, content_width, presentation);
+        total_rows += rows;
+        if (index < top_index) scroll_row += rows;
     }
     const max_u16 = std.math.maxInt(u16);
     const total: u16 = @intCast(@min(max_u16, @max(total_rows, @as(usize, view_height) + 1)));

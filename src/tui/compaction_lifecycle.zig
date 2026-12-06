@@ -54,7 +54,10 @@ pub fn manualCompactActive(app: *const App) bool {
 /// the compact was accepted (the UI should keep ticking); false when a notice
 /// was appended instead (turn in progress, no engine, guard error).
 pub fn requestManualCompact(app: *App) !bool {
-    if (app.thread.turn.isActive()) {
+    // A `cancel_job` means the previous turn's worker is still unwinding and
+    // may still be mutating history; installing a compact now would race it
+    // (#766).
+    if (app.thread.turn.isActive() or app.thread.cancel_job != null) {
         _ = try app.thread.transcript.append(app.gpa, .notice, "compaction", "Cannot compact while a turn is in progress. Wait for it to finish.");
         return false;
     }
@@ -125,7 +128,11 @@ pub fn drainManualCompactions(app: *App) !bool {
 fn removeWaitingRow(lane: *Thread, gpa: std.mem.Allocator) void {
     const index = lane.manual_compact_waiting_row orelse return;
     lane.manual_compact_waiting_row = null;
-    if (index < lane.transcript.messages.items.len) {
-        lane.transcript.remove(gpa, index);
-    }
+    if (index >= lane.transcript.messages.items.len) return;
+    // Verify the row is still the status row we inserted. Transcript index
+    // shifts (e.g. dropIntroLogo) must not delete an unrelated message (#767).
+    const message = &lane.transcript.messages.items[index];
+    if (message.kind() != .status) return;
+    if (!std.mem.eql(u8, message.titlePtr().*, "waiting for background summary…")) return;
+    lane.transcript.remove(gpa, index);
 }

@@ -223,7 +223,7 @@ pub fn reloadResumeSessions(app: *App) !void {
 pub fn selectedResumeSummary(app: *App) !?*session_mod.SessionSummary {
     const filter = try app.peekPaletteInput();
     defer app.gpa.free(filter);
-    return @constCast(resume_picker.selectedSummary(app.resume_summaries.items, filter, app.resume_folded_projects.items, app.nav.resume_selection, app.nav.resume_group_by));
+    return @constCast(resume_picker.selectedSummary(app.gpa, app.io, app.resume_summaries.items, filter, app.resume_folded_projects.items, app.nav.resume_selection, app.nav.resume_group_by));
 }
 
 pub fn visibleResumeCount(app: *App) !u32 {

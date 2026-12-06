@@ -105,7 +105,11 @@ const Body = struct {
         // Scroll the visible window so the selection stays on screen even when
         // there are more results than fit (height < results.len).
         const count: u32 = @intCast(content.results.len);
-        const viewport = panel.ViewportWindow.compute(content.selection, count, surface.size.height);
+        // Reserve the notice row so it is never displaced by a full result
+        // viewport (#765).
+        const notice_rows: u16 = if (content.notice.len > 0) 1 else 0;
+        const list_height = surface.size.height -| notice_rows;
+        const viewport = panel.ViewportWindow.compute(content.selection, count, list_height);
         var row: u16 = 0;
         while (row < viewport.visible_height and viewport.start_index + row < count) : (row += 1) {
             const index = viewport.start_index + row;
@@ -121,9 +125,11 @@ const Body = struct {
                 .palette = p,
             });
         }
-        if (content.notice.len > 0 and row < surface.size.height) {
-            try panel.lineAt(&surface, row, "! ", ctx, false, 0, p);
-            try panel.lineAt(&surface, row, content.notice, ctx, false, 2, p);
+        const result_rows: u16 = @intCast(viewport.end_index - viewport.start_index);
+        const notice_row = result_rows;
+        if (content.notice.len > 0 and notice_row < surface.size.height) {
+            try panel.lineAt(&surface, notice_row, "! ", ctx, false, 0, p);
+            try panel.lineAt(&surface, notice_row, content.notice, ctx, false, 2, p);
         }
         return surface;
     }

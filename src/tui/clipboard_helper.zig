@@ -32,7 +32,15 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
         const buf = try tools_common.normalizeDisplayText(app.gpa, text);
         normalized = buf;
         break :blk buf;
-    } else std.mem.trim(u8, text, "\r\n");
+    } else blk: {
+        // Single-line targets: replace interior CR/LF with spaces instead of
+        // only trimming the edges, so a multiline clipboard can't inject
+        // newlines into a filter, key, URL, or rename buffer (#778).
+        const buf = try app.gpa.alloc(u8, text.len);
+        for (text, 0..) |c, i| buf[i] = if (c == '\r' or c == '\n') ' ' else c;
+        normalized = buf;
+        break :blk std.mem.trim(u8, buf, " \t");
+    };
     defer if (normalized) |buf| app.gpa.free(buf);
     if (clean_text.len == 0) return;
 

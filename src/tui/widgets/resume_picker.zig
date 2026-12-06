@@ -524,12 +524,46 @@ fn flatVisibleCount(summaries: []const session_mod.SessionSummary, filter: []con
     return count;
 }
 
-pub fn selectedSummary(summaries: []const session_mod.SessionSummary, filter: []const u8, folded_projects: []const []const u8, selection: u32, group_by: app_state.NavState.ResumeGroupBy) ?*const session_mod.SessionSummary {
+pub fn selectedSummary(gpa: std.mem.Allocator, io: std.Io, summaries: []const session_mod.SessionSummary, filter: []const u8, folded_projects: []const []const u8, selection: u32, group_by: app_state.NavState.ResumeGroupBy) ?*const session_mod.SessionSummary {
+    const now_ms = if (group_by == .date) std.Io.Clock.now(.real, io).toMilliseconds() else 0;
     return switch (group_by) {
         .flat => selectedFlatSummary(summaries, filter, selection),
         .project => selectedProjectSummary(summaries, filter, folded_projects, selection),
-        .date => selectedFlatSummary(summaries, filter, selection),
+        .date => selectedDateSummary(gpa, summaries, filter, selection, now_ms),
     };
+}
+
+/// Resolve a selected row in date-grouped mode. The row list inserts a header
+/// per non-empty date bucket, so session rows are offset by the headers that
+/// precede them (#764) — mirror `buildDate` exactly.
+fn selectedDateSummary(gpa: std.mem.Allocator, summaries: []const session_mod.SessionSummary, filter: []const u8, selection: u32, now_ms: i64) ?*const session_mod.SessionSummary {
+    var buckets: [6]std.ArrayListUnmanaged(*const session_mod.SessionSummary) = .{
+        .empty, .empty, .empty, .empty, .empty, .empty,
+    };
+    defer for (&buckets) |*bucket| bucket.deinit(gpa);
+
+    for (summaries) |*summary| {
+        if (!matches(summary, filter)) continue;
+        const bucket = dateBucket(now_ms, summary.updated_at_ms);
+        buckets[@intFromEnum(bucket)].append(gpa, summary) catch return null;
+    }
+
+    var row: u32 = 0;
+    for (&buckets) |*bucket| {
+        if (bucket.items.len == 0) continue;
+        std.mem.sort(*const session_mod.SessionSummary, bucket.items, {}, struct {
+            fn desc(_: void, a: *const session_mod.SessionSummary, b: *const session_mod.SessionSummary) bool {
+                return a.updated_at_ms > b.updated_at_ms;
+            }
+        }.desc);
+        if (row == selection) return null; // A bucket header, not a session.
+        row += 1;
+        for (bucket.items) |summary| {
+            if (row == selection) return summary;
+            row += 1;
+        }
+    }
+    return null;
 }
 
 fn selectedProjectSummary(summaries: []const session_mod.SessionSummary, filter: []const u8, folded_projects: []const []const u8, selection: u32) ?*const session_mod.SessionSummary {
@@ -721,7 +755,26 @@ test "session tree counts project rows and folds children" {
     try std.testing.expectEqual(@as(u32, 5), visibleCount(std.testing.io, &summaries, "", &.{}, .project));
     try std.testing.expectEqual(@as(u32, 3), visibleCount(std.testing.io, &summaries, "", &.{"/repo/a"}, .project));
     try std.testing.expect(selectedProject(&summaries, "", &.{}, 0) != null);
-    try std.testing.expect(selectedSummary(&summaries, "", &.{}, 1, .project) != null);
+    try std.testing.expect(selectedSummary(std.testing.allocator, std.testing.io, &summaries, "", &.{}, 1, .project) != null);
+}
+
+test "selectedSummary date mode accounts for bucket headers (#764)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const now_ms = std.Io.Clock.now(.real, io).toMilliseconds();
+    const day_ms = 24 * 60 * 60 * 1000;
+    // Bucket order is today, yesterday, this week, … — the This Week header
+    // sits above its session, offsetting the selection from the flat index.
+    var summaries = [_]session_mod.SessionSummary{
+        .{ .id = @constCast("week"), .title = @constCast("week"), .cwd = @constCast("/repo"), .created_at_ms = 0, .updated_at_ms = now_ms - 3 * day_ms, .leaf_entry_id = null, .model_provider = null, .model_id = null, .reasoning_effort = null },
+        .{ .id = @constCast("today"), .title = @constCast("today"), .cwd = @constCast("/repo"), .created_at_ms = 0, .updated_at_ms = now_ms, .leaf_entry_id = null, .model_provider = null, .model_id = null, .reasoning_effort = null },
+    };
+
+    // Rows: Today header (0), today session (1), This Week header (2), week session (3).
+    try std.testing.expect(selectedSummary(gpa, io, &summaries, "", &.{}, 0, .date) == null);
+    try std.testing.expectEqualStrings("today", selectedSummary(gpa, io, &summaries, "", &.{}, 1, .date).?.id);
+    try std.testing.expect(selectedSummary(gpa, io, &summaries, "", &.{}, 2, .date) == null);
+    try std.testing.expectEqualStrings("week", selectedSummary(gpa, io, &summaries, "", &.{}, 3, .date).?.id);
 }
 
 /// Ellipsized row label via the shared fitter (`text_fit.truncateEnd`).

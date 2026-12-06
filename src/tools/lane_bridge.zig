@@ -45,6 +45,10 @@ pub const Request = struct {
     review_id: ?[]const u8 = null,
     steer: ?[]const u8 = null,
     requester: *anyopaque,
+    /// Monotonic id assigned under the bridge mutex when the request is
+    /// posted. Lets the async-worktree owner check match a request by
+    /// lifetime rather than by stack address, which can be reused (ABA) (#767).
+    serial: u64 = 0,
     /// Written by the UI's `service` when the handler resolves this request;
     /// the waiting worker wakes once it is non-null. Not part of the public
     /// request payload — the bridge uses it to hand back the response.
@@ -86,6 +90,8 @@ pub const LaneBridge = struct {
     /// request and leave it blocked forever.
     pending: ?*Request = null,
     last: ?*Request = null,
+    /// Monotonic source for `Request.serial`, bumped under `mutex`.
+    next_serial: u64 = 0,
 
     /// Worker-side: post a request and block until the UI resolves it.
     /// Returns `error.Canceled` when the owning future is cancelled (turn
@@ -94,6 +100,8 @@ pub const LaneBridge = struct {
     pub fn request(self: *LaneBridge, io: std.Io, req: *Request) error{Canceled}!Response {
         self.mutex.lock(io) catch return error.Canceled;
         defer self.mutex.unlock(io);
+        self.next_serial +%= 1;
+        req.serial = self.next_serial;
         // Append to the in-flight list; each request waits on its OWN
         // response field, so concurrent requesters never clobber each other.
         req.next = null;
@@ -101,7 +109,12 @@ pub const LaneBridge = struct {
         self.last = req;
         while (req.response == null) {
             self.condition.wait(io, &self.mutex) catch {
+                // A cancelled wait can race a service that already resolved
+                // this request: return the response instead of leaking the
+                // UI-allocated `Response.text` (#767).
+                const maybe_resp = req.response;
                 _ = self.remove(req);
+                if (maybe_resp) |resp| return resp;
                 return error.Canceled;
             };
         }
@@ -136,6 +149,18 @@ pub const LaneBridge = struct {
         var cur = self.pending;
         while (cur) |c| {
             if (@as(*const anyopaque, c) == req) return true;
+            cur = c.next;
+        }
+        return false;
+    }
+
+    /// Serial-based counterpart of `containsPendingLocked`, immune to stack
+    /// address reuse by an unrelated request (ABA) (#767).
+    pub fn containsPendingSerialLocked(self: *const LaneBridge, serial: u64) bool {
+        if (serial == 0) return false;
+        var cur = self.pending;
+        while (cur) |c| {
+            if (c.serial == serial) return true;
             cur = c.next;
         }
         return false;

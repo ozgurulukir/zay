@@ -271,7 +271,6 @@ pub fn mergeLane(app: *App, source: lanes_util.MergeSource, dest: *Thread) !void
         const src_lane = app.threads.slice()[si];
         if (src_lane.turn.isActive() or src_lane.cancel_job != null) return error.InFlightTurn;
     }
-    try clearWorkspaceBorrowForPath(app, source.path);
     const dest_dir = laneMergeDir(app, dest) orelse return error.NoActiveRuntime;
 
     if (try vcs.workingTreeDirty(app.gpa, app.io, source.path)) {
@@ -291,6 +290,12 @@ pub fn mergeLane(app: *App, source: lanes_util.MergeSource, dest: *Thread) !void
         .conflict => return error.MergeConflict,
         .ok => {},
     }
+
+    // Release the source lane's workspace borrow only after the merge
+    // succeeded. Clearing it before the dirty checks/merge left it cleared on
+    // any early return, so later tool batches silently ran at the repo root
+    // while the UI still showed the lane (#767).
+    try clearWorkspaceBorrowForPath(app, source.path);
 
     app.thread = dest;
     if (source.active_index) |si| {

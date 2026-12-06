@@ -3,6 +3,8 @@
 //! `_pm/Projects/tui-domain-extract`).
 
 const std = @import("std");
+
+const log = std.log.scoped(.lanes);
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
@@ -622,19 +624,39 @@ fn createLaneWorktree(app: *App, repo: []const u8, home: []const u8) !struct { b
     std.Io.Dir.cwd().createDirPath(app.io, parent) catch {};
     const dest = try std.fs.path.join(app.gpa, &.{ parent, id[0..] });
     errdefer app.gpa.free(dest);
-    try vcs.worktreeAdd(app.gpa, app.io, repo, dest, branch);
+    vcs.worktreeAdd(app.gpa, app.io, repo, dest, branch) catch |err| {
+        // A failed `git worktree add` can leave a partial checkout dir and a
+        // `zay/<id>` branch behind; roll them back so no phantom parked lane
+        // surfaces later (#767).
+        rollbackLaneWorktree(app, repo, dest, branch);
+        return err;
+    };
     app.invalidateParkedLanesCache();
     return .{ .branch = branch, .dest = dest };
 }
 
 pub fn cancelAsyncWorktreeJob(app: *App) void {
     if (app.async_worktree_job) |job| {
-        job.join();
-        // Roll back unconditionally: a failed `git worktree add` can leave a
-        // partial checkout dir and a `zay/<id>` branch behind. The helper is
-        // best-effort and harmless when nothing was created.
-        rollbackLaneWorktree(app, job.repo, job.dest, job.branch);
-        job.deinit();
+        job.requestCancel();
+        // Bounded wait: a wedged `git worktree add` (network filesystem, stale
+        // lock) must not hang app shutdown forever. After the deadline, detach
+        // the job instead of joining it (#767).
+        const started = std.Io.Timestamp.now(app.io, .awake);
+        while (!job.done.load(.acquire)) {
+            const elapsed = started.durationTo(std.Io.Timestamp.now(app.io, .awake)).nanoseconds;
+            if (elapsed >= 2 * std.time.ns_per_s) break;
+            app.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        if (job.done.load(.acquire)) {
+            job.join();
+            // Roll back unconditionally: a failed `git worktree add` can leave a
+            // partial checkout dir and a `zay/<id>` branch behind. The helper is
+            // best-effort and harmless when nothing was created.
+            rollbackLaneWorktree(app, job.repo, job.dest, job.branch);
+            job.deinit();
+        } else {
+            log.warn("worktree job still running after cancel deadline; detaching at shutdown", .{});
+        }
         app.async_worktree_job = null;
     }
 }
@@ -647,13 +669,20 @@ const WorktreePollResult = union(enum) {
 
 fn pollOrStartWorktree(app: *App, repo: []const u8, req: *const lane_bridge.Request) WorktreePollResult {
     if (app.async_worktree_job) |job| {
-        if (job.owner_req != @as(*const anyopaque, req)) {
+        const same_owner = if (job.owner_serial != 0 and req.serial != 0)
+            job.owner_serial == req.serial
+        else
+            job.owner_req == @as(*const anyopaque, req);
+        if (!same_owner) {
             // A different request owns the in-flight job. If that owner has
             // vanished (its turn was cancelled mid-provisioning) the job would
             // wedge every later spawn/create forever — roll it back and clear
             // it, then fall through to start a fresh job for this request.
             const owner_pending = if (app.lane_bridge) |bridge|
-                bridge.containsPendingLocked(job.owner_req)
+                if (job.owner_serial != 0)
+                    bridge.containsPendingSerialLocked(job.owner_serial)
+                else
+                    bridge.containsPendingLocked(job.owner_req)
             else
                 false;
             if (owner_pending) return .pending;
@@ -718,6 +747,7 @@ fn pollOrStartWorktree(app: *App, repo: []const u8, req: *const lane_bridge.Requ
     const job = WorktreeJob.start(app.gpa, app.io, repo, dest, branch, req) catch |err| {
         return .{ .failed = failResp(app.gpa, "lane: worktree create failed: {s}\n", .{@errorName(err)}) };
     };
+    job.owner_serial = req.serial;
     app.async_worktree_job = job;
     return .pending;
 }
@@ -1732,7 +1762,10 @@ pub fn deliverPendingLaneCompletions(app: *App) !bool {
             lane.completion_delivered = true;
             continue;
         }
-        if (spawner.turn.state != .idle) continue; // back-pressure: wait
+        // Back-pressure: wait for the spawner to be truly idle. `cancel_job`
+        // guards the post-interrupt window where `turn.state` already reads
+        // idle but the old worker is still unwinding (#766).
+        if (spawner.turn.state != .idle or spawner.cancel_job != null) continue;
         if (lane.review_run != null) {
             if (deliverReviewCompletion(app, lane, spawner)) changed = true;
             continue;
