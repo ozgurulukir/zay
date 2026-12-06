@@ -276,10 +276,20 @@ fn stubImagesInUserMessage(gpa: std.mem.Allocator, msg: ai.ChatMessage) !ai.Chat
         blocks.deinit(gpa);
     }
 
+    // Only pair by position when the marker count exactly matches the image
+    // block count. A user-spoofed literal marker would otherwise shift the
+    // pairing and direct the model at the wrong file; on any mismatch fall
+    // back to src-less stubs (#775).
+    var image_blocks: usize = 0;
+    for (msg.user.content) |block| {
+        if (block == .image) image_blocks += 1;
+    }
+    const pair_by_position = srcs.items.len == image_blocks;
+
     var image_index: usize = 0;
     for (msg.user.content) |block| {
         if (block == .image) {
-            const src: ?[]const u8 = if (image_index < srcs.items.len) srcs.items[image_index] else null;
+            const src: ?[]const u8 = if (pair_by_position and image_index < srcs.items.len) srcs.items[image_index] else null;
             image_index += 1;
             const stub = try makeImageStub(gpa, block.image, src);
             errdefer gpa.free(stub);

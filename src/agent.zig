@@ -231,10 +231,27 @@ pub const Agent = struct {
     /// Replace the one in-memory system prompt at a turn boundary. System
     /// messages are reconstructed on resume and are never persisted.
     pub fn replaceSystem(self: *Agent, content: []const u8) !void {
+        const replacement = try self.prepareSystemMessage(content);
+        self.applySystemMessage(replacement);
+    }
+
+    /// Build the owned system message without mutating the cache, so callers
+    /// can update the wire client first and then install it infallibly — no
+    /// OOM window can leave the client and the cached history diverged (#775).
+    pub fn prepareSystemMessage(self: *Agent, content: []const u8) !ai.ChatMessage {
         const blocks = try self.gpa.alloc(ai.ContentBlock, 1);
         errdefer self.gpa.free(blocks);
-        blocks[0] = .{ .text = .{ .text = try self.gpa.dupe(u8, content) } };
-        self.context_manager.replaceSystem(.{ .system = .{ .content = blocks } });
+        const text = try self.gpa.dupe(u8, content);
+        errdefer self.gpa.free(text);
+        blocks[0] = .{ .text = .{ .text = text } };
+        return .{ .system = .{ .content = blocks } };
+    }
+
+    /// Install a message from `prepareSystemMessage`. Infallible; takes
+    /// ownership of `replacement`.
+    pub fn applySystemMessage(self: *Agent, replacement: ai.ChatMessage) void {
+        assert(replacement == .system);
+        self.context_manager.replaceSystem(replacement);
     }
 
     pub fn deinit(self: *Agent) void {

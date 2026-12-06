@@ -42,8 +42,13 @@ pub fn reconcilePluginPrompts(self: *AgentRuntime, manager: *const plugin_manage
     errdefer plugin_prompt.deinitAll(self.gpa, prompts);
     const next = try context_assembly.assembleSystemPrompt(self.gpa, self.io, self.base_system_prompt, self.home_dir, self.cwd, self.skills, prompts);
     errdefer self.gpa.free(next);
+    // Build the cached-history replacement BEFORE touching the wire client
+    // so an allocation failure cannot leave the client on the new prompt while
+    // the history still carries the old one (#775).
+    var replacement = try self.agent.prepareSystemMessage(next);
+    errdefer replacement.deinit(self.gpa);
     try self.client.updateSystemPrompt(next);
-    try self.agent.replaceSystem(next);
+    self.agent.applySystemMessage(replacement);
     plugin_prompt.deinitAll(self.gpa, self.plugin_prompts);
     self.plugin_prompts = prompts;
     self.gpa.free(self.system_prompt);
@@ -86,9 +91,13 @@ pub fn refreshSystemPrompt(self: *AgentRuntime, cwd: []const u8) !void {
     }
 
     // The concrete Responses clients own a separate `instructions` copy.
-    // Allocate/update it before mutating the cached Agent history.
+    // Prepare the cached-history replacement first so a failure here leaves
+    // both sides on the old prompt; once the client update succeeds, installing
+    // the cached message cannot fail (#775).
+    var replacement = try self.agent.prepareSystemMessage(next);
+    errdefer replacement.deinit(self.gpa);
     try self.client.updateSystemPrompt(next);
-    try self.agent.replaceSystem(next);
+    self.agent.applySystemMessage(replacement);
 
     self.gpa.free(self.system_prompt);
     self.system_prompt = next;

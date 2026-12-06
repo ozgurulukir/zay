@@ -395,15 +395,14 @@ pub fn handleLengthCut(self: *Agent, listener: anytype, already_continued: bool)
 pub fn reconcileUnresolvedToolCalls(self: *Agent, result_text: []const u8, display_label: []const u8) !void {
     const history = self.context_manager.items();
 
+    // Reconcile only the trailing turn: any dangling call from an earlier
+    // turn was already filled in at that turn's boundary, so scanning the
+    // whole history on every submitted prompt is wasted work (#775). Walk
+    // backwards from the tail, accumulating matched ids; a tool result can
+    // only follow its call, so ids seen so far are exactly the results after
+    // the current assistant message.
     var resolved = std.StringHashMap(void).init(self.gpa);
     defer resolved.deinit();
-    try resolved.ensureTotalCapacity(@intCast(history.len));
-    for (history) |message| {
-        switch (message) {
-            .tool => |t| try resolved.put(t.call_id.slice(), {}),
-            else => {},
-        }
-    }
 
     // Copy the unmatched ids out before appending — `appendPersisted` may
     // realloc the message array, invalidating slices into it.
@@ -412,8 +411,11 @@ pub fn reconcileUnresolvedToolCalls(self: *Agent, result_text: []const u8, displ
         for (missing.items) |id| self.gpa.free(id);
         missing.deinit(self.gpa);
     }
-    for (history) |message| {
-        switch (message) {
+    var index: usize = history.len;
+    while (index > 0) {
+        index -= 1;
+        switch (history[index]) {
+            .tool => |t| try resolved.put(t.call_id.slice(), {}),
             .assistant => |a| {
                 for (a.content) |block| {
                     if (block != .tool_call) continue;
@@ -421,9 +423,13 @@ pub fn reconcileUnresolvedToolCalls(self: *Agent, result_text: []const u8, displ
                     try missing.append(self.gpa, try self.gpa.dupe(u8, block.tool_call.call_id.slice()));
                 }
             },
-            else => continue,
+            // The turn boundary: older calls were reconciled previously.
+            .user => break,
+            else => {},
         }
     }
+    // Backward discovery produced newest-first; restore call order.
+    std.mem.reverse([]u8, missing.items);
 
     for (missing.items) |id| {
         const blocks = try self.gpa.alloc(ai.ContentBlock, 1);

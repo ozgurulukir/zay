@@ -80,17 +80,48 @@ pub fn hasQueuedMessages(self: *Agent) bool {
 }
 
 pub fn drainQueuedUserMessage(self: *Agent, steer_only: bool) !u32 {
-    const peeked = (try peekQueuedUserMessage(self, steer_only)) orelse return 0;
-    defer self.gpa.free(peeked.prompt);
-    // Raw (machine-generated) messages bypass `@`-mention expansion and skill
-    // prefixing so their body is never reinterpreted; user-typed prompts go
-    // through the full expansion path. Only pop after insertion succeeds so
-    // an error never drops the queued prompt (#543).
-    if (peeked.raw) try self.addUser(peeked.prompt) else try self.addUserPrompt(peeked.prompt);
-    if (takeQueuedUserMessage(self, peeked.seq)) |popped| {
-        self.gpa.free(popped.prompt);
+    // Take the entry BEFORE inserting it into history. The old peek→insert→
+    // take order left the prompt in the conversation when a concurrent
+    // clearQueue won the sequence check (#775). Once popped, the message is
+    // already being delivered, so clearQueue cancels only the still-queued
+    // remainder; re-queue on an insertion failure so OOM never loses it.
+    const popped = takeQueuedUserMessageForDelivery(self, steer_only) orelse return 0;
+    if (popped.raw) {
+        self.addUser(popped.prompt) catch |err| {
+            requeueFront(self, popped);
+            return err;
+        };
+    } else {
+        self.addUserPrompt(popped.prompt) catch |err| {
+            requeueFront(self, popped);
+            return err;
+        };
     }
+    self.gpa.free(popped.prompt);
     return 1;
+}
+
+/// Pop the front queued message for delivery (no sequence check needed: the
+/// entry is removed atomically, so a concurrent `clearQueue` cannot cancel it
+/// after it was observed). A `steer_only` drain leaves a non-steer front in
+/// place.
+fn takeQueuedUserMessageForDelivery(self: *Agent, steer_only: bool) ?QueuedUserMessage {
+    self.message_queue_mutex.lockUncancelable(self.io);
+    defer self.message_queue_mutex.unlock(self.io);
+    const front = self.message_queue.peek(&self.message_queue_storage) orelse return null;
+    if (steer_only and !front.steer) return null;
+    return self.message_queue.pop(&self.message_queue_storage);
+}
+
+/// Put a just-popped message back at the front after an insertion failure.
+fn requeueFront(self: *Agent, message: QueuedUserMessage) void {
+    self.message_queue_mutex.lockUncancelable(self.io);
+    defer self.message_queue_mutex.unlock(self.io);
+    // We popped one, so the queue has room; if it somehow does not, the
+    // caller already owns the prompt and it is dropped rather than leaked.
+    if (!self.message_queue.pushFront(&self.message_queue_storage, message)) {
+        self.gpa.free(message.prompt);
+    }
 }
 
 /// Move every queued message into history in FIFO order, returning how many
