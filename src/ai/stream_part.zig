@@ -21,6 +21,8 @@
 
 const std = @import("std");
 
+const log = std.log.scoped(.ai);
+
 /// Upper bounds on a single response stream. Hit either and `next` errors
 /// rather than letting a misbehaving server stream unbounded work.
 pub const chunk_count_max: u32 = 100_000;
@@ -126,7 +128,13 @@ pub const Source = struct {
                 .skip => continue,
                 .done => {
                     self.saw_done = true;
-                    if (has_data) return try event_buf.toOwnedSlice(gpa);
+                    if (has_data and isJsonBalanced(event_buf.items)) return try event_buf.toOwnedSlice(gpa);
+                    if (has_data) {
+                        // An unbalanced buffer at [DONE] would hard-fail the
+                        // turn's JSON parse after content already streamed;
+                        // drop it with a warn instead (#770).
+                        log.warn("stream: dropping unbalanced payload at [DONE] bytes={d}", .{event_buf.items.len});
+                    }
                     event_buf.deinit(gpa);
                     return null;
                 },

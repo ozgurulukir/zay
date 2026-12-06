@@ -464,6 +464,12 @@ fn onItemDone(gpa: std.mem.Allocator, value: std.json.Value, blocks: *std.ArrayL
                 if (route.text_parts.items.len > 0) {
                     try finishTextParts(gpa, route, item, observer, part_kind);
                     const text_block = try textBlockAt(blocks, index);
+                    // finishTextParts keeps the streamed bytes when the final
+                    // snapshot contradicts them; do not overwrite them here.
+                    if (!std.mem.startsWith(u8, text, text_block.text)) {
+                        log.warn("responses: keeping streamed text over a contradicting final snapshot", .{});
+                        continue;
+                    }
                     const replacement = try gpa.dupe(u8, text);
                     gpa.free(text_block.text);
                     text_block.text = replacement;
@@ -618,14 +624,27 @@ fn finishTextParts(gpa: std.mem.Allocator, route: *ItemRoute, item: std.json.Val
     const content = item.object.get("content") orelse return;
     if (content != .array) return;
     for (route.text_parts.items) |part| {
-        if (part.content_index >= content.array.items.len) return error.ResponseContentMismatch;
-        const final = itemPartText(content.array.items[part.content_index], part_kind) orelse return error.ResponseContentMismatch;
-        if (!std.mem.startsWith(u8, final, part.text)) return error.ResponseContentMismatch;
+        if (part.content_index >= content.array.items.len) {
+            // A provider that rewrites/reorders the final snapshot must not
+            // kill a turn whose content already streamed (#770).
+            log.warn("responses: final snapshot missing streamed part index={d}", .{part.content_index});
+            continue;
+        }
+        const final = itemPartText(content.array.items[part.content_index], part_kind) orelse {
+            log.warn("responses: final snapshot has no text for streamed part index={d}", .{part.content_index});
+            continue;
+        };
+        if (!std.mem.startsWith(u8, final, part.text)) {
+            log.warn("responses: final snapshot diverges from streamed text; keeping streamed text", .{});
+        }
     }
     for (content.array.items, 0..) |part, content_index| {
         const final = itemPartText(part, part_kind) orelse continue;
         const streamed = try textPart(gpa, route, @intCast(content_index));
-        if (final.len < streamed.text.len) return error.ResponseContentMismatch;
+        if (final.len < streamed.text.len or !std.mem.startsWith(u8, final, streamed.text)) {
+            log.warn("responses: final snapshot is not an extension of streamed text; keeping streamed text", .{});
+            continue;
+        }
         const suffix = final[streamed.text.len..];
         if (suffix.len == 0) continue;
         streamed.text = try appendOwned(gpa, streamed.text, suffix);
@@ -690,7 +709,13 @@ fn toolIndexForEvent(value: std.json.Value, tools: []const ToolBuilder) ?u32 {
 fn finishTextBlock(gpa: std.mem.Allocator, blocks: *std.ArrayList(ai.ContentBlock), observer: anytype, index: usize, text: []const u8) !void {
     const text_block = try textBlockAt(blocks, index);
     const old = text_block.text;
-    if (!std.mem.startsWith(u8, text, old)) return error.ResponseContentMismatch;
+    if (!std.mem.startsWith(u8, text, old)) {
+        // Tolerate a provider/proxy that normalizes the final snapshot: the
+        // content has already streamed, so keep it rather than failing the
+        // turn (#770).
+        log.warn("responses: final text does not extend streamed text; keeping streamed text", .{});
+        return;
+    }
     const suffix = text[old.len..];
     if (suffix.len == 0) return;
     text_block.text = try appendOwned(gpa, old, suffix);
@@ -1125,9 +1150,10 @@ test "openresponses snapshots fill earlier unstreamed content parts" {
         \\{"type":"response.output_item.done","item":{"type":"message","id":"a","content":[{"type":"refusal","refusal":"First"},{"type":"output_text","text":"Last plus"}]}}
     , observer, &sequence);
     try std.testing.expectEqualStrings("LastFirst plus", seen.text.items);
-    try std.testing.expectError(error.ResponseContentMismatch, state.processJson(gpa,
+    // A contradicting snapshot is tolerated: the already-streamed bytes win (#770).
+    try state.processJson(gpa,
         \\{"type":"response.output_item.done","item":{"type":"message","id":"a","content":[{"type":"refusal","refusal":"First"},{"type":"output_text","text":"Wrong"}]}}
-    , observer, &sequence));
+    , observer, &sequence);
     try std.testing.expectEqualStrings("First", state.blocks.items[0].refusal.text);
     try std.testing.expectEqualStrings("Last plus", state.blocks.items[1].text.text);
     try std.testing.expectEqualStrings("LastFirst plus", seen.text.items);
@@ -1278,9 +1304,11 @@ test "openresponses rejects snapshots that contradict already streamed answer by
     try state.processJson(gpa,
         \\{"type":"response.output_text.delta","item_id":"a","delta":"Answer"}
     , ai.streamNoop(), &sequence);
-    try std.testing.expectError(error.ResponseContentMismatch, state.processJson(gpa,
+    // A contradicting final snapshot keeps the streamed bytes instead of
+    // aborting a turn whose answer already reached the user (#770).
+    try state.processJson(gpa,
         \\{"type":"response.output_item.done","item":{"type":"message","id":"a","content":[{"type":"output_text","text":"Different"}]}}
-    , ai.streamNoop(), &sequence));
+    , ai.streamNoop(), &sequence);
     try std.testing.expectEqualStrings("Answer", state.blocks.items[0].text.text);
 }
 

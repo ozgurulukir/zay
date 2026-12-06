@@ -121,7 +121,8 @@ pub const Client = struct {
         try watchdog.start(self.core_client.io, &client.stream.stream);
         defer watchdog.stop();
 
-        const headers = try buildHandshakeHeaders(gpa, endpoint.host_header, self.core_client.authorization, self.core_client.config);
+        const authorization = self.core_client.authorization orelse return error.MissingApiKey;
+        const headers = try buildHandshakeHeaders(gpa, endpoint.host_header, authorization, self.core_client.config);
         defer gpa.free(headers);
 
         log.info("codex.websocket.request GET {s} session_id={s}", .{ self.core_client.url, self.core_client.config.session_id });

@@ -59,7 +59,9 @@ pub const Client = struct {
     io: std.Io,
     config: ai.Config,
     url: []u8,
-    authorization: []u8,
+    /// Null for an anonymous request (empty api_key); the transport then
+    /// omits the Authorization header entirely, mirroring the chat client (#770).
+    authorization: ?[]u8,
     tools_json: []u8,
     /// Whether tool definitions carry OpenAI strict structured-outputs mode.
     /// Captured at `init` so `syncToolJson` can rebuild `tools_json`
@@ -84,8 +86,11 @@ pub const Client = struct {
         }
         const url = try responsesUrl(gpa, config.base_url, responses_config);
         errdefer gpa.free(url);
-        const authorization = try std.fmt.allocPrint(gpa, "{s}{s}", .{ http.bearer_prefix, config.api_key });
-        errdefer gpa.free(authorization);
+        const authorization: ?[]u8 = if (config.api_key.len > 0)
+            try std.fmt.allocPrint(gpa, "{s}{s}", .{ http.bearer_prefix, config.api_key })
+        else
+            null;
+        errdefer if (authorization) |a| gpa.free(a);
         var owned_config = config;
         owned_config.base_url = "";
         owned_config.api_key = "";
@@ -150,7 +155,7 @@ pub const Client = struct {
         self.gpa.free(self.config.session_id);
         self.gpa.free(self.config.system_prompt);
         self.gpa.free(self.tools_json);
-        self.gpa.free(self.authorization);
+        if (self.authorization) |a| self.gpa.free(a);
         self.gpa.free(self.url);
         provider_headers.freeHeaders(self.gpa, self.provider_headers_owned);
         self.* = undefined;

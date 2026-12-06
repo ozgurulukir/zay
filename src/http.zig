@@ -20,6 +20,16 @@ pub const media_type_event_stream = "text/event-stream";
 /// RFC 6750 authorization scheme prefix for `Authorization` header values.
 pub const bearer_prefix = "Bearer ";
 
+/// Copy `url` for logging with the query string and fragment removed: a
+/// `base_url` like `https://host/v1?key=secret` must not leak credentials into
+/// persistent logs. Returns an owned copy.
+pub fn redactUrlForLog(gpa: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error![]u8 {
+    var end = url.len;
+    if (std.mem.indexOfScalar(u8, url, '?')) |i| end = @min(end, i);
+    if (std.mem.indexOfScalar(u8, url, '#')) |i| end = @min(end, i);
+    return gpa.dupe(u8, url[0..end]);
+}
+
 /// Log truncation budgets shared by the AI wire clients: request/response
 /// bodies are logged head-first at `log_head_bytes_max`, with up to
 /// `log_tail_bytes_max` recovered past the cut when a tools array is found.
@@ -285,7 +295,9 @@ fn netReadWithSocketTimeout(
         vectors[vector_count] = .{ .base = buffer.ptr, .len = buffer.len };
         vector_count += 1;
     }
-    std.debug.assert(vector_count > 0);
+    // No writable vectors: nothing to read, and a ReleaseFast assert here
+    // would be a no-op (UB if violated). Return explicitly instead (#770).
+    if (vector_count == 0) return 0;
 
     const io: std.Io = .{ .userdata = userdata, .vtable = threaded_vtable };
     var timeout: std.posix.timeval = .{ .sec = 0, .usec = 0 };
@@ -318,7 +330,7 @@ fn netReadWithSocketTimeout(
             .AGAIN => {
                 const elapsed = started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
                 if (elapsed >= timeout_ns) return error.Timeout;
-                const delay_ns = @min(10 * std.time.ns_per_ms, timeout_ns - elapsed);
+                const delay_ns = @min(25 * std.time.ns_per_ms, timeout_ns - elapsed);
                 try io.sleep(.{ .nanoseconds = delay_ns }, .awake);
             },
             .TIMEDOUT => return error.Timeout,
