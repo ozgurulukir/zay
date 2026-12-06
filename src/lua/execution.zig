@@ -91,6 +91,21 @@ pub fn stopped(L: *c.lua_State) bool {
     return data.stop_reason != .none;
 }
 
+/// Mark the dispatch stopped when the Lua heap has grown past the budget.
+/// Shared by the instruction hook and the bridge-side encode walks, which
+/// both need the same "0 means unlimited" and finalizer handling: Lua rejects
+/// GC queries during a finalizer and returns -1, which must not read as an
+/// exhausted budget (#791).
+pub fn checkMemoryLimit(L: *c.lua_State) void {
+    const data = budget(L) orelse return;
+    if (data.stop_reason != .none) return;
+    if (data.memory_limit == 0) return;
+    const mem_kb = c.lua_gc(L, c.LUA_GCCOUNT, @as(c_int, 0));
+    // Lua rejects GC queries during finalizers with -1.
+    if (mem_kb < 0) return;
+    if (@as(usize, @intCast(mem_kb)) * 1024 >= data.memory_limit) data.stop_reason = .memory_limit;
+}
+
 pub fn raiseIfStopped(L: *c.lua_State) void {
     check(L);
     const data = budget(L) orelse return;
@@ -204,6 +219,40 @@ test "execution: budget retrieval and stopped check" {
 
     b.stop_reason = .memory_limit;
     try testing.expect(stopped(L.handle));
+}
+
+test "execution: checkMemoryLimit honors the budget and treats 0 as unlimited" {
+    var L = try State.init();
+    defer L.deinit();
+
+    var b: Budget = .{
+        .instruction_limit = 0,
+        .instruction_count = 0,
+        .memory_limit = 0,
+        .timeout_ms = 0,
+    };
+    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+
+    // 0 means unlimited: a fresh state already sits above a 0-byte ceiling,
+    // so the helper must skip the comparison entirely.
+    checkMemoryLimit(L.handle);
+    try testing.expectEqual(StopReason.none, b.stop_reason);
+
+    // Any non-zero ceiling below the live heap (a fresh Lua state allocates
+    // more than one byte) stops the dispatch.
+    b.memory_limit = 1;
+    checkMemoryLimit(L.handle);
+    try testing.expectEqual(StopReason.memory_limit, b.stop_reason);
+
+    // An already-stopped dispatch keeps its original reason.
+    b.stop_reason = .timeout;
+    checkMemoryLimit(L.handle);
+    try testing.expectEqual(StopReason.timeout, b.stop_reason);
+
+    // No budget attached is a no-op, never a crash.
+    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = null;
+    checkMemoryLimit(L.handle);
+    try testing.expect(budget(L.handle) == null);
 }
 
 test "execution: check handles timeout and atomic cancellation" {
