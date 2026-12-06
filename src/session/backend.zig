@@ -365,7 +365,7 @@ pub const SessionBackend = struct {
 };
 
 /// Resolve a persistent host/machine identifier for roaming session grouping.
-/// Prefer an explicit env override, then the OS machine id, then the hostname.
+/// Prefer an explicit env override, then the hostname, then the OS machine id.
 /// A shared "default-host" silently merges unrelated machines, so it is the
 /// last resort and is logged (#774).
 pub fn resolveHostId(gpa: std.mem.Allocator, io: std.Io, env_map: ?*const std.process.Environ.Map) ![]u8 {
@@ -569,16 +569,21 @@ test "local query infers column type from the first non-NULL row" {
     var backend = try SessionBackend.openLocal(gpa, connection, "test-host", ":memory:");
     defer backend.deinit();
 
-    try backend.exec(io, "create table probe(id integer primary key, value text)", &.{});
+    // No column affinity so the second row keeps its integer type (a TEXT
+    // column would coerce 42 to '42' and the test could not tell the two
+    // implementations apart).
+    try backend.exec(io, "create table probe(id integer primary key, value)", &.{});
     try backend.exec(io, "insert into probe(id, value) values (1, null)", &.{});
-    try backend.exec(io, "insert into probe(id, value) values (2, 'later text')", &.{});
+    try backend.exec(io, "insert into probe(id, value) values (2, 42)", &.{});
 
     var result = try backend.query(io, "select value from probe order by id", &.{});
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 2), result.rows.len);
     try std.testing.expect(result.rows[0][0] == .null);
-    try std.testing.expectEqualStrings("later text", result.rows[1][0].text);
-    try std.testing.expectEqual(ColumnType.text, result.types[0]);
+    try std.testing.expectEqual(@as(i64, 42), result.rows[1][0].int);
+    // First non-NULL cell is the integer 42: a first-cell-only implementation
+    // would see NULL and fall back to the `.null -> .text` coercion instead.
+    try std.testing.expectEqual(ColumnType.int, result.types[0]);
 
     // All-NULL columns have no better answer than text, matching Turso/D1.
     var all_null = try backend.query(io, "select null as empty", &.{});
