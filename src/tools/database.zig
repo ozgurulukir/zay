@@ -257,9 +257,9 @@ fn hasWriteClause(tokens: []const SqlToken) bool {
 fn isSideEffectingCall(tokens: []const SqlToken, index: usize) bool {
     const token = tokens[index];
     if (token.kind != .word) return false;
-    var name = token.text;
-    // `schema.func(...)`: match the trailing component.
-    if (index >= 2 and tokens[index - 1].isSymbol('.') and tokens[index - 2].kind == .word) name = token.text;
+    // `token` is the name component: for `pg_catalog.nextval(...)` it is
+    // already `nextval`, so the schema qualifier needs no special handling.
+    const name = token.text;
     var is_call = false;
     if (index + 1 < tokens.len) is_call = tokens[index + 1].isSymbol('(');
     if (!is_call) return false;
