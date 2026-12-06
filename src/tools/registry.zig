@@ -488,11 +488,18 @@ fn managerWithRichServer(gpa: std.mem.Allocator, io: std.Io) !mcp_mod.McpManager
     const client_mod = @import("../mcp/client.zig");
     var manager = mcp_mod.McpManager.init(gpa);
     errdefer manager.deinit(io);
-    const client = try client_mod.McpClient.init(gpa, "rich", @import("mcp_mock_server").path, &.{"rich_schema"}, null);
+    var client = try client_mod.McpClient.init(gpa, "rich", @import("mcp_mock_server").path, &.{"rich_schema"}, null);
     // addClient consumes the client on every path — including an OOM in the
     // list append, where it deinits the client's owned fields and stops the
     // spawned server (#769). A caller errdefer here would double-free, so
     // ownership transfers at the call.
+    try client.startStdio(io);
+    errdefer client.deinit(io);
+    try client.initialize(io);
+    try client.listTools(io);
+    // Ownership moved intact: the handshake and discovery above ran against a
+    // live client, and the list (or addClient's own failure path) stops the
+    // spawned server from here.
     try manager.addClient(io, client);
     return manager;
 }
