@@ -734,11 +734,11 @@ pub const McpManager = struct {
     /// Poll in-flight refresh jobs and install the completed ones. Called from
     /// the TUI tick. Returns true when any job completed (caller should
     /// re-inject tool schemas and redraw). Install semantics preserve the
-    /// #384 invariants: replace-not-append via `Discovery.replaceAll`, and a
-    /// failed re-discovery surfaces through `setError` on the main thread
-    /// (never from the worker — `setError` stops the transport, which is a
-    /// lifecycle write) while the old cache goes down with the transport per
-    /// the clear-on-stop choke points.
+    /// #384 invariants: replace-not-append via `Discovery.replaceAll`. A
+    /// failed re-discovery keeps the old cache for transient errors, but a
+    /// terminal transport failure surfaces through `setError` on the main
+    /// thread (never from the worker — `setError` stops the transport, which
+    /// is a lifecycle write) so reconciliation can relaunch the server.
     pub fn drainToolRefreshes(self: *McpManager, io: std.Io) bool {
         var completed = false;
         var i: usize = 0;
@@ -812,12 +812,16 @@ pub const McpManager = struct {
                 job.fresh = .empty;
             },
             .failed => {
-                // The log trail the old synchronous path kept (#385 review) —
-                // the lifecycle failure itself is UI-visible, the warn is for
-                // the log archaeologist.
                 const err = job.err orelse error.McpInvalidToolsResponse;
-                log.warn("MCP '{s}': list_changed re-discovery failed err={s}", .{ target.name, @errorName(err) });
-                target.setError(io, "list_changed re-discovery failed: {s}", .{@errorName(err)});
+                // A dead transport must still fail the client so config
+                // reconciliation relaunches it (#384). A malformed page or a
+                // slow server is transient: keep the cached tools (#769).
+                if (isTerminalRefreshError(err)) {
+                    log.warn("MCP '{s}': list_changed re-discovery failed err={s}; failing client for reconnect", .{ target.name, @errorName(err) });
+                    target.setError(io, "list_changed re-discovery failed: {s}", .{@errorName(err)});
+                } else {
+                    log.warn("MCP '{s}': list_changed re-discovery failed err={s}; keeping previous tool cache", .{ target.name, @errorName(err) });
+                }
             },
         }
     }
@@ -843,6 +847,25 @@ pub const McpManager = struct {
 /// Result of an async tool-refresh worker. The worker only fills the job's
 /// private fields; the main thread installs the outcome.
 const RefreshResult = enum { ok, failed };
+
+/// A refresh failure that means the transport itself is gone must fail the
+/// client so reconciliation relaunches it. Malformed pages, oversized
+/// responses, and timeouts are transient: the previous tool cache survives.
+fn isTerminalRefreshError(err: anyerror) bool {
+    return switch (err) {
+        error.McpServerCrashed,
+        error.McpSessionExpired,
+        error.NotConnected,
+        error.EndOfStream,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.ConnectionResetByPeer,
+        error.ConnectionRefused,
+        error.BrokenPipe,
+        => true,
+        else => false,
+    };
+}
 
 /// One in-flight background tools/list re-discovery (#385). Owned by the
 /// manager; the worker runs `listToolsFresh` on the LIVE client (stdio
@@ -1715,7 +1738,22 @@ test "launchToolRefresh initializes every RefreshJob field" {
     try std.testing.expect(!job.done.load(.acquire));
 }
 
-test "McpManager tool refresh failure marks the client failed at drain and recovers" {
+test "refresh failure classification separates dead transports from bad pages" {
+    const terminal = [_]anyerror{
+        error.McpServerCrashed,      error.McpSessionExpired, error.NotConnected,
+        error.EndOfStream,           error.ReadFailed,        error.WriteFailed,
+        error.ConnectionResetByPeer, error.ConnectionRefused, error.BrokenPipe,
+    };
+    for (terminal) |err| try std.testing.expect(isTerminalRefreshError(err));
+
+    const transient = [_]anyerror{
+        error.McpInvalidToolsResponse, error.RefreshTimedOut,        error.Timeout,
+        error.McpResponseTooLarge,     error.McpStreamTooManyEvents, error.OutOfMemory,
+    };
+    for (transient) |err| try std.testing.expect(!isTerminalRefreshError(err));
+}
+
+test "McpManager fails a dead refresh client so reconciliation relaunches it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var manager = McpManager.init(gpa);
@@ -1733,12 +1771,8 @@ test "McpManager tool refresh failure marks the client failed at drain and recov
     try drainUntilConnected(&manager, io);
     const client = manager.clients.items[0];
 
-    // Kill the child process directly (the client's own lifecycle stays
-    // `.connected`) while the refresh worker is inside its request: the
-    // worker fails loudly, and the DRAIN (main thread) — never the worker —
-    // routes the failure through setError, failing the lifecycle. (Calling
-    // `stop` here would disable the client, and the drain would discard the
-    // outcome instead of exercising the failure arm.)
+    // Killing the child is a terminal transport failure: the drain must fail
+    // the lifecycle so config reconciliation relaunches it (#384).
     client.discovery.storeRefreshPending();
     manager.launchToolRefresh(io, "die-refresh");
     try io.sleep(.fromMilliseconds(50), .awake);
@@ -1750,9 +1784,6 @@ test "McpManager tool refresh failure marks the client failed at drain and recov
         .failed => |f| try std.testing.expect(std.mem.indexOf(u8, f.reason, "list_changed re-discovery failed") != null),
         else => return error.UnexpectedLifecycle,
     }
-
-    // The #384 recovery contract extends to the async path: still enabled
-    // in config, the reconcile relaunches a connect for the failed server.
     manager.syncFromConfigEx(io, &cfg);
     try std.testing.expect(manager.hasPendingConnects());
     try drainUntilConnected(&manager, io);
@@ -1760,6 +1791,44 @@ test "McpManager tool refresh failure marks the client failed at drain and recov
     try std.testing.expectEqual(@as(usize, 1), manager.clients.items[0].discovery.tools.items.len);
 }
 
+test "McpManager keeps the previous tool cache on a transient refresh failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var manager = McpManager.init(gpa);
+    defer manager.deinit(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var servers = try arena.alloc(config_mod.McpServerConfig, 1);
+    servers[0] = try mockStdioConfig(arena, "transient-refresh", "slow");
+    var cfg: config_mod.Config = .{ .mcp_servers = servers };
+
+    manager.syncFromConfigEx(io, &cfg);
+    try drainUntilConnected(&manager, io);
+    const client = manager.clients.items[0];
+    try std.testing.expectEqual(@as(usize, 1), client.discovery.tools.items.len);
+
+    // Install a transient failure outcome directly: the worker produced no
+    // fresh tools and only a malformed-page error.
+    const job = try gpa.create(RefreshJob);
+    defer gpa.destroy(job);
+    const client_name = try gpa.dupe(u8, "transient-refresh");
+    defer gpa.free(client_name);
+    job.* = .{
+        .gpa = gpa,
+        .io = io,
+        .client_name = client_name,
+        .client = client,
+        .err = error.McpInvalidToolsResponse,
+        .future = undefined,
+    };
+    manager.installRefreshResult(job, .failed, io);
+
+    try std.testing.expectEqual(client_mod.ServerStatus.connected, client.status());
+    try std.testing.expectEqual(@as(usize, 1), client.discovery.tools.items.len);
+}
 test "McpManager discards a refresh outcome when the client is disconnected mid-flight" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

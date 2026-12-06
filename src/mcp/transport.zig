@@ -254,6 +254,34 @@ pub fn readSseResponse(
         notifications,
         sse_notification_max,
         sse_notification_bytes_max,
+        null,
+        null,
+        0,
+    );
+}
+
+/// Request-scoped variant: a server that emits one keep-alive just before the
+/// per-recv timeout can otherwise keep an SSE request alive forever. The
+/// deadline is checked once per SSE line so it bounds the whole request, not
+/// just a single recv (#769).
+pub fn readSseResponseWithTimeout(
+    gpa: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    request_id: i64,
+    notifications: *std.ArrayList(Notification),
+    io: std.Io,
+    timeout_ms: u32,
+) ![]u8 {
+    return readSseResponseBounded(
+        gpa,
+        reader,
+        request_id,
+        notifications,
+        sse_notification_max,
+        sse_notification_bytes_max,
+        std.Io.Timestamp.now(io, .awake),
+        io,
+        @as(i96, timeout_ms) * std.time.ns_per_ms,
     );
 }
 
@@ -267,6 +295,9 @@ fn readSseResponseBounded(
     notifications: *std.ArrayList(Notification),
     notification_count_max: u32,
     notification_bytes_max: usize,
+    deadline_start: ?std.Io.Timestamp,
+    deadline_io: ?std.Io,
+    timeout_ns: i96,
 ) ![]u8 {
     var event_type: std.ArrayList(u8) = .empty;
     defer event_type.deinit(gpa);
@@ -277,6 +308,10 @@ fn readSseResponseBounded(
     var notifications_seen: u32 = 0;
     var notification_bytes_total: usize = 0;
     while (events_seen < sse_event_max) {
+        if (deadline_start) |start| {
+            const now = std.Io.Timestamp.now(deadline_io.?, .awake);
+            if (start.durationTo(now).nanoseconds >= timeout_ns) return error.Timeout;
+        }
         const line = (try readSseLine(gpa, reader, sse_data_bytes_max)) orelse return error.McpStreamEndedEarly;
         defer gpa.free(line);
         switch (classifySseLine(line)) {
@@ -720,7 +755,7 @@ test "readSseResponse aborts when notification bytes flood past the aggregate by
         for (notifications.items) |*n| n.deinit(gpa);
         notifications.deinit(gpa);
     }
-    try std.testing.expectError(error.McpStreamTooLarge, readSseResponseBounded(gpa, &reader, 1, &notifications, sse_notification_max, bytes_max));
+    try std.testing.expectError(error.McpStreamTooLarge, readSseResponseBounded(gpa, &reader, 1, &notifications, sse_notification_max, bytes_max, null, null, 0));
 }
 
 test "formatRequest and formatNotification reject raw newlines in params_json (#631)" {
