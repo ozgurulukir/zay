@@ -173,7 +173,14 @@ fn readStdioLineBounded(
 /// the caller's capture bracket (request_mutex held) — no new locking — and
 /// callers swallow the error so a write failure never masks the read
 /// outcome.
-fn replyMethodNotFound(client: *McpClient, io: std.Io, stdin_file: std.Io.File, message: std.json.Value) !void {
+fn replyMethodNotFound(
+    client: *McpClient,
+    io: std.Io,
+    stdin_file: std.Io.File,
+    message: std.json.Value,
+    start_time: std.Io.Timestamp,
+    timeout_ns: i96,
+) !void {
     const obj = message.object;
     const id_val = obj.get("id") orelse return;
     if (id_val != .integer) return;
@@ -181,7 +188,11 @@ fn replyMethodNotFound(client: *McpClient, io: std.Io, stdin_file: std.Io.File, 
     const method_str = if (method_val == .string) method_val.string else "unknown";
     const reply = try transport.formatErrorResponse(client.gpa, id_val.integer, method_str);
     defer client.gpa.free(reply);
-    try stdin_file.writeStreamingAll(io, reply);
+    // Bound this write by the same request deadline as the main request:
+    // otherwise a server that emits a request and then stops draining stdin
+    // wedges `request_mutex` for every later request, the exact DoS the
+    // bounded request write closes (#769).
+    try writeStdioBounded(io, stdin_file, reply, start_time, timeout_ns);
 }
 
 /// stdio transport: write the request line to the child's stdin and read
@@ -220,16 +231,18 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
     const request = try transport.formatRequest(client.gpa, id, method, params_json);
     defer client.gpa.free(request);
 
-    try stdin_file.writeStreamingAll(io, request);
+    // ONE deadline covers the write and the whole line read, so interleaved
+    // notifications or decoy responses cannot extend the request forever, and
+    // a server that stops draining stdin cannot wedge the request mutex (#675,
+    // #769).
+    const start_time = std.Io.Timestamp.now(io, .awake);
+    const timeout_ns: i96 = @as(i96, client.read_timeout_ms) * std.time.ns_per_ms;
+
+    try writeStdioBounded(io, stdin_file, request, start_time, timeout_ns);
 
     var buf: [64 * 1024]u8 = undefined;
     var reader = stdout_file.reader(io, &buf);
 
-    // Read newline-delimited lines until the response with our `id`
-    // arrives. Capture a single request-scoped deadline so interleaved
-    // notifications or decoy responses cannot extend the request forever (#675).
-    const start_time = std.Io.Timestamp.now(io, .awake);
-    const timeout_ns: i96 = @as(i96, client.read_timeout_ms) * std.time.ns_per_ms;
     while (true) {
         const line = try readStdioLineBounded(client, io, &reader.interface, stdout_file, start_time, timeout_ns);
         errdefer client.gpa.free(line);
@@ -255,7 +268,7 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
         }
         if (method_val != null) {
             // Server-initiated request — decline and keep reading.
-            replyMethodNotFound(client, io, stdin_file, parsed.value) catch {};
+            replyMethodNotFound(client, io, stdin_file, parsed.value, start_time, timeout_ns) catch {};
             client.gpa.free(line);
             continue;
         }
@@ -267,6 +280,75 @@ pub fn sendRequestStdio(client: *McpClient, io: std.Io, method: []const u8, para
             continue;
         }
         return line;
+    }
+}
+
+/// POSIX PIPE_BUF floor: the largest write the kernel guarantees to be
+/// atomic, and therefore the most a POLLOUT-ready blocking pipe must accept.
+const pipe_buf_bytes: usize = 4096;
+
+/// Write `bytes` to a stdio pipe under a request-scoped deadline.
+///
+/// `writeStreamingAll` has no timeout: a server that stops draining stdin after
+/// its pipe buffer fills blocks the write forever, and because the caller holds
+/// `request_mutex` every later request queues behind it with no recovery (#769,
+/// #675 bounded only the read side). On POSIX this writes in POLLOUT-bounded
+/// chunks and fails with `error.Timeout`. Windows anonymous pipes cannot be
+/// polled through the stdio surface, so it keeps the unbounded write; `stop`'s
+/// Job Object teardown is the recovery path there.
+pub fn writeStdioBounded(
+    io: std.Io,
+    file: std.Io.File,
+    bytes: []const u8,
+    start_time: std.Io.Timestamp,
+    timeout_ns: i96,
+) !void {
+    if (os.is_windows) return file.writeStreamingAll(io, bytes);
+    if (bytes.len == 0) return;
+
+    var written: usize = 0;
+    while (written < bytes.len) {
+        if (start_time.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds >= timeout_ns) {
+            return error.Timeout;
+        }
+        // Poll in short slices so cancellation is observed while the pipe is
+        // full. POLLOUT is reported by the kernel as soon as the child drains
+        // any space, so the following write cannot block for long.
+        var poll_fds: [1]std.posix.pollfd = .{
+            .{ .fd = file.handle, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        const ready = std.posix.poll(&poll_fds, 50) catch return error.McpTransportWriteFailed;
+        if (ready == 0) continue;
+        if ((poll_fds[0].revents & std.posix.POLL.OUT) == 0) {
+            // HUP/ERR/NVAL while we still have bytes to write: the child is
+            // gone and the write can never complete.
+            return error.McpServerCrashed;
+        }
+        // std.posix has no `write` on 0.16, and the Io file API retries the
+        // whole buffer with no timeout. Go through libc so a mid-write
+        // EAGAIN/BROKENPIPE is observable; the fd is blocking, so a POLLOUT
+        // that reports ready is guaranteed to accept at least one byte.
+        // Cap each write at PIPE_BUF. POLLOUT only guarantees that much space
+        // is available; handing the whole remainder to a blocking fd would
+        // block again once the buffer fills, which is exactly the hang this
+        // helper exists to prevent. Residual bound: POLLOUT can fire with a
+        // partially-filled head page (fewer than PIPE_BUF bytes free), so a
+        // single ≤PIPE_BUF write may still block until the child drains — the
+        // same "deadline + one blocking write slot" bound `readSseLine`
+        // documents. The dominant case (a server that never reads, pipe full,
+        // POLLOUT clear) is bounded by the deadline above.
+        const chunk_len = @min(bytes.len - written, pipe_buf_bytes);
+        const rc = std.c.write(file.handle, bytes.ptr + written, chunk_len);
+        if (rc < 0) {
+            const errno: std.c.E = @enumFromInt(std.c._errno().*);
+            switch (errno) {
+                .AGAIN, .INTR => continue,
+                .PIPE, .CONNRESET => return error.McpServerCrashed,
+                else => return error.McpTransportWriteFailed,
+            }
+        }
+        if (rc == 0) return error.McpTransportWriteFailed;
+        written += @intCast(rc);
     }
 }
 
@@ -285,7 +367,9 @@ pub fn sendNotificationStdio(client: *McpClient, io: std.Io, method: []const u8,
     const request = try transport.formatNotification(client.gpa, method, params_json);
     defer client.gpa.free(request);
 
-    try pipes.stdin.writeStreamingAll(io, request);
+    const start_time = std.Io.Timestamp.now(io, .awake);
+    const timeout_ns: i96 = @as(i96, client.read_timeout_ms) * std.time.ns_per_ms;
+    try writeStdioBounded(io, pipes.stdin, request, start_time, timeout_ns);
 }
 
 // Streamable HTTP transport buffer/bound sizes.
@@ -1206,4 +1290,111 @@ test "sendRequestStdio times out in bounded time when server drips notifications
     try std.testing.expectError(error.Timeout, sendRequestStdio(&client, io, "tools/list", null));
     const elapsed_ms = @divTrunc(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 5_000);
+}
+
+// ---------------------------------------------------------------------------
+// Response-id matching (#769): only the response whose id equals ours is a
+// response. A string id, a missing id, or a different integer id is other
+// traffic and must be skipped, never returned to the caller.
+// ---------------------------------------------------------------------------
+
+/// Spawn `/bin/sh -c <script>`, hand it a request, and return the line
+/// `sendRequestStdio` matched. The scripts below emit decoys that are NOT our
+/// response (id 1 is the first id after init) ahead of the real one, so the
+/// returned body proves the decoys were skipped. POSIX-only: `/bin/sh` and the
+/// pipe semantics this leans on are not the Windows transport.
+fn sendRequestToScript(gpa: std.mem.Allocator, io: std.Io, script: []const u8) ![]u8 {
+    var client = try McpClient.init(gpa, "decoy", "/bin/sh", &.{ "-c", script }, null);
+    defer client.deinit(io);
+    try client.startStdio(io);
+    defer client.stop(io);
+    return sendRequestStdio(&client, io, "tools/list", null);
+}
+
+test "sendRequestStdio skips a response whose id is a string (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"decoy\":\"string-id\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}
+
+test "sendRequestStdio skips a response with no id (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // No `method` and no `id`, but a `result` — looks like a response yet
+    // belongs to nothing. It must be dropped, not matched by order.
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"result\":{\"decoy\":\"no-id\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}
+
+test "sendRequestStdio skips a mismatched integer id (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = "read -r line; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":424242,\"result\":{\"decoy\":\"wrong-int\"}}'; " ++
+        "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'";
+    const response = try sendRequestToScript(gpa, io, script);
+    defer gpa.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "decoy") == null);
+}
+
+test "writeStdioBounded times out instead of blocking on a full pipe (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // A pipe nobody reads: once the kernel buffer fills, further writes block.
+    // Pre-#769 the stdio paths called writeStreamingAll here, which would
+    // block forever while holding `request_mutex`; the bounded writer must
+    // give up at its deadline.
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    // More than any common pipe buffer (64 KiB on Linux).
+    const payload = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    const timeout_ns: i96 = 20 * std.time.ns_per_ms;
+    try std.testing.expectError(
+        error.Timeout,
+        writeStdioBounded(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, payload, start, timeout_ns),
+    );
+}
+
+test "writeStdioBounded delivers small writes promptly (#769)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    const payload = "{\"jsonrpc\":\"2.0\"}\n";
+    const start = std.Io.Timestamp.now(io, .awake);
+    try writeStdioBounded(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, payload, start, 5 * std.time.ns_per_s);
+
+    var buf: [64]u8 = undefined;
+    const n = try std.posix.read(fds[0], &buf);
+    try std.testing.expectEqualStrings(payload, buf[0..n]);
 }

@@ -1446,7 +1446,7 @@ test "run executes a synced MCP tool through the registry (scripted, socket-free
         var client = try mcp_client_mod.McpClient.init(gpa, "test", "echo", &.{}, null);
         client.lifecycle = .{ .stdio = .{ .process = mcp_client_mod.zeroedChild(), .status = .ready } };
         try client.addTool("search", "Search the index", .{ .properties = props }, null);
-        try manager.addClient(client);
+        try manager.addClient(io, client);
     }
     var reg = try tools.ToolRegistry.init(gpa, tools.builtinRegistry());
     defer reg.deinit(gpa);

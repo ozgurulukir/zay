@@ -43,7 +43,12 @@ message:
 
 - Stdio reads use a **30-second** default timeout (`McpClient.read_timeout_ms`); override it per server with the `requestTimeoutMs` config field (clamped to ≥ 1 ms), see [../config/README.md](../config/README.md). POSIX polls the pipe and
   Windows uses `PeekNamedPipe` in short slices, so a stalled or abruptly closed server
-  cannot wedge the handshake worker.
+  cannot wedge the handshake worker. The same deadline bounds stdio **writes** on POSIX:
+  the request line (and any server-initiated request reply) is written in `PIPE_BUF`-bounded
+  `POLLOUT` slices, so a server that stops draining stdin fails with a timeout instead of
+  wedging `request_mutex` for every later request. Windows anonymous pipes cannot be polled
+  through the stdio surface, so writes there stay unbounded and rely on `stop`'s Job Object
+  teardown.
 - Remote requests apply a socket-level send/recv timeout on POSIX
   (`SO_RCVTIMEO`/`SO_SNDTIMEO`). Windows races the complete `std.http.Client` operation -
   connect, response head, JSON body or SSE stream - against the same deadline using
