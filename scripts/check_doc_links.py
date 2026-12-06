@@ -51,14 +51,16 @@ MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 
 
 def github_slug(heading_text):
-    """Slugify heading text the way GitHub's slugger does for `#anchor` links.
+    """Slugify heading text closely following GitHub's slugger for `#anchor` links.
 
     GitHub does not fold compatibility forms (no NFKD) and does not strip
     combining marks: `café` and `Über` keep their accents, so `#cafe` is a
     404. It lowercases, drops anything that is not a Unicode letter, mark,
     number, space, hyphen, or underscore, and only then maps spaces to
     hyphens. Raw HTML tags and the target part of inline links are dropped
-    because they never reach the rendered heading text.
+    because they never reach the rendered heading text. This approximates the
+    rendered-text slugger for the constructs used in this repo; image alt text,
+    autolinks, and reference links are not reconstructed.
     """
     text = MD_LINK_RE.sub(r"\1", heading_text)
     text = RAW_HTML_RE.sub("", text)
@@ -103,13 +105,13 @@ def _lookup_anchor(anchor, slugs):
     Returns the slug that matched, or None. Browsers percent-decode a URL
     fragment before GitHub's anchor script looks it up, so `#caf%C3%A9` lands
     on the same heading as `#café`. Both the raw and decoded forms are tried,
-    and each is compared directly and after slugifying.
+    and each is compared directly and after slugifying. The slugified form
+    keeps the checker lenient about anchors that differ only by case or
+    spacing (e.g. `#Hello` resolving to `hello`); it never rejects a link
+    GitHub would accept.
     """
     candidates = [anchor]
-    try:
-        decoded = urllib.parse.unquote(anchor)
-    except UnicodeDecodeError:
-        decoded = anchor
+    decoded = urllib.parse.unquote(anchor)
     if decoded != anchor:
         candidates.append(decoded)
     for candidate in candidates:
@@ -154,7 +156,8 @@ def check_file(path, slugs_cache, failures):
             continue
         if path_part == "":
             # Same-file anchor: verify against this file's headings.
-            if anchor is not None and _lookup_anchor(anchor, slugs_cache.setdefault(path, heading_slugs(path))) is None:
+            same_file_slugs = slugs_cache.setdefault(path, heading_slugs(path))
+            if anchor is not None and _lookup_anchor(anchor, same_file_slugs) is None:
                 print(f"{path}: broken same-file anchor #{anchor}")
                 failures.append(path)
             continue

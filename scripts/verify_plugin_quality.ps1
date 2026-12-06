@@ -14,7 +14,7 @@ if (-not $SkipBuild) {
 }
 
 # `grep -R` rather than ripgrep: windows-latest does not ship `rg`, and this
-# script is the release gate that has to run there (#792). `--` stops a
+# script is the Windows quality gate that has to run there (#792). `--` stops a
 # forbidden phrase starting with `-` from being parsed as an option.
 $documentationScopes = @("docs/plugins", "plugins")
 foreach ($forbidden in @("cp -r", "in_progress")) {

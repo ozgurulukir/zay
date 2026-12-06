@@ -238,7 +238,7 @@ jobs:
           # otherwise — so the step would report failure after passing.
           exit 0
 
-      # The Windows runtime smoke step in release.yml runs this exact command;
+      # The Windows runtime smoke step in release.yml runs the same build+run;
       # build and run it here so the step is proven, not just reviewed.
       - name: Build and run the Windows binary
         shell: bash
