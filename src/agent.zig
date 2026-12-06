@@ -231,10 +231,27 @@ pub const Agent = struct {
     /// Replace the one in-memory system prompt at a turn boundary. System
     /// messages are reconstructed on resume and are never persisted.
     pub fn replaceSystem(self: *Agent, content: []const u8) !void {
+        const replacement = try self.prepareSystemMessage(content);
+        self.applySystemMessage(replacement);
+    }
+
+    /// Build the owned system message without mutating the cache, so callers
+    /// can update the wire client first and then install it infallibly — no
+    /// OOM window can leave the client and the cached history diverged (#775).
+    pub fn prepareSystemMessage(self: *Agent, content: []const u8) !ai.ChatMessage {
         const blocks = try self.gpa.alloc(ai.ContentBlock, 1);
         errdefer self.gpa.free(blocks);
-        blocks[0] = .{ .text = .{ .text = try self.gpa.dupe(u8, content) } };
-        self.context_manager.replaceSystem(.{ .system = .{ .content = blocks } });
+        const text = try self.gpa.dupe(u8, content);
+        errdefer self.gpa.free(text);
+        blocks[0] = .{ .text = .{ .text = text } };
+        return .{ .system = .{ .content = blocks } };
+    }
+
+    /// Install a message from `prepareSystemMessage`. Infallible; takes
+    /// ownership of `replacement`.
+    pub fn applySystemMessage(self: *Agent, replacement: ai.ChatMessage) void {
+        assert(replacement == .system);
+        self.context_manager.replaceSystem(replacement);
     }
 
     pub fn deinit(self: *Agent) void {
@@ -917,6 +934,34 @@ test "interrupted tool calls get synthetic cancelled results" {
     // Idempotent: every call now has a result, so a second pass adds nothing.
     try agent.reconcileInterruptedToolCalls();
     try std.testing.expectEqual(@as(usize, 3), agent.messages().len);
+}
+
+test "parallel unresolved tool calls keep their original order (#775)" {
+    const gpa = std.testing.allocator;
+    var agent = Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+
+    // One assistant message carrying three parallel calls, none answered.
+    const calls = try gpa.alloc(ai.ContentBlock, 3);
+    const ids = [_][]const u8{ "call_a", "call_b", "call_c" };
+    const names = [_][]const u8{ "read", "bash", "search" };
+    for (ids, names, 0..) |id, name, i| {
+        calls[i] = .{ .tool_call = .{
+            .call_id = .{ .value = try gpa.dupe(u8, id) },
+            .name = try gpa.dupe(u8, name),
+            .arguments = try gpa.dupe(u8, "{}"),
+        } };
+    }
+    try agent.context_manager.appendUnpersisted(.{ .assistant = .{ .content = calls } });
+
+    try agent.reconcileInterruptedToolCalls();
+
+    const items = agent.messages();
+    try std.testing.expectEqual(@as(usize, 4), items.len);
+    for (ids, 1..) |id, i| {
+        try std.testing.expect(items[i] == .tool);
+        try std.testing.expectEqualStrings(id, items[i].tool.call_id.slice());
+    }
 }
 
 test "addUser auto-reconciles dangling assistant tool calls before appending" {

@@ -51,6 +51,20 @@ pub fn BoundedQueue(comptime T: type) type {
             return item;
         }
 
+        /// Insert at the logical front (undo a `pop`). Fails when full.
+        pub fn pushFront(self: *Self, buffer: []T, item: T) bool {
+            assert(buffer.len > 0);
+            assert(buffer.len <= std.math.maxInt(u32));
+            assert(self.count <= buffer.len);
+            if (self.count == buffer.len) return false;
+            const capacity: u32 = @intCast(buffer.len);
+            self.head = (self.head + capacity - 1) % capacity;
+            buffer[self.head] = item;
+            self.count += 1;
+            assert(self.count <= buffer.len);
+            return true;
+        }
+
         pub fn peek(self: *const Self, buffer: []const T) ?*const T {
             assert(buffer.len > 0);
             assert(buffer.len <= std.math.maxInt(u32));
