@@ -1126,7 +1126,7 @@ test "refresh snapshot detects branch and dirty-state changes" {
     try std.testing.expect(!clean.eql(&branch));
 }
 
-test "refresh assembly fails instead of installing a partial unreadable rule set" {
+test "refresh snapshot fails instead of installing a partial unreadable rule set" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const root = try std.process.currentPathAlloc(io, gpa);
