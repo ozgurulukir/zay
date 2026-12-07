@@ -189,6 +189,20 @@ jobs:
         shell: bash
         run: zig build --fetch
 
+      # The Linux `test` job skips every Windows-gated suite, so until this
+      # step the pwsh containment tests and the rule-file lock branches ran on
+      # no machine at all. Two substring filters cover them: the pwsh
+      # containment suite (src/tools/pwsh*.zig) and the rule-file lock
+      # branches (all three live in rules.zig tests named "refresh snapshot
+      # ..."). The full suite is intentionally not run here: known Windows
+      # load flakes are documented in docs/BUILDING.md, and filtered runs
+      # keep this gate deterministic.
+      - name: Windows-gated containment suites
+        shell: bash
+        run: |
+          zig build test -Dtest-filter=pwsh
+          zig build test -Dtest-filter="refresh snapshot"
+
       # -SkipBuild: the suites already run in the `test` job above; this job
       # exists to prove the PowerShell gate itself executes correctly.
       - name: Plugin quality gate
