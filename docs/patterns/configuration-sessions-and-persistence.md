@@ -140,8 +140,10 @@ enqueue and all quiescing read/navigation operations. This prevents incomplete
 DB history from replacing live history. The same policy covers SQLite, REST,
 Turso, and D1. HTTP commit outcomes can be uncertain, so the writer does not
 blindly retry or switch stores mid-session. Uncommitted entries remain in memory
-until teardown, where a warning reports the failure; this is not an offline
-durability guarantee.
+until teardown, where a warning reports the failure and arms the sticky
+`session.writer.unsaved_writes_at_teardown` flag that `root.run` maps to
+`error.UnsavedSessionWrites` - a non-zero process exit scripts and CI can
+detect; this is not an offline durability guarantee.
 
 1. **Atomic Batch Invariant (`INV-DB-BATCH`):**
    Stateless HTTP REST database services (like `tools/db_server/`) use connection pools. They cannot safely maintain an interactive SQL transaction across separate HTTP requests (`BEGIN` -> `INSERT` -> `COMMIT`) because distinct requests may checkout different pool connections. All multi-statement remote mutations MUST be executed via the atomic batch endpoint (`POST /v1/batch` -> `SessionBackend.execBatch` / `Session.appendQueuedPayload`). Calling `beginTransaction`, `commitTransaction`, or `rollbackTransaction` on a `.remote_service` backend explicitly raises `error.UnsupportedTransaction`.

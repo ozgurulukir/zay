@@ -28,6 +28,14 @@ const session_mod = @import("../session.zig");
 const SessionManager = session_mod.SessionManager;
 const Session = session_mod.Session;
 
+/// Sticky teardown signal: a `SessionWriter.deinit` that dropped queued
+/// entries sets this, and `root.run` maps it to `error.UnsavedSessionWrites`
+/// so the process exits non-zero (#806). Sticky because a session switch can
+/// retire one writer and start another in the same process — a later clean
+/// teardown must not mask the earlier loss. The toast `deinit` already emits
+/// covers the human; this flag covers scripts and CI.
+pub var unsaved_writes_at_teardown: bool = false;
+
 pub const SessionWriter = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -46,9 +54,10 @@ pub const SessionWriter = struct {
     /// `deinit` is the single surfacing point: it emits the user-facing
     /// "item(s) not saved" warning (routed verbatim to the toast bus by
     /// `root.toastSink` in TUI mode) before freeing the queued entries, and
-    /// the toast bus is process-global and still live at that point. No
-    /// external accessor exists because nothing outside this struct can react
-    /// to the failure in a way `deinit` does not already cover (#800).
+    /// the toast bus is process-global and still live at that point. The
+    /// module-level `unsaved_writes_at_teardown` flag carries the same
+    /// condition to the process exit code (#806); the human-facing toast and
+    /// the script-facing signal are armed by the one teardown pass.
     write_failure: ?anyerror = null,
     failed_entry: ?QueuedEntry = null,
 
@@ -182,6 +191,7 @@ pub const SessionWriter = struct {
                 "Session ended with {d} item(s) not saved ({s}). The transcript on disk is incomplete.",
                 .{ unwritten_count, @errorName(failure) },
             );
+            unsaved_writes_at_teardown = true;
         }
         if (self.failed_entry) |*entry| {
             entry.deinit(self.gpa);
@@ -726,4 +736,36 @@ fn testWriteFailure(kind: session_mod.BackendKind) !void {
         .total_tokens = 2,
     }));
     try std.testing.expectEqual(@as(u32, 1), writer.entry_queue.len());
+}
+
+test "teardown arms the exit signal exactly when entries are unsaved" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // A clean teardown must not arm the flag (order-independent: this test
+    // resets the sticky module state at both boundaries instead of relying on
+    // sibling test order).
+    unsaved_writes_at_teardown = false;
+    defer unsaved_writes_at_teardown = false;
+    {
+        var manager = try SessionManager.init(gpa, io, ":memory:");
+        const session = try manager.create("/tmp/zay", .{});
+        var writer: SessionWriter = undefined;
+        try writer.initWithSession(gpa, io, manager, session, 4);
+        writer.deinit();
+    }
+    try std.testing.expect(!unsaved_writes_at_teardown);
+
+    // A teardown that drops a queued entry (write_failure set by a failed
+    // drain, one entry still queued) must arm it.
+    {
+        var manager = try SessionManager.init(gpa, io, ":memory:");
+        const session = try manager.create("/tmp/zay", .{});
+        var writer: SessionWriter = undefined;
+        try writer.initWithSession(gpa, io, manager, session, 4);
+        try writer.recordUsage(.{ .input_tokens = 10, .output_tokens = 2, .total_tokens = 12 });
+        writer.write_failure = error.Sqlite;
+        writer.deinit();
+        try std.testing.expect(unsaved_writes_at_teardown);
+    }
 }

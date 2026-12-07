@@ -27,6 +27,7 @@ pub const plugin_store = @import("plugin_store.zig");
 pub const result_cache = @import("tools/result_cache.zig");
 pub const search = @import("search.zig");
 pub const session = @import("session.zig");
+pub const session_writer = @import("session/writer.zig");
 pub const skill = @import("skill.zig");
 pub const symbols = @import("symbols.zig");
 pub const terminal_markdown = @import("terminal_markdown");
@@ -359,6 +360,13 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // later can only mean "open when the crash hit" — never a lane from an
     // older, cleanly-finished run. Best-effort.
     session.lane_manifest.parkAllOpenBestEffort(runtime_gpa, init.io, home_dir, cwd);
+
+    // Data loss outranks a tidy exit: if session teardown could not persist
+    // queued entries, the toast told the human and this error tells the
+    // process boundary, so scripts and CI wrapping zay see a non-zero exit
+    // (#806). Checked after the parking above so cleanup runs either way;
+    // the flag is sticky, covering every writer this process retired.
+    if (session_writer.unsaved_writes_at_teardown) return error.UnsavedSessionWrites;
 }
 
 /// Worktree hygiene: drop orphaned worktree checkouts (> 7 days, except the
