@@ -1798,7 +1798,11 @@ pub fn deliverPendingLaneCompletions(app: *App) !bool {
         _ = spawner.transcript.append(app.gpa, .notice, "lane", message) catch {};
         if (spawner == active) changed = true;
         lane.completion_delivered = true;
-        _ = app.startQueuedTurnOn(spawner) catch {};
+        // A failed restart leaves the queued completion waiting for the next
+        // tick with nothing driving it — log instead of dropping silently.
+        _ = app.startQueuedTurnOn(spawner) catch |err| {
+            log.warn("lane completion turn restart failed err={s}", .{@errorName(err)});
+        };
         return true;
     }
     return changed;
@@ -1852,7 +1856,9 @@ fn deliverReviewCompletion(app: *App, lane: *Thread, spawner: *Thread) bool {
     lane_recovery.syncLaneUpdated(app, lane);
     if (!queue_mod.enqueueRawMirrored(app, spawner, notice)) return false;
     _ = spawner.transcript.append(app.gpa, .notice, "lane review", notice) catch {};
-    _ = app.startQueuedTurnOn(spawner) catch {};
+    _ = app.startQueuedTurnOn(spawner) catch |err| {
+        log.warn("lane review turn restart failed err={s}", .{@errorName(err)});
+    };
     return spawner == app.thread;
 }
 
@@ -1898,7 +1904,9 @@ fn deliverReviewFailure(app: *App, lane: *Thread, spawner: *Thread, reason: []co
     lane.spawned_by_generation = null;
     lane.completion_delivered = true;
     lane_recovery.syncLaneUpdated(app, lane);
-    _ = app.startQueuedTurnOn(spawner) catch {};
+    _ = app.startQueuedTurnOn(spawner) catch |err| {
+        log.warn("lane review turn restart failed err={s}", .{@errorName(err)});
+    };
     return spawner == app.thread;
 }
 

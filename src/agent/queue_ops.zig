@@ -178,6 +178,10 @@ pub fn setQueuedSteer(self: *Agent, index: u32) void {
     if (self.message_queue_mutex.lock(self.io) catch null) |_| {
         defer self.message_queue_mutex.unlock(self.io);
         if (self.message_queue.at(&self.message_queue_storage, index)) |entry| entry.steer = true;
+    } else {
+        // The documented lock-failure no-op stays a no-op, but a dropped
+        // steer is a user action that did nothing — leave a trace.
+        log.warn("queued steer dropped: queue mutex lock failed", .{});
     }
 }
 
@@ -197,6 +201,8 @@ pub fn setQueuedSteerSeq(self: *Agent, seq: u64) void {
                 }
             }
         }
+    } else {
+        log.warn("queued steer dropped: queue mutex lock failed", .{});
     }
 }
 

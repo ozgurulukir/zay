@@ -115,8 +115,6 @@ pub const ProviderDef = struct {
     }
 };
 
-pub const ProviderSpec = ProviderDef;
-
 pub const builtin_providers = [_]ProviderDef{
     .{ .provider = .openai, .id = "openai", .name = "OpenAI Codex", .description = "OpenAI ChatGPT & Codex authentication", .base_url = "https://chatgpt.com/backend-api", .adapter = .codex_responses, .requires_api_key = false, .oauth = true },
     .{ .provider = .openai_compatible, .id = "openai_compatible", .name = "OpenAI Compatible", .description = "Custom OpenAI-compatible REST server", .base_url = "", .adapter = .openai_compatible, .requires_api_key = true },
