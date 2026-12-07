@@ -1583,9 +1583,9 @@ fn steerLaneOp(app: *App, req: *const lane_bridge.Request) ?Resp {
         error.QueueFull => return failResp(app.gpa, "lane: steer queue full\n", .{}),
         else => return failResp(app.gpa, "lane: steer failed: {s}\n", .{@errorName(err)}),
     };
-    // UI mirror for the queued-messages-flush render path.
-    const owned = app.gpa.dupe(u8, text) catch return failResp(app.gpa, "lane: out of memory\n", .{});
-    target.queued.append(app.gpa, .{ .text = owned, .steer = true, .seq = seq }) catch app.gpa.free(owned);
+    // UI mirror for the queued-messages-flush render path (best-effort, same
+    // policy as every mirror append in queue.zig).
+    queue_mod.mirrorSteerEnqueue(app, target, text, seq);
     return resp(app.gpa, "Steered lane {s}: {s}\n", .{ id, text }, id, null);
 }
 

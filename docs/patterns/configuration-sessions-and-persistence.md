@@ -26,7 +26,7 @@ limits are in the [Safety & Classifier Guide](../wiki/SAFETY_CLASSIFIER.md).
 Use `union(enum)` instead of flat structs with optional fields whenever a value can be in one of several mutually-exclusive states. This makes illegal combinations unrepresentable at compile time. Current types following this pattern:
 
 - `ai.ChatMessage` - `union(enum) { system, user, assistant, tool }`. The `tool` variant carries non-optional `call_id`; other variants cannot. `role()` and `text()` are cross-variant accessors.
-- `transcript.Message` - `union(enum)` with 10 variants (`user`/`agent`/`skill`/`logo`/`thinking`/`status`/`notice`/`success`/`info`/`tool`). `Basic` and `ToolView` payload structs group fields by category. `kind()` bridges the loose `MessageKind` enum; `mirror()` is test-only flat view.
+- `transcript.Message` - `union(enum)` with 10 variants (`user`/`agent`/`skill`/`logo`/`thinking`/`status`/`notice`/`success`/`info`/`tool`). `Basic` and `ToolView` payload structs group fields by category. `kind()` bridges the loose `MessageKind` enum; `mirror()` is an allocation-free flat read view (slices alias the message's own storage) used by tests and a few read-only production sites.
 - `tools.Output.display` - `Display` union with `none`/`text`/`diff` variants, replacing the old `?[]u8 + DisplayKind` pair that allowed `null` with `.diff`.
 - `config.McpServerConfig.transport` - `union(enum) { stdio, sse }`. A server is either stdio (command+args) or sse (url), never both or neither.
 - `mcp.McpClient` - `transport: union(enum) { stdio, sse }` (static config) + `lifecycle: union(enum) { disabled, stdio, sse, failed }` (runtime state). `status()` maps lifecycle to the legacy `ServerStatus` enum.
