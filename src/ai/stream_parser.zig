@@ -539,7 +539,10 @@ fn parseTextValue(gpa: std.mem.Allocator, scanner: *Scanner, field_name: []const
     // are independent bytes and must survive even when their text is equal.
     if (change.reasoning_start) |start| {
         if (start < reasoning_before and std.mem.eql(u8, reasoning.items[start..reasoning_before], reasoning.items[reasoning_before..])) {
-            log.warn("stream: dropped byte-equal reasoning alias segment (possible distinct-part loss)", .{});
+            // Providers commonly emit the same reasoning bytes under two field
+            // names in one chunk. Dropping the second is the intended alias
+            // collapse; keep the note at info so normal streams do not warn.
+            log.info("stream.dedup reasoning alias segment bytes={d}", .{reasoning.items.len - reasoning_before});
             reasoning.shrinkRetainingCapacity(reasoning_before);
             var kept = parts_before;
             for (stream.parts.items[parts_before..]) |part| {
@@ -940,6 +943,31 @@ test "parseStreamChunk preserves repeated reasoning parts and deduplicates whole
         }
         try std.testing.expectEqualStrings("haha", observed.items);
     }
+}
+
+test "parseStreamChunk deduplicates aliases without losing later reasoning" {
+    const gpa = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(gpa);
+    var reasoning: std.ArrayList(u8) = .empty;
+    defer reasoning.deinit(gpa);
+    var stream: ToolCallStream = .{};
+    defer stream.deinit(gpa);
+
+    const aliased = try parseStreamChunk(gpa,
+        \\{"choices":[{"delta":{"reasoning":"check","reasoning_content":"check"}}]}
+    , &content, &reasoning, &stream);
+    try std.testing.expect(aliased.reasoning_start != null);
+    try std.testing.expectEqualStrings("check", reasoning.items);
+    try std.testing.expectEqual(@as(usize, 1), stream.parts.items.len);
+
+    const later = try parseStreamChunk(gpa,
+        \\{"choices":[{"delta":{"reasoning":"more"}}]}
+    , &content, &reasoning, &stream);
+    try std.testing.expectEqualStrings("checkmore", reasoning.items);
+    try std.testing.expectEqual(@as(usize, 1), stream.parts.items.len - later.parts_start);
+    const range = stream.parts.items[later.parts_start].reasoning;
+    try std.testing.expectEqualStrings("more", reasoning.items[range.start..range.end]);
 }
 
 test "parseStreamChunk emits duplicate reasoning aliases once per chunk" {
