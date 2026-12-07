@@ -466,7 +466,7 @@ const LinkPicker = struct {
         }
         if (key.matches('o', .{})) {
             if (app.pickers.links.selectedUrl()) |url| {
-                links_picker.openUrlInPlatform(app.getIo(), url) catch {};
+                links_picker.openUrlInPlatform(app.gpa, app.getIo(), url) catch {};
             }
             app.pickers.links.reset(app.gpa);
             app.setMode(.normal);
