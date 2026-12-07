@@ -391,10 +391,61 @@ pub fn resolveHostId(gpa: std.mem.Allocator, io: std.Io, env_map: ?*const std.pr
     return try gpa.dupe(u8, "default-host");
 }
 
+/// The legacy pre-#774 identity. Shared by every machine that launched Zay
+/// without an env map, so a one-time local-store migration folds only the
+/// unambiguous legacy bindings into the current host (#817).
+pub const default_host_id: []const u8 = "default-host";
+
+/// Bounded set of identities that may describe this physical machine. Alias
+/// reads never include `default-host`: that bucket can contain several
+/// machines, so only the bounded local migration may promote it.
+pub fn hostAliases(
+    aliases: *std.ArrayList([]const u8),
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    host_id: []const u8,
+    env_map: ?*const std.process.Environ.Map,
+) !void {
+    aliases.append(gpa, host_id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => unreachable,
+    };
+    if (env_map) |em| {
+        const env_keys = [_][]const u8{ "ZAY_HOST_ID", "COMPUTERNAME", "HOSTNAME" };
+        for (env_keys) |key| {
+            const value = em.get(key) orelse continue;
+            if (value.len == 0) continue;
+            appendUnique(aliases, gpa, value);
+        }
+    }
+    if (machineId(gpa, io)) |id| {
+        defer gpa.free(id);
+        appendUnique(aliases, gpa, id);
+    }
+}
+
+/// Remove duplicates while keeping a bounded, deterministic alias order.
+fn appendUnique(aliases: *std.ArrayList([]const u8), gpa: std.mem.Allocator, value: []const u8) void {
+    for (aliases.items) |existing| {
+        if (std.ascii.eqlIgnoreCase(existing, value)) return;
+    }
+    aliases.append(gpa, value) catch unreachable;
+}
+
+/// True when `candidate` belongs to the same-machine alias set. Case-insensitive
+/// because hostnames and Windows machine names are case-insensitive in
+/// practice; exact matches are the common path.
+pub fn isHostAlias(candidate: []const u8, aliases: []const []const u8) bool {
+    for (aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(candidate, alias)) return true;
+    }
+    return false;
+}
+
 /// Read the OS machine id (`/etc/machine-id`, then `/var/lib/dbus/machine-id`).
 /// Returns null on platforms without one or on read failure. Caller owns the
 /// result.
-fn machineId(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
+pub fn machineId(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
     const candidates = [_][]const u8{ "/etc/machine-id", "/var/lib/dbus/machine-id" };
     for (candidates) |path| {
         const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256)) catch continue;

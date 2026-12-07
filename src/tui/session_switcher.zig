@@ -137,7 +137,7 @@ fn hostIdOf(app: *const App) []const u8 {
 /// error — never a silent local fallback, which would list a different
 /// database's sessions.
 fn openPickerStore(app: *App) !session_mod.SessionManager {
-    return session_mod.SessionManager.initStore(
+    var manager = try session_mod.SessionManager.initStore(
         app.gpa,
         app.io,
         app.liveRuntime().?.home_dir,
@@ -145,6 +145,14 @@ fn openPickerStore(app: *App) !session_mod.SessionManager {
         hostIdOf(app),
         false,
     );
+    errdefer manager.deinit();
+    // INV-HOST-ID resolves the identity ONCE; the picker inherits the same
+    // env map so an alias change does not orphan existing project bindings.
+    var aliases: std.ArrayList([]const u8) = .empty;
+    defer aliases.deinit(app.gpa);
+    try session_mod.hostAliases(&aliases, app.gpa, app.io, hostIdOf(app), app.environ_map);
+    for (aliases.items) |alias| manager.addHostAlias(alias);
+    return manager;
 }
 
 pub fn openResumePicker(app: *App) !void {

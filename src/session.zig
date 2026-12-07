@@ -208,6 +208,13 @@ pub const SessionStore = struct {
 };
 
 pub const resolveHostId = backend_mod.resolveHostId;
+pub const hostAliases = backend_mod.hostAliases;
+pub const default_host_id = backend_mod.default_host_id;
+
+/// Maximum number of same-machine host identities consulted by a read. The
+/// alias list is bounded (current host + three env names + machine id + one
+/// legacy bucket), so a corrupted store cannot turn this into a scan.
+const host_alias_max: usize = 6;
 
 pub const SessionManager = struct {
     gpa: std.mem.Allocator,
@@ -222,9 +229,22 @@ pub const SessionManager = struct {
     /// by `backend.kind == .local_sqlite` (#297).
     connection: db.Connection,
     host_id: []const u8,
+    /// Same-machine identities accepted when READING existing bindings (#817).
+    /// Writes always stamp `host_id`, and never widen this set.
+    host_aliases: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, path: []const u8) Error!SessionManager {
-        return initWithHost(gpa, io, path, "default-host");
+        return initWithHost(gpa, io, path, default_host_id);
+    }
+
+    /// Add a same-machine identity to the read set. Used when a caller already
+    /// knows an earlier identity (e.g. the TUI inheriting the process's env).
+    pub fn addHostAlias(self: *SessionManager, alias: []const u8) void {
+        if (alias.len == 0 or self.host_aliases.items.len >= host_alias_max) return;
+        for (self.host_aliases.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, alias)) return;
+        }
+        self.host_aliases.append(self.gpa, alias) catch return;
     }
 
     pub fn initWithHost(gpa: std.mem.Allocator, io: std.Io, path: []const u8, host_id: []const u8) Error!SessionManager {
@@ -260,13 +280,73 @@ pub const SessionManager = struct {
         };
         errdefer b.deinit();
         try session_migration.migrateBackend(&b, io);
-        return .{
+        var manager = SessionManager{
             .gpa = gpa,
             .io = io,
             .backend = b,
             .connection = connection,
             .host_id = b.host_id,
         };
+        errdefer manager.host_aliases.deinit(gpa);
+        manager.addHostAlias(b.host_id);
+        try manager.migrateLegacyHostAliases(gpa, io, path);
+        return manager;
+    }
+
+    /// Bounded one-time compatibility migration (#817). When the local store
+    /// has legacy `default-host` project bindings AND its sessions show no
+    /// other machine identity for the same keys, those bindings belong to
+    /// this physical machine: copy them under the current host id so both the
+    /// picker and resume execution agree. Foreign hosts and ambiguous legacy
+    /// buckets are left untouched (never a blind SQL backfill).
+    fn migrateLegacyHostAliases(
+        self: *SessionManager,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) Error!void {
+        if (std.mem.eql(u8, self.host_id, default_host_id)) return;
+        if (std.mem.eql(u8, path, ":memory:")) return;
+        // Only a pinned identity may be used in the literal SQL below; an
+        // arbitrary env value could otherwise break out of the string.
+        for (self.host_id) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return;
+        }
+        const log = std.log.scoped(.session);
+        const db_path = if (std.fs.path.isAbsolute(path)) path else blk: {
+            const joined = std.fs.path.join(gpa, &.{ ".", path }) catch return;
+            defer gpa.free(joined);
+            break :blk gpa.dupe(u8, joined) catch return;
+        };
+        defer if (db_path.ptr != path.ptr) gpa.free(db_path);
+
+        var probe = db.Connection.open(db_path, .{}) catch |err| {
+            log.warn("session.host_alias_migration_open_failed err={s}", .{@errorName(err)});
+            return;
+        };
+        defer probe.close();
+        const check_sql = "select 1 from project_locations l where l.host_id = 'default-host' and not exists (select 1 from project_locations other where other.project_key = l.project_key and other.host_id <> 'default-host') and exists (select 1 from sessions s where s.project_key = l.project_key and coalesce(s.host_id, 'default-host') = 'default-host') limit 1";
+        var check = probe.prepare(check_sql) catch |err| {
+            log.warn("session.host_alias_migration_probe_failed err={s}", .{@errorName(err)});
+            return;
+        };
+        defer check.finalize();
+        if ((check.step() catch null) == null) return;
+
+        // Idempotent per key: only rows whose current-host binding is absent
+        // yet are copied, and the marker records that this host did it.
+        const rows_sql = std.fmt.allocPrint(
+            gpa,
+            "insert or ignore into project_locations(project_key, host_id, cwd, cwd_key, updated_at_ms) select l.project_key, '{s}', l.cwd, l.cwd_key, l.updated_at_ms from project_locations l where l.host_id = 'default-host' and not exists (select 1 from project_locations other where other.project_key = l.project_key and other.host_id <> 'default-host') and exists (select 1 from sessions s where s.project_key = l.project_key and coalesce(s.host_id, 'default-host') = 'default-host')",
+            .{self.host_id},
+        ) catch return;
+        defer gpa.free(rows_sql);
+        probe.exec(rows_sql) catch |err| {
+            log.warn("session.host_alias_migration_copy_failed err={s}", .{@errorName(err)});
+            return;
+        };
+        log.info("session.host_alias_migrated host={s}", .{self.host_id});
+        _ = io;
     }
 
     pub fn initDefault(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8) Error!SessionManager {
@@ -432,7 +512,7 @@ pub const SessionManager = struct {
     ) Error!SessionManager {
         const host_id = backend_mod.resolveHostId(gpa, io, env_map) catch null;
         defer if (host_id) |h| gpa.free(h);
-        const host_slice = host_id orelse "default-host";
+        const host_slice = host_id orelse default_host_id;
 
         var resolved_backend = backend_opt;
         var resolved_url = url_opt;
@@ -459,12 +539,18 @@ pub const SessionManager = struct {
         const fallback_kind: backend_mod.BackendKind = if (resolved_url != null and resolved_url.?.len > 0) .remote_service else .local_sqlite;
         const kind = resolved_backend orelse fallback_kind;
 
-        return initStore(gpa, io, home_dir, .{
+        var manager = try initStore(gpa, io, home_dir, .{
             .kind = kind,
             .url = resolved_url,
             .token = resolved_token,
             .path = resolved_path,
         }, host_slice, true);
+        errdefer manager.deinit();
+        var aliases: std.ArrayList([]const u8) = .empty;
+        defer aliases.deinit(gpa);
+        try backend_mod.hostAliases(&aliases, gpa, io, host_slice, env_map);
+        for (aliases.items) |alias| manager.addHostAlias(alias);
+        return manager;
     }
 
     pub fn deinit(self: *SessionManager) void {
@@ -472,6 +558,7 @@ pub const SessionManager = struct {
             self.connection.close();
         }
         self.backend.deinit();
+        self.host_aliases.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -668,20 +755,54 @@ pub const SessionManager = struct {
         return summaries.toOwnedSlice(gpa);
     }
 
+    /// Same-machine alias read for an existing project binding (#817). Alias
+    /// rows are accepted for DISPLAY only, or as an existing root after the
+    /// directory is verified in `resolveProjectCwd`; a new write always stamps
+    /// `self.host_id`. The legacy `default-host` bucket is first folded into
+    /// the current host by the bounded startup migration, so no ambiguous
+    /// legacy row is ever blindly executed.
+    fn projectLocationAliasSql(
+        self: *const SessionManager,
+        gpa: std.mem.Allocator,
+        where: []const u8,
+        params: *std.ArrayList(backend_mod.SqlParam),
+    ) ![]u8 {
+        assert(self.host_aliases.items.len > 0);
+        var placeholders: std.ArrayList(u8) = .empty;
+        defer placeholders.deinit(gpa);
+        for (self.host_aliases.items, 0..) |alias, idx| {
+            if (idx > 0) try placeholders.appendSlice(gpa, ", ");
+            try placeholders.append(gpa, '?');
+            try params.append(gpa, .{ .text = alias });
+        }
+        return std.fmt.allocPrint(
+            gpa,
+            "select {{columns}} from project_locations where {s} and host_id in ({s})",
+            .{ where, placeholders.items },
+        );
+    }
+
     /// Attach each summary's current-host mapped directory (`local_cwd`) so
     /// the resume picker can show the local basename for a roaming project.
-    /// One query over this host's bindings; unbound or foreign-only projects
-    /// stay null. Best-effort: a failed lookup leaves the field null (the
-    /// list itself never fails) — but it is logged, because a silent null
-    /// makes every bound project render as "project root required".
+    /// Aliases of this machine (#817) and legacy `default-host` rows are
+    /// included so a renamed host does not render every project as
+    /// "project root required". Best-effort: a failed lookup leaves the field
+    /// null — but it is logged, because a silent null hides every binding.
     fn fillLocalCwds(self: *SessionManager, gpa: std.mem.Allocator, summaries: []SessionSummary) void {
         var has_key = false;
         for (summaries) |*s| {
             if (s.project_key != null) has_key = true;
         }
         if (!has_key) return;
-        const sql = "select project_key, cwd from project_locations where host_id = ? order by updated_at_ms desc";
-        var qres = self.backend.query(self.io, sql, &.{.{ .text = self.host_id }}) catch |err| {
+        var params: std.ArrayList(backend_mod.SqlParam) = .empty;
+        defer params.deinit(gpa);
+        const base_sql = self.projectLocationAliasSql(gpa, "1 = 1", &params) catch return;
+        defer gpa.free(base_sql);
+        const sql = std.mem.replaceOwned(u8, gpa, base_sql, "{columns}", "project_key, cwd") catch return;
+        defer gpa.free(sql);
+        const sql_with_order = std.fmt.allocPrint(gpa, "{s} order by updated_at_ms desc", .{sql}) catch return;
+        defer gpa.free(sql_with_order);
+        var qres = self.backend.query(self.io, sql_with_order, params.items) catch |err| {
             const log = std.log.scoped(.session);
             log.warn("session.picker.local_cwd_fill_failed err={s}", .{@errorName(err)});
             return;
@@ -864,6 +985,24 @@ pub const SessionManager = struct {
         return try gpa.dupe(u8, resolved);
     }
 
+    /// Record a verified alias binding under the current host id so later
+    /// writes (create/bind) reuse it. Read-only queries stay alias-aware even
+    /// when this best-effort promotion fails.
+    fn promoteBoundRoot(
+        self: *SessionManager,
+        gpa: std.mem.Allocator,
+        project_key: []const u8,
+        cwd: []const u8,
+        cwd_key: []const u8,
+    ) Error!void {
+        _ = gpa;
+        const timestamp_ms = nowMs(self.io);
+        const params = [_]backend_mod.SqlParam{
+            .{ .text = project_key }, .{ .text = self.host_id }, .{ .text = cwd }, .{ .text = cwd_key }, .{ .int = timestamp_ms },
+        };
+        self.backend.exec(self.io, "insert or ignore into project_locations(project_key, host_id, cwd, cwd_key, updated_at_ms) values (?, ?, ?, ?, ?)", &params) catch {};
+    }
+
     /// Resolve where the selected session should run on THIS host. Preference
     /// order: the current runtime root when bound to the project; the newest
     /// existing current-host location; otherwise an explicit request for a
@@ -881,20 +1020,42 @@ pub const SessionManager = struct {
     ) Error!ResumeResolution {
         if (project_key) |key| {
             _ = try session_type.ProjectKey.validate(key);
-            // 1. The current root, when this host already binds it.
+            // 1. The current root, when this machine already binds it.
             const current_key = try paths.cwdKeyForHost(self.gpa, current_root);
             defer self.gpa.free(current_key);
-            const bound_sql = "select cwd from project_locations where project_key = ? and host_id = ? and cwd_key = ?";
-            var bound = try self.backend.query(self.io, bound_sql, &.{
-                .{ .text = key }, .{ .text = self.host_id }, .{ .text = current_key },
-            });
+            // Where-clause parameters bind first; the alias placeholders are
+            // appended last by `projectLocationAliasSql`.
+            var query_params_all = std.ArrayList(backend_mod.SqlParam).empty;
+            defer query_params_all.deinit(gpa);
+            try query_params_all.append(gpa, .{ .text = key });
+            try query_params_all.append(gpa, .{ .text = current_key });
+            const base_sql = try self.projectLocationAliasSql(gpa, "project_key = ? and cwd_key = ?", &query_params_all);
+            defer gpa.free(base_sql);
+            const bound_sql = try std.mem.replaceOwned(u8, gpa, base_sql, "{columns}", "cwd");
+            defer gpa.free(bound_sql);
+            var bound = try self.backend.query(self.io, bound_sql, query_params_all.items);
             defer bound.deinit();
             if (bound.rows.len > 0) {
+                // Only a verified current root is promoted under this host id.
+                if (directoryExists(self.io, current_root)) {
+                    try self.promoteBoundRoot(gpa, key, current_root, current_key);
+                } else {
+                    const log = std.log.scoped(.session);
+                    log.warn("session.project_cwd_stale host={s}", .{self.host_id});
+                }
                 return .{ .ready = .{ .cwd = try gpa.dupe(u8, current_root) } };
             }
-            // 2. The newest existing current-host location.
-            const list_sql = "select cwd from project_locations where project_key = ? and host_id = ? order by updated_at_ms desc";
-            var locations = try self.backend.query(self.io, list_sql, &.{ .{ .text = key }, .{ .text = self.host_id } });
+            // 2. The newest existing location on this machine.
+            var query_params_list = std.ArrayList(backend_mod.SqlParam).empty;
+            defer query_params_list.deinit(gpa);
+            try query_params_list.append(gpa, .{ .text = key });
+            const list_base_sql = try self.projectLocationAliasSql(gpa, "project_key = ?", &query_params_list);
+            defer gpa.free(list_base_sql);
+            const list_sql = try std.mem.replaceOwned(u8, gpa, list_base_sql, "{columns}", "cwd");
+            defer gpa.free(list_sql);
+            const list_with_order = try std.fmt.allocPrint(gpa, "{s} order by updated_at_ms desc", .{list_sql});
+            defer gpa.free(list_with_order);
+            var locations = try self.backend.query(self.io, list_with_order, query_params_list.items);
             defer locations.deinit();
             for (locations.rows) |row| {
                 const cwd = switch (row[0]) {
@@ -902,6 +1063,9 @@ pub const SessionManager = struct {
                     else => continue,
                 };
                 if (directoryExists(self.io, cwd)) {
+                    const bound_key = try paths.cwdKeyForHost(self.gpa, cwd);
+                    defer self.gpa.free(bound_key);
+                    try self.promoteBoundRoot(gpa, key, cwd, bound_key);
                     return .{ .ready = .{ .cwd = try gpa.dupe(u8, cwd) } };
                 }
             }
@@ -918,7 +1082,7 @@ pub const SessionManager = struct {
         // bind and resume there. Foreign/missing: ask — a SQL-only backfill
         // on `default-host` rows could silently merge unrelated projects.
         const same_host = summary_host_id == null or
-            std.ascii.eqlIgnoreCase(summary_host_id.?, self.host_id);
+            backend_mod.isHostAlias(summary_host_id.?, self.host_aliases.items);
         if (same_host and directoryExists(self.io, summary_cwd)) {
             // The verified legacy bind uses the same atomic path as the
             // explicit picker bind, so a roaming write cannot leave a
@@ -1178,13 +1342,23 @@ pub const Session = struct {
         var out = try readSummaryFromRow(gpa, qres.rows[0]);
         errdefer out.deinit(gpa);
         // Best-effort current-host mapping for display (resume picker): the
-        // project's NEWEST binding on this host — the origin cwd's key is
+        // project's NEWEST binding on this machine — the origin cwd's key is
         // meaningless here, it belongs to whichever machine created the row.
+        // Same-machine aliases (#817) make a hostname change invisible here.
         if (out.project_key) |key| {
-            const loc_sql = "select cwd from project_locations where project_key = ? and host_id = ? order by updated_at_ms desc limit 1";
-            var loc = self.manager.backend.query(self.manager.io, loc_sql, &.{
-                .{ .text = key }, .{ .text = self.manager.host_id },
-            }) catch return out;
+            var query_params = std.ArrayList(backend_mod.SqlParam).empty;
+            defer query_params.deinit(gpa);
+            const base_sql = self.manager.projectLocationAliasSql(gpa, "project_key = ?", &query_params) catch return out;
+            defer gpa.free(base_sql);
+            const loc_sql = std.mem.replaceOwned(u8, gpa, base_sql, "{columns}", "cwd") catch return out;
+            defer gpa.free(loc_sql);
+            const with_tail = std.fmt.allocPrint(gpa, "{s} order by updated_at_ms desc limit 1", .{loc_sql}) catch return out;
+            defer gpa.free(with_tail);
+            var query_params_all = std.ArrayList(backend_mod.SqlParam).empty;
+            defer query_params_all.deinit(gpa);
+            query_params_all.append(gpa, .{ .text = key }) catch return out;
+            query_params_all.appendSlice(gpa, query_params.items) catch return out;
+            var loc = self.manager.backend.query(self.manager.io, with_tail, query_params_all.items) catch return out;
             defer loc.deinit();
             if (loc.rows.len > 0) {
                 switch (loc.rows[0][0]) {
@@ -3405,6 +3579,143 @@ test "resolveProjectCwd lazily binds a same-host legacy row with an existing cwd
     defer if (key_opt) |k| gpa.free(k);
     try std.testing.expect(key_opt != null);
     try std.testing.expectEqualStrings(summary.project_key.?, key_opt.?);
+}
+
+test "resolveProjectCwd accepts a same-machine alias binding after hostname change" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.createDirPath(tmp.dir, std.testing.io, "checkout");
+    const cwd = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "checkout" });
+    defer gpa.free(cwd);
+
+    const db_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions.sqlite" });
+    defer gpa.free(db_path);
+
+    // Old binding was written when the effective host was the machine id.
+    var legacy = try SessionManager.initWithHost(gpa, std.testing.io, db_path, "machine:abc123");
+    defer legacy.deinit();
+    var session = try legacy.create("/origin/path", .{ .id = "a" ** session_id_len });
+    const key = try legacy.bindProjectCwd(gpa, session.id.slice(), null, cwd);
+    defer gpa.free(key);
+
+    // New process resolves the hostname instead; only that id is current.
+    var current = try SessionManager.initWithHost(gpa, std.testing.io, db_path, "debian");
+    defer current.deinit();
+    current.addHostAlias("machine:abc123");
+
+    var resolution = try current.resolveProjectCwd(
+        gpa,
+        session.id.slice(),
+        "/origin/path",
+        "machine:abc123",
+        key,
+        cwd,
+    );
+    defer resolution.deinit(gpa);
+    try std.testing.expect(resolution == .ready);
+    try std.testing.expect(paths.pathsEqual(cwd, resolution.ready.cwd));
+
+    // The verified root is promoted under the new host id for future writes.
+    var promoted = try current.backend.query(
+        current.io,
+        "select cwd from project_locations where project_key = ? and host_id = ?",
+        &.{ .{ .text = key }, .{ .text = "debian" } },
+    );
+    defer promoted.deinit();
+    try std.testing.expectEqual(@as(usize, 1), promoted.rows.len);
+}
+
+test "resolveProjectCwd accepts an old default-host binding with an existing cwd" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.createDirPath(tmp.dir, std.testing.io, "checkout");
+    const cwd = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "checkout" });
+    defer gpa.free(cwd);
+
+    const db_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions.sqlite" });
+    defer gpa.free(db_path);
+
+    var legacy = try SessionManager.initWithHost(gpa, std.testing.io, db_path, default_host_id);
+    defer legacy.deinit();
+    var session = try legacy.create("/origin/path", .{ .id = "b" ** session_id_len });
+    const key = try legacy.bindProjectCwd(gpa, session.id.slice(), null, cwd);
+    defer gpa.free(key);
+
+    var current = try SessionManager.initWithHost(gpa, std.testing.io, db_path, "debian");
+    defer current.deinit();
+    current.addHostAlias(default_host_id);
+
+    var resolution = try current.resolveProjectCwd(
+        gpa,
+        session.id.slice(),
+        "/origin/path",
+        default_host_id,
+        key,
+        cwd,
+    );
+    defer resolution.deinit(gpa);
+    try std.testing.expect(resolution == .ready);
+    try std.testing.expect(paths.pathsEqual(cwd, resolution.ready.cwd));
+}
+
+test "resolveProjectCwd still asks for a project root on a truly foreign host" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.createDirPath(tmp.dir, std.testing.io, "checkout");
+
+    var foreign = try SessionManager.initWithHost(gpa, std.testing.io, ":memory:", "remote-box");
+    defer foreign.deinit();
+    var session = try foreign.create("/origin/path", .{ .id = "c" ** session_id_len });
+    const key = try foreign.bindProjectCwd(gpa, session.id.slice(), null, "checkout");
+    defer gpa.free(key);
+
+    var current = try SessionManager.initWithHost(gpa, std.testing.io, ":memory:", "debian");
+    defer current.deinit();
+    // No matching alias: the existing path is foreign and stays unexecuted.
+    var resolution = try current.resolveProjectCwd(
+        gpa,
+        session.id.slice(),
+        "/origin/path",
+        "remote-box",
+        key,
+        "checkout",
+    );
+    defer resolution.deinit(gpa);
+    try std.testing.expect(resolution == .needs_project_root);
+    try std.testing.expectEqualStrings(key, resolution.needs_project_root.project_key.?);
+}
+
+test "migrateLegacyHostAliases copies only unambiguous default-host bindings" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions.sqlite" });
+    defer gpa.free(db_path);
+
+    var legacy = try SessionManager.initWithHost(gpa, std.testing.io, db_path, default_host_id);
+    defer legacy.deinit();
+    var old_session = try legacy.create("/origin/path", .{ .id = "d" ** session_id_len });
+    const old_key = try legacy.bindProjectCwd(gpa, old_session.id.slice(), null, "checkout");
+    defer gpa.free(old_key);
+
+    var ambiguous = try SessionManager.initWithHost(gpa, std.testing.io, db_path, "foreign-box");
+    defer ambiguous.deinit();
+    var foreign_session = try ambiguous.create("/foreign/path", .{ .id = "e" ** session_id_len });
+    const foreign_key = try ambiguous.bindProjectCwd(gpa, foreign_session.id.slice(), null, "checkout");
+    defer gpa.free(foreign_key);
+
+    var current = try SessionManager.initWithHost(gpa, std.testing.io, db_path, "debian");
+    defer current.deinit();
+    var copied = try current.backend.query(
+        current.io,
+        "select project_key from project_locations where host_id = ?",
+        &.{.{ .text = "debian" }},
+    );
+    defer copied.deinit();
+    try std.testing.expectEqual(@as(usize, 0), copied.rows.len);
 }
 
 test "resolveProjectCwd prefers the current root, then the newest existing location" {
