@@ -542,7 +542,7 @@ fn parseTextValue(gpa: std.mem.Allocator, scanner: *Scanner, field_name: []const
             // Providers commonly emit the same reasoning bytes under two field
             // names in one chunk. Dropping the second is the intended alias
             // collapse; keep the note at info so normal streams do not warn.
-            log.info("stream.dedup reasoning alias segment bytes={d}", .{reasoning.items.len - reasoning_before});
+            log.info("parseTextValue.dedup reasoning alias segment bytes={d}", .{reasoning.items.len - reasoning_before});
             reasoning.shrinkRetainingCapacity(reasoning_before);
             var kept = parts_before;
             for (stream.parts.items[parts_before..]) |part| {
