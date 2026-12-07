@@ -80,6 +80,16 @@ pub fn mirrorRawEnqueue(app: *App, lane: *Thread, message: []const u8, seq: u64)
     lane.queued.append(app.gpa, .{ .text = mirror_copy, .raw = true, .seq = seq }) catch app.gpa.free(mirror_copy);
 }
 
+/// The steer twin of `mirrorRawEnqueue`: mirror a steered message (marked so
+/// the queued row renders the steer affordance) after a successful
+/// `enqueueSteer` on the same lane. Best-effort like every mirror append —
+/// the steer itself has already landed on the agent queue, so a mirror-copy
+/// OOM only costs the queued-row render, never the steer.
+pub fn mirrorSteerEnqueue(app: *App, lane: *Thread, message: []const u8, seq: u64) void {
+    const mirror_copy = app.gpa.dupe(u8, message) catch return;
+    lane.queued.append(app.gpa, .{ .text = mirror_copy, .steer = true, .seq = seq }) catch app.gpa.free(mirror_copy);
+}
+
 /// `enqueueRaw` + its mirror entry as one atomic step: the mirror entry is
 /// appended only AFTER a successful enqueue, so a QueueFull drop never
 /// diverges the mirror from the agent queue (a mirror ahead by one shifts
@@ -139,6 +149,26 @@ test "M2: raw delivery keeps the UI mirror 1:1 with the agent queue" {
     try std.testing.expectEqual(@as(u32, 1), agent.message_queue.len());
     try std.testing.expect(app.thread.queued.items[0].raw);
     try std.testing.expectEqualStrings("lane finished", app.thread.queued.items[0].text);
+}
+
+test "M2: mirrorSteerEnqueue mirrors the steer entry with its seq" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    const seq = try queue_ops.enqueueSteer(&agent, "change course");
+    mirrorSteerEnqueue(&app, app.thread, "change course", seq);
+
+    // The mirror row carries the steer flag (rendered as the steer affordance)
+    // and the agent-side sequence id, and is not a raw entry.
+    try std.testing.expectEqual(@as(usize, 1), app.thread.queued.items.len);
+    try std.testing.expect(app.thread.queued.items[0].steer);
+    try std.testing.expect(!app.thread.queued.items[0].raw);
+    try std.testing.expectEqual(seq, app.thread.queued.items[0].seq);
+    try std.testing.expectEqualStrings("change course", app.thread.queued.items[0].text);
 }
 
 test "M2: steer marks the selected entry despite interleaved raw messages" {

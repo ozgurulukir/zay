@@ -531,9 +531,19 @@ pub fn applyAgentEvent(app: *App, lane: *Thread, event: agent_mod.Agent.Event) !
         return false;
     }
     var visible_change = try lane.turn_view.apply(app.gpa, &lane.transcript, event);
-    for (lane.transcript.messages.items) |*msg| {
-        if (msg.* == .tool and msg.tool.running and msg.tool.started_ms == 0) {
-            msg.tool.started_ms = now_ms;
+    // The only producer of a running, unstamped tool row is turn_view's
+    // applyToolPreview (`startTool`), which runs on a `.tool_delta` —
+    // `appendTool` (resume rehydration) inserts rows with `running = false`
+    // and `stopRunningTools` only flips the flag off. Gate the elapsed-time
+    // stamp to that one event instead of walking the whole transcript for
+    // every delta; if a future path creates a running row elsewhere, the
+    // elapsed suffix silently disappears (titleSuffixAt treats
+    // `started_ms <= 0` as "no live elapsed"), never a wrong one.
+    if (event == .tool_delta) {
+        for (lane.transcript.messages.items) |*msg| {
+            if (msg.* == .tool and msg.tool.running and msg.tool.started_ms == 0) {
+                msg.tool.started_ms = now_ms;
+            }
         }
     }
     if (event == .skill_inventory_changed) visible_change = true;
@@ -555,6 +565,48 @@ pub fn applyAgentEvent(app: *App, lane: *Thread, event: agent_mod.Agent.Event) !
         }
     }
     return visible_change;
+}
+
+test "applyAgentEvent stamps a running tool row on tool_delta and never re-stamps" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const openai_compatible_mod = @import("../ai/openai_compatible.zig");
+    const tools_mod = @import("../tools.zig");
+    var openai_compatible_client: openai_compatible_mod.Client = undefined;
+    try openai_compatible_client.init(gpa, io, .{ .base_url = "http://127.0.0.1:1", .api_key = "test", .model = "test" });
+    defer openai_compatible_client.deinit();
+    var agent = agent_mod.Agent.init(gpa, io, ".", .{ .openai_compatible = &openai_compatible_client });
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    try app.inputs.input.insertSliceAtCursor("hello");
+    _ = try app.beginSubmit();
+
+    // The tool row is born on the first delta for its index and stamped in
+    // the same event, so the live elapsed readout starts from the real start.
+    // (The shell preview needs parseable arguments with a description, or
+    // applyToolPreview keeps the spinner up and creates no row.)
+    try std.testing.expect(!try app.applyAgentEvent(app.thread, .{ .tool_delta = .{
+        .index = 0,
+        .name = tools_mod.shellToolName,
+        .arguments = "{\"command\":\"ls\",\"description\":\"List files\"}",
+    } }));
+    var started: ?i64 = null;
+    for (app.thread.transcript.messages.items) |msg| {
+        if (msg == .tool and msg.tool.running) started = msg.tool.started_ms;
+    }
+    try std.testing.expect(started != null);
+    try std.testing.expect(started.? > 0);
+
+    // Non-tool events must not shift the anchor (the scan is gated to
+    // `.tool_delta`; a re-stamp here would reset the elapsed readout).
+    // The delta itself opens a new agent row, so its visible-change return
+    // is irrelevant here.
+    _ = try app.applyAgentEvent(app.thread, .{ .response_delta = "partial" });
+    for (app.thread.transcript.messages.items) |msg| {
+        if (msg == .tool and msg.tool.running) try std.testing.expectEqual(started.?, msg.tool.started_ms);
+    }
 }
 
 test "setLaneTitleIfUnset derives the title from the first prompt line" {

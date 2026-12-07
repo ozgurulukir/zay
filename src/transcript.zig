@@ -339,11 +339,16 @@ pub const Message = union(enum) {
         self.scanCachePtr().invalidate();
     }
 
-    /// Test-only flat view of this `Message`. The TUI tests access
-    /// fields like `message.body` directly; with the union shape, those
-    /// become variant-specific. The mirror reconstructs the flat view for
-    /// tests that don't care which variant they're inspecting. Not for
-    /// production use.
+    /// Flat read view of this `Message`. The TUI tests access fields like
+    /// `message.body` directly; with the union shape, those become
+    /// variant-specific, and a few read-only production sites (clipboard
+    /// copy, mouse selection, link extraction) use this too rather than
+    /// repeating the variant switch. Allocation-free: every slice aliases
+    /// the message's own storage, so the mirror must not outlive the
+    /// message or be mutated through. Prefer `kind()` and the `*Ptr`
+    /// accessors for writes or new hot paths — the long-term direction
+    /// (see `kind`) is a renderer tag switch, after which this view can
+    /// retire.
     pub fn mirror(self: Message) Mirror {
         return switch (self) {
             inline .user, .agent, .skill, .logo, .thinking, .status, .notice, .success, .info => |m| .{
