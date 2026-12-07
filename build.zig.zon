@@ -43,11 +43,6 @@
             .url = "git+https://github.com/zigimg/zigimg#d695acd97c02e57bb151e8f659d1280f5cd6ca70",
             .hash = "zigimg-0.1.0-8_eo2oyaFwBZwJpmqPkCfVXWBrHcqbYwmrp1I6bTD3lI",
         },
-        .uucode = .{
-            .url = "git+https://github.com/jacobsandlund/uucode#9d55524551411b493cca41ca06363625d90aff1e",
-            .hash = "uucode-0.2.0-ZZjBPuuFVgC8YZ8eld4fOKsZANLIhTFMzULQxhkLi1C7",
-            .lazy = true,
-        },
     },
     // zay is NOT consumable as a Zig package dependency: .paths intentionally
     // lists the root build files plus src/ only. The build also compiles

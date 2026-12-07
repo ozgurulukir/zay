@@ -44,6 +44,8 @@ When both camelCase and snake_case keys are present, **camelCase wins**.
 | `ZAY_LOG_MAX_BYTES`          | Max log file size before rotation (default 10 MB). On launch, if the existing log exceeds this, `zay.log` is renamed to `zay.log.1` and a fresh file starts. | `5242880` |
 | `ZAY_NO_WIRE_LOG`            | Set to `1` or `true` (case-insensitive) to disable provider wire-body logging (the request/response bodies logged for triage). Unset or any other value keeps wire logging enabled. Ignored on Windows, where wire logging is always on. | `1` |
 | `ZAY_BENCHMARK`              | Test-only: makes the `zig build test` ToolRegistry lookup benchmark print its `[BENCHMARK]` timing line to stderr. Not read by the shipped binary. | `1` |
+| `NO_COLOR`                   | Standard no-color.org convention: disables the theme's color palette (the TUI renders in monochrome; layout and styling otherwise unchanged). Read at startup; any non-empty value applies. | `1` |
+| `EDITOR` / `VISUAL`          | External editor launched by the external-editor feature (`VISUAL` preferred, `EDITOR` as fallback) | `vim` / `code --wait` |
 
 ---
 
