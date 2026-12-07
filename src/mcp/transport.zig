@@ -5,31 +5,6 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 
-pub const JsonRpcRequest = struct {
-    jsonrpc: []const u8 = "2.0",
-    id: i64,
-    method: []const u8,
-    params: ?[]const u8 = null,
-};
-
-pub const JsonRpcNotification = struct {
-    jsonrpc: []const u8 = "2.0",
-    method: []const u8,
-    params: ?[]const u8 = null,
-};
-
-pub const JsonRpcResponse = struct {
-    jsonrpc: []const u8 = "2.0",
-    id: ?i64 = null,
-    result: ?std.json.Value = null,
-    err: ?JsonRpcError = null,
-};
-
-pub const JsonRpcError = struct {
-    code: i64,
-    message: []const u8,
-};
-
 /// A server-initiated notification captured while waiting for a response.
 /// Owned; the caller frees `method` (and `payload` if non-empty). Per the MCP
 /// spec, a notification has a `method` and no `id` — `notifications/*` events

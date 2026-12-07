@@ -122,7 +122,13 @@ pub fn deliverPendingBackground(app: *App) !bool {
         freeDelivery(app, delivery);
         _ = app.background_modal_state.pending.orderedRemove(i);
         if (start_turn) {
-            _ = app.startQueuedTurnOn(lane) catch {};
+            // The delivery entry is already removed, so a failed turn start
+            // leaves the queued message waiting with nothing retrying it —
+            // at least log why the lane went idle instead of claiming
+            // delivery silently.
+            _ = app.startQueuedTurnOn(lane) catch |err| {
+                log.warn("background delivery turn start failed err={s}", .{@errorName(err)});
+            };
             return true;
         }
         changed = true;

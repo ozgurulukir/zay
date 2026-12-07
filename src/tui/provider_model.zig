@@ -691,7 +691,11 @@ pub fn submitProviderSetup(self: *App, provider: config_mod.Provider) !void {
         try auth.saveProviderApiKey(self.gpa, self.io, home, provider.label(), key);
     } else {
         // Anonymous free tier: drop any stale key so we connect without one.
-        auth.removeProviderApiKey(self.gpa, self.io, home, provider.label()) catch {};
+        // A failed removal leaves the old key on disk while the UI proceeds
+        // keyless — warn so the divergence is discoverable in zay.log.
+        auth.removeProviderApiKey(self.gpa, self.io, home, provider.label()) catch |err| {
+            log.warn("provider key removal failed provider={s} err={s}", .{ provider.label(), @errorName(err) });
+        };
     }
     try refreshProviderApiKeys(self);
 
@@ -743,7 +747,9 @@ pub fn submitDynamicProviderSetup(self: *App, provider: modelsdev.Provider) !voi
     if (key.len > 0) {
         try auth.saveProviderApiKey(self.gpa, self.io, home, provider.id, key);
     } else {
-        auth.removeProviderApiKey(self.gpa, self.io, home, provider.id) catch {};
+        auth.removeProviderApiKey(self.gpa, self.io, home, provider.id) catch |err| {
+            log.warn("provider key removal failed provider={s} err={s}", .{ provider.id, @errorName(err) });
+        };
     }
     try refreshProviderApiKeys(self);
 
