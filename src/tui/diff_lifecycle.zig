@@ -691,8 +691,11 @@ test "runDiffRefresh outside a git repository reports an empty ready diff" {
 const FakeDiffJob = struct {
     gpa: std.mem.Allocator,
     payload: []const u8,
+    /// Drive the fetch-failure arm without relying on a real git failure.
+    fail: bool = false,
 
     fn run(self: FakeDiffJob, _: *const std.atomic.Value(bool)) DiffRefreshOutcome {
+        if (self.fail) return .failed;
         return .{ .ready = self.gpa.dupe(u8, self.payload) catch return .failed };
     }
 };
@@ -707,6 +710,24 @@ fn awaitColdDiffLoad(app: *App, payload: []const u8) !void {
 
     var spins: usize = 0;
     while (!app.metrics.diff.loading.job.isDone()) {
+        spins += 1;
+        if (spins > 5_000) return error.TestTimeout;
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// Arm a warm refresh on `app.metrics.diff` — the `.refreshing` state
+/// `scheduleDiffRefresh` installs when a cache already exists — and block
+/// until the worker is done. `cache` is the prior cache slice the drain must
+/// keep (failure arm) or free (ready arm); the job protocol adopts it, so the
+/// caller passes ownership exactly as `scheduleDiffRefresh` would.
+fn awaitWarmDiffRefresh(app: *App, cache: []u8, payload: []const u8, fail: bool) !void {
+    app.metrics.diff = .{ .refreshing = .{ .job = .{}, .cache = cache } };
+    const ctx: FakeDiffJob = .{ .gpa = app.gpa, .payload = payload, .fail = fail };
+    try app.metrics.diff.refreshing.job.spawnCancelable(app.io, ctx, FakeDiffJob.run);
+
+    var spins: usize = 0;
+    while (!app.metrics.diff.refreshing.job.isDone()) {
         spins += 1;
         if (spins > 5_000) return error.TestTimeout;
         app.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -796,3 +817,122 @@ test "a cold diff load does not populate a viewer that is not open" {
     try std.testing.expect(app.diff.isEmpty());
     try std.testing.expect(app.isNormalMode());
 }
+
+test "a failed cold load backs out of the viewer with the notice" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    enterDiffMode(&app);
+    app.diff.deinit(gpa);
+    app.diff = .{};
+    try awaitColdDiffLoadFail(&app);
+
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    // The viewer cannot be populated: back out to .normal (focus re-landed
+    // on the primary input, same contract as the empty-cache exit), say so
+    // in the transcript, and drop the fetch state entirely.
+    try std.testing.expect(app.metrics.diff == .idle);
+    try std.testing.expect(app.isNormalMode());
+    try std.testing.expect(app.thread.transcript.containsText("Couldn't load diff."));
+}
+
+/// Arm a cold load whose fetch fails, and block until the worker is done.
+/// The failure is synthesized in the fixture (`fail = true`) so the test
+/// exercises `drainDiffRefresh`'s `.failed` arm deterministically instead of
+/// depending on a real git failure.
+fn awaitColdDiffLoadFail(app: *App) !void {
+    app.metrics.diff = .{ .loading = .{ .job = .{} } };
+    const ctx: FakeDiffJob = .{ .gpa = app.gpa, .payload = "", .fail = true };
+    try app.metrics.diff.loading.job.spawnCancelable(app.io, ctx, FakeDiffJob.run);
+
+    var spins: usize = 0;
+    while (!app.metrics.diff.loading.job.isDone()) {
+        spins += 1;
+        if (spins > 5_000) return error.TestTimeout;
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+test "a warm refresh that lands keeps the populated viewer and swaps the cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // First fill the viewer the cold way, so the refresh below really is
+    // warm: viewer open, rows populated, cache installed.
+    enterDiffMode(&app);
+    app.diff.deinit(gpa);
+    app.diff = .{};
+    try awaitColdDiffLoad(&app, cold_load_diff);
+    try std.testing.expect(try drainDiffRefresh(&app));
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expectEqualStrings("cold.zig", app.diff.files.items[0].path);
+
+    // A refresh lands while the viewer is open (`scheduleDiffRefresh` from a
+    // `.ready` state keeps the old cache in the union). The new payload has
+    // different counts so the drain's counts install is observable.
+    const old_cache = app.metrics.diff.ready.cache;
+    try awaitWarmDiffRefresh(&app, old_cache, warm_load_diff, false);
+
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    // The cache swapped to the fresh fetch, but the populated viewer was NOT
+    // re-derived from it: the drain only populates a viewer that was waiting
+    // on a cold load (#763), so the user keeps reading the rows they opened.
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expectEqualStrings(warm_load_diff, app.metrics.diff.ready.cache);
+    try std.testing.expectEqualStrings("cold.zig", app.diff.files.items[0].path);
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    // The fresh fetch feeds the status-bar counts (2 additions vs 1).
+    try std.testing.expectEqual(@as(u32, 2), app.metrics.diff_counts.additions);
+}
+
+test "a failed warm refresh keeps the old cache and the viewer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const agent_mod = @import("../agent.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    enterDiffMode(&app);
+    app.diff.deinit(gpa);
+    app.diff = .{};
+    try awaitColdDiffLoad(&app, cold_load_diff);
+    try std.testing.expect(try drainDiffRefresh(&app));
+
+    const old_cache = app.metrics.diff.ready.cache;
+    try awaitWarmDiffRefresh(&app, old_cache, "", true);
+
+    // No visible change: the failure arm installs no counts and appends no
+    // notice when the viewer was already populated.
+    try std.testing.expect(!try drainDiffRefresh(&app));
+
+    // The pre-refresh cache survives the failure and is promoted back to
+    // `.ready`, so the next open still renders what the user last had.
+    try std.testing.expect(app.metrics.diff == .ready);
+    try std.testing.expectEqualStrings(cold_load_diff, app.metrics.diff.ready.cache);
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    try std.testing.expect(!app.thread.transcript.containsText("Couldn't load diff."));
+}
+
+const warm_load_diff =
+    \\diff --git a/warm.zig b/warm.zig
+    \\--- a/warm.zig
+    \\+++ b/warm.zig
+    \\@@ -1,1 +1,3 @@
+    \\ const a = 1;
+    \\+const b = 2;
+    \\+const c = 3;
+;
