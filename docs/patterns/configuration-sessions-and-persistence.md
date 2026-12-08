@@ -141,7 +141,7 @@ DB history from replacing live history. The same policy covers SQLite, REST,
 Turso, and D1. HTTP commit outcomes can be uncertain, so the writer does not
 blindly retry or switch stores mid-session. Uncommitted entries remain in memory
 until teardown, where a warning reports the failure and arms the sticky
-`session.writer.unsaved_writes_at_teardown` flag that `root.run` maps to
+`session_writer.unsaved_writes_at_teardown` flag that `root.run` maps to
 `error.UnsavedSessionWrites` - a non-zero process exit scripts and CI can
 detect; this is not an offline durability guarantee.
 
@@ -176,6 +176,7 @@ detect; this is not an offline durability guarantee.
 
 8. **Shared Remote HTTP Policy:**
    `src/db/http_transport.zig` owns bearer authentication, transport-error normalization, the per-request deadline (the `database.timeoutSeconds` config knob, default 30 s, range 1-300 - see [database-and-roaming](../config/database-and-roaming.md); the fixed 30 s deadline it replaced is gone), and the 16 MiB response cap for all three HTTP database adapters (`remote_service`, `turso_http`, and `d1_http`). Provider modules retain URL normalization, payload serialization, status diagnostics, and response parsing. On Windows the whole exchange races a deadline because AFD handles cannot use ws2_32 socket timeouts; on POSIX send and receive socket deadlines cover both response heads and bodies. The Windows race must drain `Select.cancel()` results and free any late `.response` body - `cancelDiscard()` is invalid because the fetch task returns owned memory. Keep timeout and body-limit mechanics in this leaf rather than copying them into an adapter.
+   - **Local query bounds (`session/backend.zig`, `#774`):** local SQLite `query` results are capped at `local_query_max_rows` (100,000 rows, returning `error.QueryTooManyRows`) and infer each column's type from its first non-NULL cell (defaulting to `.text` when all cells are NULL), matching Turso/D1.
    - **INV-DB-NO-REDIRECT:** requests that carry an `auth_token` never follow redirects (`redirect_behavior = .unhandled` in `fetchUnbounded`). std.http strips only `privileged_headers` on cross-domain redirects, not `headers.authorization`, so an auto-followed 3xx would replay the DB bearer token to the redirect target. Authenticated GETs return the 3xx response to the caller instead. Unauthenticated GETs (no token) still follow up to 3 redirects.
    - **INV-DB-LOOPBACK-IPV4:** the plain-HTTP allowance in `turso.zig::isLoopbackHost` requires a parseable IPv4 address in `127.0.0.0/8` - the old `127.` prefix match let `http://127.evil.com` pass as loopback and send the token in cleartext. `localhost` and `[::1]` remain accepted by exact name.
 

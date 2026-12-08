@@ -38,7 +38,7 @@ When both camelCase and snake_case keys are present, **camelCase wins**.
 | `ZAY_DATABASE_BACKEND`    | Selects the session-database backend (see [Supported Backends](database-and-roaming.md#external-database--roaming-session-configuration)); invalid values fail env loading | `turso_http` |
 | `ZAY_DATABASE_URL`        | Sets the backend endpoint URL (equivalent to `database.url`) | `libsql://my-db.turso.io` |
 | `ZAY_DATABASE_PATH`       | Overrides the local SQLite file path (equivalent to `database.path`) | `/srv/zay/sessions.sqlite` |
-| `ZAY_HOST_ID`             | Pins the roaming `host_id` instead of deriving it from `COMPUTERNAME` / `HOSTNAME` | `laptop-01` |
+| `ZAY_HOST_ID`             | Pins the roaming `host_id` instead of deriving it from `COMPUTERNAME` / `HOSTNAME` / OS machine id | `laptop-01` |
 | `ZAY_LOG_FILE`               | Path to the log file (path max 1024 bytes); defaults to `~/.config/zay/zay.log` | `/tmp/zay.log` |
 | `ZAY_LOG_STDERR_LEVEL`       | Min level for the stderr sink (`err`\|`warn`\|`info`\|`debug`, case-insensitive). Default `warn` in release, `err` in debug. When the TUI is up, setting this **also** restores `warn`+ output to stderr (otherwise it goes to the toast). | `debug` |
 | `ZAY_LOG_MAX_BYTES`          | Max log file size before rotation (default 10 MB). On launch, if the existing log exceeds this, `zay.log` is renamed to `zay.log.1` and a fresh file starts. | `5242880` |
@@ -53,6 +53,7 @@ When both camelCase and snake_case keys are present, **camelCase wins**.
 
 1. **Atomic File Writes**: Config updates are written to a temporary file (`config.json.tmp`) before atomic renaming (`rename`), preventing corrupt configurations if process termination occurs mid-write.
 2. **Directory Auto-Creation**: Parent directories (`~/.config/zay` or `.zay`) are created automatically if missing.
+3. **Non-Zero Exit on Dropped Session Writes**: If any session writer drops queued entries at teardown after a terminal persistence failure, Zay warns and exits non-zero (`error.UnsavedSessionWrites`) so scripts and CI can detect incomplete transcripts on disk.
 
 ---
 

@@ -70,9 +70,12 @@ classified exactly like any other:
 Parallel lanes use separate Git worktrees for branch and working-file
 isolation. Worktrees do not restrict a process's permissions. The shell tool
 validates its requested working directory against the project root, with
-symlink resolution best-effort; this does not sandbox filesystem access
-after a process starts. Use an operating-system container or virtual machine
-when untrusted code needs a stronger boundary.
+symlink resolution best-effort; contained Bash runs also strip `BASH_ENV`,
+`ENV`, and `BASH_FUNC_*` from the child environment (even when passed in the
+tool's `env` argument) and exit with status `70` if the workspace containment
+guard fails its install-integrity probe. This does not sandbox filesystem
+access after a process starts. Use an operating-system container or virtual
+machine when untrusted code needs a stronger boundary.
 
 ## What is classified (and what is not)
 

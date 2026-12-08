@@ -57,7 +57,7 @@ The real `init.lua` registers a second tool, `current_time`
 
 Key points:
 - `zay.register_tool()` is the primary API for exposing functionality to the AI model
-- The `name` must be unique within the plugin by convention (duplicates are not rejected - the first registration wins, and the system prefixes it as `lua__<plugin>__<name>`)
+- The `name` must be unique within the plugin (duplicate names are rejected with `nil, err` while keeping the first registration; the system prefixes each tool as `lua__<plugin>__<name>`)
 - `parameters` follows JSON Schema conventions - each key is a parameter name
 - The `handler` receives a Lua table of parameter values (JSON parsed automatically) and returns a string
 - Parameters declared without `optional = true` are required

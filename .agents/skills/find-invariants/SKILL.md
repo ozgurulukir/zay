@@ -5,7 +5,7 @@ description: Use when designing a Zay feature or seam to discover, state, and en
 
 # Find Invariants
 
-Make every load-bearing invariant explicit and structural before writing implementation code. Ground invariants in current callers, tests, source, `AGENTS.md`, and `docs/patterns/README.md` (using `docs/CODE_INTELLIGENCE.md` graph tools when available, with direct source and git history as the baseline).
+Make every load-bearing invariant explicit and structural before writing implementation code. Ground invariants in current callers, tests, source, `AGENTS.md`, and `docs/patterns/README.md` (with direct source and git history as the baseline).
 
 ## Required fields per invariant
 

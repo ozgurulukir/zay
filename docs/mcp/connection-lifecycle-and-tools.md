@@ -44,16 +44,20 @@ message:
 - Stdio reads use a **30-second** default timeout (`McpClient.read_timeout_ms`); override it per server with the `requestTimeoutMs` config field (clamped to ≥ 1 ms), see [../config/README.md](../config/README.md). POSIX polls the pipe and
   Windows uses `PeekNamedPipe` in short slices, so a stalled or abruptly closed server
   cannot wedge the handshake worker. The same deadline bounds stdio **writes** on POSIX:
-  the request line (and any server-initiated request reply) is written in `PIPE_BUF`-bounded
-  `POLLOUT` slices, so a server that stops draining stdin fails with a timeout instead of
-  wedging `request_mutex` for every later request. Windows anonymous pipes cannot be polled
-  through the stdio surface, so writes there stay unbounded and rely on `stop`'s Job Object
-  teardown.
+  `writeStdioBounded` temporarily sets `O_NONBLOCK` on the pipe fd via `fcntl`
+  (restoring the original flags on every return path) and writes in `PIPE_BUF`-bounded
+  `POLLOUT` slices against the request deadline, falling back to the blocking `POLLOUT`
+  slice loop only if `fcntl` fails. A server that stops draining stdin therefore fails
+  strictly within the timeout instead of wedging `request_mutex` for every later request.
+  Windows anonymous pipes cannot be polled through the stdio surface, so writes there
+  stay unbounded and rely on `stop`'s Job Object teardown.
 - Remote requests apply a socket-level send/recv timeout on POSIX
-  (`SO_RCVTIMEO`/`SO_SNDTIMEO`). Windows races the complete `std.http.Client` operation -
-  connect, response head, JSON body or SSE stream - against the same deadline using
-  `std.Io.Select`; session DELETE during teardown uses it too. A timeout cancels and joins
-  the in-flight operation before its owned buffers are released.
+  (`SO_RCVTIMEO`/`SO_SNDTIMEO`) and enforce a whole-request `Deadline` across SSE stream
+  reads (`readSseResponseWithTimeout`, checked per line and per recv). Windows races the
+  complete `std.http.Client` operation - connect, response head, JSON body or SSE stream -
+  against the same deadline using `std.Io.Select`; session DELETE during teardown uses it
+  too. A timeout cancels and joins the in-flight operation before its owned buffers are
+  released.
 
 **Testing the async path** - `src/mcp/manager.zig`'s async tests mock a stdio MCP server
 with a `bash -c` script that `read`s each request line and `echo`s a canned JSON-RPC

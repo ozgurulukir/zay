@@ -136,9 +136,17 @@ attempts **one** re-`initialize`: if it succeeds the client comes back and the
 request is retried; if it fails, the client stays `failed` with the error
 surfaced, rather than remaining wedged as `connected` while every tool call
 dies. A crashed server (`McpServerCrashed`) goes straight to `failed`
-(clearing tools) with no re-initialize - recovery is an explicit reconnect
-(TUI toggle or `reconnectClient`), not an inline handshake retry. Tool calls
-that hit a failed refresh return the underlying error to the model.
+(clearing tools) with no inline re-initialize - recovery happens via config
+reconciliation (`syncFromConfigEx`) or an explicit reconnect (TUI toggle or
+`reconnectClient`). For background `notifications/tools/list_changed` refreshes,
+failures are split by severity: transient errors (`McpInvalidToolsResponse`,
+timeouts, `McpResponseTooLarge`, `McpStreamTooManyEvents`, `OutOfMemory`) keep
+the client `connected` and retain the previous tool cache, while terminal
+transport failures (`McpServerCrashed`, `McpSessionExpired`, `NotConnected`,
+`EndOfStream`, `ReadFailed`, `WriteFailed`, `ConnectionResetByPeer`,
+`ConnectionRefused`, `BrokenPipe`) mark the client `failed` so reconciliation
+relaunches it. Tool calls against a failed client return the underlying error to
+the model.
 
 ### Edits recreate the client
 

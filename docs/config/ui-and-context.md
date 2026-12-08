@@ -43,12 +43,12 @@ For compatibility, the parser still accepts `historicalToolCapBytes` as an alias
 
 ### Toast settings
 
-The `toast` object controls transient notifications shown stacked in the top-right corner of the TUI. With the TUI running, `warn`+ log output routes to the toast bus **instead of stderr** - stderr writes land in the alternate screen and tear the rendered frame, so the toast overlay is the intended surface for operational warnings. The bus is generic: any subsystem (MCP, lanes, background jobs) can push a toast.
+The `toast` object controls notifications shown stacked in the top-right corner of the TUI. Info and warning toasts auto-dismiss after `toast.durationMs` (and pause their countdown while the terminal is unfocused, resuming where they left off on focus return); error-level toasts **persist until explicitly dismissed** (`Esc`). With the TUI running, `warn`+ log output routes to the toast bus **instead of stderr** - stderr writes land in the alternate screen and tear the rendered frame, so the toast overlay is the intended surface for operational warnings. The bus is generic: any subsystem (MCP, lanes, background jobs) can push a toast.
 
 | Field                | Type      | Default     | Description                                                                                                                                                                                                                  |
 | -------------------- | --------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `toast.enabled`      | `boolean` | `true`      | Master switch. When `false`, no toasts are shown - `warn`+ output is dropped from the TUI. Set `ZAY_LOG_STDERR_LEVEL` to route it back to stderr. Also toggled live from the `/settings` General tab.                       |
-| `toast.durationMs`   | `integer` | `4000`      | Auto-dismiss delay in milliseconds. Out-of-range values are **dropped** (left null) at parse time, not clamped - a typo can't produce a toast that never dismisses. Config-file only.                                         |
+| `toast.durationMs`   | `integer` | `4000`      | Auto-dismiss delay in milliseconds for non-error toasts (error toasts always persist until dismissed, and expiry pauses while the terminal is unfocused). Out-of-range values are **dropped** (left null) at parse time, not clamped. Config-file only. |
 | `toast.maxVisible`   | `integer` | `3`         | Maximum toasts stacked at once. Out-of-range values are dropped at parse time. Config-file only.                                                                                                                             |
 | `toast.position`     | `string`  | `top-right` | Corner position. **Reserved for future use** - only `top-right` is rendered today; other values are parsed and persisted but have no effect yet.                                                                            |
 
@@ -140,7 +140,7 @@ The `tui` object also controls the multi-lane split layout and the status-bar to
 }
 ```
 
-A theme is rejected (and skipped) if it fails validation parity with the builtin suite: body/background WCAG contrast below 4.5:1, or a `selection_bg`/`background` channel delta below 20 (a selected picker row must stay visible against a coincident card). Missing themes directories are a no-op, not an error.
+A custom theme is rejected (and skipped) at load if it fails the loader's contrast checks: body/background WCAG contrast below 4.5:1, or a `selection_bg`/`background` channel delta below 20 (a selected picker row must stay visible against a coincident card). Builtin themes are additionally tested for a `muted_gray`/background WCAG contrast of at least 3:1. Missing themes directories are a no-op, not an error.
 
 > [!NOTE]
 > **`tui.customThemesDir` replaces the default scan.** When set, only that directory is scanned for custom themes; `~/.config/zay/themes/` and `.zay/themes/` are ignored. An explicitly-set path means "use this location", not "also scan the defaults".

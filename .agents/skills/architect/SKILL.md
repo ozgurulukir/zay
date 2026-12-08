@@ -18,7 +18,7 @@ Design before implementing when a change crosses modules, introduces a state mac
 
 ## Ground
 
-Build a traced model of callers, ownership, lifecycle, error paths, persistence boundaries, and Windows/POSIX differences. Use `how` and `AGENTS.md` discovery rules (`docs/CODE_INTELLIGENCE.md` graph tools when available, alongside direct source reads, tests, and git history). Use `why` only when historical rationale or an existing constraint matters. Read the relevant topic page under `docs/patterns/README.md` before proposing a new seam.
+Build a traced model of callers, ownership, lifecycle, error paths, persistence boundaries, and Windows/POSIX differences. Use `how` and `AGENTS.md` discovery rules (direct source reads, tests, and git history). Use `why` only when historical rationale or an existing constraint matters. Read the relevant topic page under `docs/patterns/README.md` before proposing a new seam.
 
 ## Sketch alternatives
 

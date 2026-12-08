@@ -19,7 +19,7 @@ for the tool registry.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | yes | Tool identifier. **Enforced:** ≤64 chars, first char a lowercase letter, remaining chars lowercase letters, digits, or `_` (hyphens are rejected). Duplicate names are **not** rejected - the first registration wins and later ones are unreachable, so keep names unique by convention. Exposed to the AI model as `lua__<plugin>__<name>`. |
+| `name` | string | yes | Tool identifier. **Enforced:** ≤64 chars, first char a lowercase letter, remaining chars lowercase letters, digits, or `_` (hyphens are rejected). Duplicate names within a plugin are **rejected** with `nil, "register_tool: a tool with this name is already registered"` (the first registration stays active). Exposed to the AI model as `lua__<plugin>__<name>`. |
 | `description` | string | yes | Natural language description of what the tool does. The model uses this to decide when to call the tool. |
 | `parameters` | table | no | JSON Schema-like parameter definitions. Each key is a parameter name, each value is a parameter-schema table (below). Omitted or empty → the tool takes no parameters. |
 | `handler` | function | yes | Called with `(params)` when the model invokes the tool. `params` is a Lua table - JSON arguments from the model are automatically parsed. Return one string on success, or `nil, message` for an operational failure. |
@@ -304,7 +304,7 @@ future addition.
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
 | `zay.require(mod_path)` | `mod_path` | `any` | Load relative Lua module with caching and directory confinement |
-| `zay.register_tool(spec)` | `spec.name`, `spec.description`, `spec.parameters`, `spec.handler` | `true` | Register a tool |
+| `zay.register_tool(spec)` | `spec.name`, `spec.description`, `spec.parameters`, `spec.handler` | `true` or `nil, err` | Register a tool (rejects duplicates or post-init calls) |
 | `zay.on(event, callback)` | `event`, `callback` | `true` | Subscribe to event |
 | `zay.think(prompt)` | `prompt` | _(stub)_ | Recursive LLM call (not yet implemented) |
 
@@ -313,7 +313,7 @@ future addition.
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
 | `zay.json_decode(str)` | JSON `string` | Lua value or `nil, err` | Parse JSON into a native Lua value (objects → tables, arrays → 1-indexed tables). Rejects nesting deeper than 32 levels (`max_json_depth`) or exceeding Lua stack space without corrupting the stack. |
-| `zay.json_encode(value, opts?)` | any value, `opts.pretty` | JSON `string` or `nil, err` | Serialize a Lua value to JSON. Contiguous 1..N integer keys → array; otherwise object. `pretty=true` → indent_2. Non-finite floats (`math.huge`, `-math.huge`, `0/0`) and values nested past 32 levels emit `null`. |
+| `zay.json_encode(value, opts?)` | any value, `opts.pretty` | JSON `string` or `nil, err` | Serialize a Lua value to JSON. Contiguous 1..N integer keys → array; otherwise object. `pretty=true` → indent_2. Non-finite floats (`math.huge`, `-math.huge`, `0/0`) and values nested past 32 levels emit `null`. Checkpoints the dispatch budget (cancel, timeout, and memory limit) during traversal and returns `nil, "json_encode: PluginExecutionStopped"` if stopped mid-encode. |
 
 These bridges let plugins parse and emit structured data without hand-rolling a
 parser or shelling out to `jq`. `json_decode` reuses Zay's `std.json` parser;

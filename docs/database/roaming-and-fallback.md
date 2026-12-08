@@ -8,7 +8,8 @@ To ensure conflict-free coexistence:
    - `ZAY_HOST_ID` (if set - pin this to control roaming identity explicitly)
    - `COMPUTERNAME` (the Windows default)
    - `HOSTNAME` (the POSIX default)
-   - Fallback: `"default-host"`
+   - OS machine id (`/etc/machine-id`, then `/var/lib/dbus/machine-id`, stored with a `machine:` prefix - prevents env-less services/containers from colliding)
+   - Fallback: `"default-host"` (logged with a warning)
 3. Sessions and lane reviews recorded from each machine retain their originating `host_id`.
 4. In the session picker (`/resume`), sessions can be inspected and filtered while preserving distinct lane recovery manifests across machines.
 
@@ -23,6 +24,7 @@ Zay adheres to a **zero-lockout resilience rule**:
 - If the endpoint returns a network error, HTTP error, or timeout, Zay logs a single warning diagnostic - `session.external_db_fallback url=… err=…` - used for **every** remote backend kind (service, Turso, and D1 alike), not a per-backend variant.
 - Zay **automatically falls back to local embedded SQLite** (`sessions.sqlite`).
 - The developer can continue coding, querying models, and editing code locally without crash interruptions.
+- **Teardown write-loss exit signal:** Startup fallback covers an unreachable remote backend at launch, not mid-session write failures. If a terminal persistence failure leaves queued session entries unsaved when Zay exits (sticky across session switches within the same process), Zay emits an `"item(s) not saved"` warning/toast and exits non-zero (`error.UnsavedSessionWrites`) so scripts and CI can detect an incomplete transcript on disk.
 
 ---
 

@@ -33,7 +33,7 @@ pub const help_lines = [_]HelpLine{
     .{ .key = "Ctrl+V / Shift+Ins / Alt+V", .desc = "Paste text from system clipboard" },
     .{ .key = "c / y (in block nav)", .desc = "Copy selected message to clipboard" },
     .{ .key = "Up / Down", .desc = "Scroll transcript messages / select blocks" },
-    .{ .key = "Tab", .desc = "Expand / collapse active message" },
+    .{ .key = "Tab", .desc = "Accept @/slash completion or expand / collapse message" },
     .{ .key = "Ctrl+O", .desc = "Toggle background jobs modal" },
     .{ .key = "Shift+Tab", .desc = "Cycle focused worker lane / next parallel lane" },
     .{ .key = "Ctrl+L", .desc = "Cycle focused worker lane / split mode", .scope = .lanes },
@@ -85,6 +85,7 @@ pub const help_lines = [_]HelpLine{
     .{ .key = "Ctrl+↑ / Ctrl+↓", .desc = "Jump between files", .scope = .diff_viewer },
     .{ .key = "Shift+↑ / Shift+↓", .desc = "Extend the selection range", .scope = .diff_viewer },
     .{ .key = "[ / ]", .desc = "Jump between hunks", .scope = .diff_viewer },
+    .{ .key = "v", .desc = "Cycle layout: auto / unified / side-by-side", .scope = .diff_viewer },
     .{ .key = "Esc / Ctrl+C", .desc = "Close the diff viewer", .scope = .diff_viewer },
     .{ .key = "Ctrl+S", .desc = "Close & send comments to agent", .scope = .diff_viewer },
 
@@ -128,7 +129,7 @@ pub fn indexOfKey(key: []const u8, scope: Scope) ?usize {
 // binding must still have a help entry. If a handler key is removed or rebound,
 // this fails instead of letting the help screen drift from the implementation.
 test "help documents every diff-viewer, jobs-modal, and lane binding" {
-    const diff_keys = [_][]const u8{ "Ctrl+W", "Ctrl+E", "Ctrl+D", "Ctrl+P", "Ctrl+↑", "Ctrl+↓", "Shift+↑", "Shift+↓", "Esc", "Ctrl+C", "Ctrl+S" };
+    const diff_keys = [_][]const u8{ "Ctrl+W", "Ctrl+E", "Ctrl+D", "Ctrl+P", "Ctrl+↑", "Ctrl+↓", "Shift+↑", "Shift+↓", "v", "Esc", "Ctrl+C", "Ctrl+S" };
     for (diff_keys) |k| {
         try std.testing.expect(indexOfKey(k, .diff_viewer) != null);
     }

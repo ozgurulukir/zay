@@ -76,7 +76,7 @@ Each entry in `mcpServers` is keyed by server name:
 | `headers` | `object`   | Extra HTTP headers for remote servers (string values), e.g. API keys for header-auth servers like Context7. Names must be non-empty single-line tokens (no `:`, whitespace, or line breaks); values must not contain line breaks - before or after `{env:VAR}` expansion. Invalid entries are **dropped at load** with a warning naming the server and header (CR/LF header-injection guard); an empty post-expansion value (e.g. an unset `{env:VAR}`) is allowed. |
 | `type`    | `string`   | Optional transport discriminator (`"stdio"`/`"remote"`) for compatibility with other MCP clients; Zay ignores it. |
 | `enabled` | `boolean`  | Whether this server is active (default `true`).                                                                    |
-| `requestTimeoutMs` | `integer` | Per-server request timeout in milliseconds (default `30000`). Applied to the stdio read poll and the remote HTTP socket timeouts; values below 1 are clamped to 1 at use. |
+| `requestTimeoutMs` | `integer` | Per-server request timeout in milliseconds (default `30000`). Bounds stdio reads and POSIX stdio writes (`writeStdioBounded`), remote HTTP socket timeouts, and whole-request remote SSE streams; values below 1 are clamped to 1 at use. |
 
 A server is either stdio (`command` + `args`) or remote (`url`), never both. Misconfigured entries are caught at parse time.
 

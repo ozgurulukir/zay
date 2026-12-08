@@ -138,7 +138,7 @@ full classified/not-classified surface.
 
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
-| `zay.register_tool(spec)` | `spec.name`, `spec.description`, `spec.parameters`, `spec.handler` | `true` | Register a tool |
+| `zay.register_tool(spec)` | `spec.name`, `spec.description`, `spec.parameters`, `spec.handler` | `true` or `nil, err` | Register a tool (rejects duplicate names and post-init calls) |
 | `zay.on(event, callback)` | `event`, `callback` | `true` | Register a callback; only tool-call events currently fire |
 | `zay.require(mod_path)` | module path relative to the plugin dir | module table | Load another Lua module from the plugin directory (cached; circular requires safe) |
 | `zay.think(prompt)` | `prompt` | _(stub)_ | Recursive LLM call (not yet implemented) |
@@ -148,7 +148,7 @@ full classified/not-classified surface.
 | Function | Parameters | Returns | Description |
 |----------|-----------|---------|-------------|
 | `zay.json_decode(str)` | JSON `string` | Lua value (table/string/number/boolean/nil) or `nil, err` | Parse JSON into a native Lua value. Objects → tables, arrays → 1-indexed tables. |
-| `zay.json_encode(value, opts?)` | any Lua value, `opts.pretty` (bool) | JSON `string` or `nil, err` | Serialize a Lua value to JSON. Tables with contiguous 1..N integer keys become arrays `[...]`; others become objects `{...}`. Empty tables serialize as `[]`. Set `opts.pretty = true` for indent_2 output (human-editable files). Functions/userdata/threads (no JSON form) emit `null`. |
+| `zay.json_encode(value, opts?)` | any Lua value, `opts.pretty` (bool) | JSON `string` or `nil, err` | Serialize a Lua value to JSON. Tables with contiguous 1..N integer keys become arrays `[...]`; others become objects `{...}`. Empty tables serialize as `[]`. Set `opts.pretty = true` for indent_2 output (human-editable files). Functions/userdata/threads (no JSON form) emit `null`. Checkpoints the dispatch budget (cancel/timeout/memory) during traversal and returns `nil, "json_encode: PluginExecutionStopped"` if stopped. |
 
 Use these instead of hand-rolling a JSON parser or shelling out to `jq`. They
 round-trip cleanly: `json_decode(json_encode(t))` recovers `t` for data tables.
@@ -263,7 +263,7 @@ sockets to any plugin regardless of what it declares.
 | `file_access` | Declares the plugin reads/writes files (via `zay.*` bridges) | `false` | advisory only - `io.*` is never exposed |
 | `network_access` | Declares the plugin needs network access | `false` | advisory only - no network API exists in the sandbox |
 | `require_others` | Declares the plugin may `require()` modules | `true` | advisory only - `zay.require` is always scoped to the plugin's own directory |
-| `allow_os_execute` | Allow `os.execute`, `zay.run_bash`, and `zay.run_shell` (those fields are `nil` unless granted) | `false` | yes |
+| `allow_os_execute` | Allow `os.execute`, `zay.run_bash`, `zay.run_shell`, `zay.git_add`, and `zay.git_commit` (those fields are `nil` unless granted) | `false` | yes |
 | `allow_os_remove` | Allow `os.remove`/`os.rename`, `zay.delete_path`, and `zay.move_path` (those fields are `nil` unless granted) | `false` | yes |
 | `allow_env` | Allow `zay.get_env` to read arbitrary environment variables; without it only the harmless allowlist above is served | `false` | yes |
 
