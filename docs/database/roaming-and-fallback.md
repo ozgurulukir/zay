@@ -12,6 +12,7 @@ To ensure conflict-free coexistence:
    - Fallback: `"default-host"` (logged with a warning)
 3. Sessions and lane reviews recorded from each machine retain their originating `host_id`.
 4. In the session picker (`/resume`), sessions can be inspected and filtered while preserving distinct lane recovery manifests across machines.
+5. Existing project root bindings (`project_locations`) written under another same-machine identity (`ZAY_HOST_ID`, `COMPUTERNAME`, `HOSTNAME`, or OS machine id) remain readable on the same physical machine and promote verified local roots under the active `host_id`. Unambiguous local `default-host` bindings are migrated at startup, while bindings from foreign machines still prompt for a local project root.
 
 ---
 
