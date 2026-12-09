@@ -14,8 +14,11 @@
 - **`notifications/tools/list_changed`**: Handled for servers that advertise
   `capabilities.tools.listChanged`. The notification sets `pending_tools_refresh` on the
   client; the TUI tick's `drainMcpNotifications` polls it, re-runs `tools/list`, and
-  re-injects the refreshed schemas automatically. (The notification is captured when it
-  arrives during a request read; reopen `/mcp` or press `r` to force a re-sync any time.)
+  re-injects the refreshed schemas automatically. Transient refresh failures (malformed
+  pages, timeouts, oversized responses) log a warning and keep the previous tool cache
+  live; terminal transport failures mark the client `failed` so config reconciliation
+  relaunches it. (The notification is captured when it arrives during a request read;
+  reopen `/mcp` or press `r` to force a re-sync any time.)
 
 ---
 

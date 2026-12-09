@@ -57,7 +57,7 @@ Run after code changes:
 - `zig build test-plugin` - runs the example Lua plugins' `test.lua` suites. Its exit code is the gate: must be 0. `test_runner.run()` is idempotent; `test_runner.zig` logs at `warn` (not `err`) so the intentional syntax-error test doesn't fail the build. New `test.lua` files under `plugins/packages/*/` are discovered automatically at configure time, and a plugin directory with **no** `test.lua` fails configure: add the test, or add the directory to `plugin_test_exemptions` in `build.zig` so the exception is reviewable. The Zig runner auto-runs `return test_runner.run()` after loading each file and **fails on 0 tests** - a test file with no `it` blocks is a failure.
 - After TUI changes that touch mode transitions, focus routing, overlay open/close, or the input draw path: `zig build` then `python3 tools/pty-smoke/pty_smoke.py` - it drives the real binary under a pty and asserts, among other checks, that typed input still echoes after leaving the command menu, transcript search, and help - vxfw focus calls are no-ops under `zig build test`, so this is the only gate for the dead-typed-input crash class. On Windows run it as `uv run --with pywinpty python tools/pty-smoke/pty_smoke.py` (ConPTY via pywinpty); on POSIX plain `python3` suffices (a standard-library pty). The script picks `zig-out/bin/zay.exe` on Windows and `zig-out/bin/zay` on POSIX; pass another exe as argv[1]. Takes ~2-3 minutes (boot can legitimately take ~25s).
 
-CI (`.github/workflows/ci.yml`) enforces this gate on every push and pull request: `zig build test`, `zig build test-plugin`, `zig fmt --check` (project sources; vendored code is excluded so it stays byte-identical to upstream), the control-byte check on tracked text files, the doc-link check (`scripts/check_doc_links.py`) with its self-tests (`scripts/test_check_doc_links.py`), and the module-boundary/purity check (`scripts/check_boundaries.py`) with its self-tests. A separate `windows-gates` job runs `scripts/verify_plugin_quality.ps1` under PowerShell and executes the built `zay.exe --version`, so the Windows-only scripts are proven on a Windows runner rather than reviewed statically.
+CI (`.github/workflows/ci.yml`) enforces this gate on every push and pull request: `zig build test`, `zig build test-plugin`, `zig fmt --check` (project sources; vendored code is excluded so it stays byte-identical to upstream), the control-byte check on tracked text files, the doc-link check (`scripts/check_doc_links.py`) with its self-tests (`scripts/test_check_doc_links.py`), and the module-boundary/purity check (`scripts/check_boundaries.py`) with its self-tests. A separate `windows-gates` job runs the Windows-gated containment test suites (`zig build test -Dtest-filter=pwsh` and `zig build test -Dtest-filter="refresh snapshot"`), executes `scripts/verify_plugin_quality.ps1` under PowerShell, and runs the built `zay.exe --version`, so Windows-only suites and scripts are proven on a Windows runner rather than reviewed statically.
 
 ### Test runner quirks (read before debugging a failure)
 
@@ -108,12 +108,15 @@ does not include the filter, so sharing one would run the wrong target). It
 builds in `ReleaseSafe`: Zig 0.16.0's Debug fuzz test runner does not compile
 its error-reporting path, while `ReleaseSafe` keeps the safety checks that turn
 a bad decode into a fuzz failure. A crashing input is stored under
-`.zig-cache/fuzz/<target>/` (`f/`, `h/`, and `v/`); copy the reproducer into
-`tests/fuzz/corpus/<target>/` so the regular suite covers it from then on.
+`.zig-cache/fuzz/<target>/` (`f/crash` and `v/`, alongside corpus state in `f/`
+and `h/`); copy the reproducer into `tests/fuzz/corpus/<target>/` so the
+regular suite covers it from then on.
 
-`.github/workflows/fuzz.yml` runs `zig build fuzz -Dfuzz-nightly` nightly and on
-manual dispatch, which uses each target's `budget` from `tests/fuzz/targets.json`
-and uploads those fuzz directories when a run fails.
+`.github/workflows/fuzz.yml` caches `.zig-cache/fuzz`, runs
+`zig build fuzz -Dfuzz-nightly` nightly and on manual dispatch using each
+target's `budget` from `tests/fuzz/targets.json`, and uploads only the
+reproducer paths (`.zig-cache/fuzz/*/f/crash` and `.zig-cache/fuzz/*/v`) when a
+run fails.
 Fuzzing is unsupported on Windows (the Zig build runner's `--fuzz` mode is
 POSIX-only); the corpus-only tests still run there via `zig build test`.
 

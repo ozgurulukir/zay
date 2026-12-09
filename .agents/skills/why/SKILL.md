@@ -21,7 +21,7 @@ Anchor the question in a concrete file, symbol, invariant, or behavior first, th
    git show <commit> --stat --oneline
    ```
 3. Regression tests and fixtures encoding a motivating failure or compatibility rule.
-4. Configured graph tools (`docs/CODE_INTELLIGENCE.md`) or connected sources placed in scope.
+4. Any configured graph tools or connected sources placed in scope.
 
 Use `gh` for PR context only when a commit or repo reference identifies a PR number. Cite only inspected sources, and list unavailable sources as explicit gaps.
 

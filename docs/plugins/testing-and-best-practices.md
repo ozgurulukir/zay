@@ -34,9 +34,9 @@ Plugins run in a restricted Lua environment. The following are available:
 
 The following are **blocked** by default: `io`, `debug`, `package`, `loadfile`,
 `dofile`, `os.execute`, `os.remove`, `os.rename`, as well as `zay.run_bash`,
-`zay.run_shell`, `zay.delete_path`, and `zay.move_path`. Grant
-`allow_os_execute = true` or `allow_os_remove = true` in `plugin.lua` when
-those capabilities are needed.
+`zay.run_shell`, `zay.git_add`, `zay.git_commit`, `zay.delete_path`, and
+`zay.move_path`. Grant `allow_os_execute = true` or `allow_os_remove = true` in
+`plugin.lua` when those capabilities are needed.
 
 Instead of blocked standard-library functions, use `zay.*` bridge functions:
 - Use `zay.read_file()` instead of `io.open()`

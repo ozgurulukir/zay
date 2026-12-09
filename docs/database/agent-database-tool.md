@@ -1,7 +1,7 @@
 ### Supported actions:
 - **`health`**: Checks connectivity and reports the backend engine (`turso (libsql)`, `postgres`, or `sqlite`) and status.
 - **`schema`**: Discovers table structures, column types, nullable flags, and primary keys.
-- **`query`**: Runs read-only `SELECT` queries (formatted as Markdown tables). Select only needed columns and use `LIMIT` or keyset pagination when exploring large tables.
+- **`query`**: Runs read-only `SELECT` queries (formatted as Markdown tables). The read guard rejects data-modifying keywords/CTEs (`INSERT`, `UPDATE`, `DELETE`, `REPLACE INTO`, `CREATE`, `DROP`, `ALTER`, etc.), depth-0 `SELECT ... INTO`, locking clauses (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`), and side-effecting functions (`nextval`, `setval`, `dblink_exec`, `pg_terminate_backend`, `lo_import`, `set_config`, `load_extension`, etc.) - use `action='exec'` for writes. Local SQLite queries are capped at **100,000 rows** (`QueryTooManyRows`) and infer each column's type from its first non-NULL cell (defaulting to `text` if all values are NULL), matching Turso/D1. Select only needed columns and use `LIMIT` or keyset pagination when exploring large tables.
 - **`exec`**: Runs DDL/DML statements (`INSERT`, `UPDATE`, `CREATE TABLE`) and reports success; remote service responses also include change counts.
 - **`search_tool_result`**: Finds a case-sensitive literal in a saved large tool result and returns bounded chunk/character offsets. Defaults to five matches per call, up to eight; use `match_offset` to continue.
 - **`read_tool_result`**: Reads a large tool result saved by the executor, using its `result_id`, zero-based `chunk`, character `offset`, and `limit` (up to 4096 characters per call).

@@ -9,7 +9,7 @@ Explain runtime behavior and architecture from source evidence so a maintainer k
 
 ## Discovery order
 
-1. Read `AGENTS.md` and `docs/CODE_INTELLIGENCE.md`. When graph tools (Codebase Memory / GitNexus) are indexed and available, use them for symbol discovery; otherwise inspect source, tests, and git history directly.
+1. Read `AGENTS.md`, `docs/index.md`, and the relevant topic page under `docs/patterns/README.md`, then inspect source, tests, and git history directly.
 2. Use literal search (`rg`) for strings, error messages, config keys, and docs.
 3. Verify negative index results with literal search and direct reads before concluding code is absent; note any index staleness or fallback limits.
 

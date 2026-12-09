@@ -72,7 +72,7 @@ Then type a request, e.g. `explain this repository` or `fix the failing tests`. 
 
 ## Features
 
-1. **Native TUI** — terminal interface with scrolling and custom color themes, built on libvaxis.
+1. **Native TUI** — terminal interface with scrolling, custom color themes, hover/click affordances (clickable status bar, link hover, code-block copy chip), inline completion preview, and auto side-by-side diff viewing, built on libvaxis.
 2. **LLM providers** — native ChatGPT and Codex OAuth, plus configurable
    OpenAI-compatible endpoints.
 3. **Parallel git lanes** — run multiple agent threads concurrently in
@@ -123,6 +123,7 @@ risky command.
 | `@file` | Attach file contents directly into prompt |
 | `$skill` | Invoke a specialized agent skill |
 | `Ctrl+O` | Background Jobs & Log Viewer |
+| `Tab` | Accept `@`/slash completion preview (or expand/collapse active message) |
 | `Shift+Tab` | Cycle between active parallel lanes |
 | `Ctrl+L` | Cycle the focused worker lane in split view |
 | `Ctrl+W` | Cycle split layout (dual → grid → tab) |
@@ -147,9 +148,9 @@ risky command.
 ## Release Targets
 
 The release workflow builds Linux x86_64, macOS arm64 (Apple Silicon), and
-Windows x86_64 binaries. It runs a `--version` smoke check on Linux and macOS;
-the Windows artifact is build-only in that workflow. The macOS binary is
-unsigned; see the installer's Gatekeeper note if macOS blocks it.
+Windows x86_64 binaries and runs a `--version` runtime smoke check on all three
+targets. The macOS binary is unsigned; see the installer's Gatekeeper note if
+macOS blocks it.
 
 ## Contributing
 
