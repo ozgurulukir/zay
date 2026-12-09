@@ -131,7 +131,7 @@ pub fn initSession(target: *AgentRuntime, genesis: AgentRuntime.Genesis) !void {
         // store must fail loudly, not surface a misleading MissingSession.
         try target.session_writer.initResumeFromStore(gpa, io, home_dir, id, store, genesis.host_id);
     } else {
-        try target.session_writer.initFromStore(gpa, io, home_dir, session_dir, store, genesis.host_id);
+        try target.session_writer.initFromStoreWithEnv(gpa, io, home_dir, session_dir, store, genesis.host_id, genesis.environ_map);
     }
     target.session_writer_started = true;
     errdefer target.session_writer.deinit();

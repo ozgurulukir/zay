@@ -148,10 +148,7 @@ fn openPickerStore(app: *App) !session_mod.SessionManager {
     errdefer manager.deinit();
     // INV-HOST-ID resolves the identity ONCE; the picker inherits the same
     // env map so an alias change does not orphan existing project bindings.
-    var aliases: std.ArrayList([]const u8) = .empty;
-    defer aliases.deinit(app.gpa);
-    try session_mod.hostAliases(&aliases, app.gpa, app.io, hostIdOf(app), app.environ_map);
-    for (aliases.items) |alias| manager.addHostAlias(alias);
+    try manager.addHostAliasesFromEnv(app.environ_map);
     return manager;
 }
 
@@ -727,6 +724,7 @@ fn createRuntimeImpl(app: *App, cwd: []const u8, session_dir: []const u8, sessio
             .config = config.*,
             .diagnostics = diagnostics,
             .host_id = host_id,
+            .environ_map = app.environ_map,
             .template = template,
         });
     }

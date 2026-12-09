@@ -104,11 +104,25 @@ pub const SessionWriter = struct {
         store: session_mod.SessionStore,
         host_id: []const u8,
     ) Error!void {
+        return initFromStoreWithEnv(target, gpa, io, home_dir, cwd, store, host_id, null);
+    }
+
+    pub fn initFromStoreWithEnv(
+        target: *SessionWriter,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        home_dir: []const u8,
+        cwd: []const u8,
+        store: session_mod.SessionStore,
+        host_id: []const u8,
+        env_map: ?*const std.process.Environ.Map,
+    ) Error!void {
         assert(home_dir.len > 0);
         assert(cwd.len > 0);
         assert(host_id.len > 0);
         var manager = try SessionManager.initStore(gpa, io, home_dir, store, host_id, true);
         errdefer manager.deinit();
+        try manager.addHostAliasesFromEnv(env_map);
         const session = try manager.create(cwd, .{});
         try target.initWithSessionAndStart(gpa, io, manager, session, queue_capacity_default);
     }
@@ -768,4 +782,37 @@ test "teardown arms the exit signal exactly when entries are unsaved" {
         writer.deinit();
         try std.testing.expect(unsaved_writes_at_teardown);
     }
+}
+
+test "initFromStoreWithEnv reuses existing project_key across same-machine host aliases" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions.sqlite" });
+    defer gpa.free(db_path);
+
+    var env_old = std.process.Environ.Map.init(gpa);
+    defer env_old.deinit();
+    try env_old.put("HOSTNAME", "old-host");
+
+    var env_new = std.process.Environ.Map.init(gpa);
+    defer env_new.deinit();
+    try env_new.put("ZAY_HOST_ID", "new-host");
+    try env_new.put("HOSTNAME", "old-host");
+
+    const store: session_mod.SessionStore = .{ .kind = .local_sqlite, .path = db_path };
+    var first_writer: SessionWriter = undefined;
+    try first_writer.initFromStoreWithEnv(gpa, io, ".", "/work/same-project", store, "old-host", &env_old);
+    defer first_writer.deinit();
+    var first_summary = try first_writer.sessionSummary(gpa);
+    defer first_summary.deinit(gpa);
+
+    var second_writer: SessionWriter = undefined;
+    try second_writer.initFromStoreWithEnv(gpa, io, ".", "/work/same-project", store, "new-host", &env_new);
+    defer second_writer.deinit();
+    var second_summary = try second_writer.sessionSummary(gpa);
+    defer second_summary.deinit(gpa);
+
+    try std.testing.expectEqualStrings(first_summary.project_key.?, second_summary.project_key.?);
 }
