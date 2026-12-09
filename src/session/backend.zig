@@ -391,10 +391,69 @@ pub fn resolveHostId(gpa: std.mem.Allocator, io: std.Io, env_map: ?*const std.pr
     return try gpa.dupe(u8, "default-host");
 }
 
+/// The legacy pre-#774 identity. Shared by every machine that launched Zay
+/// without an env map, so a one-time local-store migration folds only the
+/// unambiguous legacy bindings into the current host (#817).
+pub const default_host_id: []const u8 = "default-host";
+
+/// Bounded set of owned identities that may describe this physical machine.
+/// Alias reads never include `default-host`: that bucket can contain several
+/// machines, so only the bounded local migration may promote it.
+pub fn hostAliases(
+    aliases: *std.ArrayList([]u8),
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    host_id: []const u8,
+    env_map: ?*const std.process.Environ.Map,
+) !void {
+    errdefer deinitHostAliases(gpa, aliases);
+    try appendUniqueOwned(aliases, gpa, host_id);
+    if (env_map) |em| {
+        const env_keys = [_][]const u8{ "ZAY_HOST_ID", "COMPUTERNAME", "HOSTNAME" };
+        for (env_keys) |key| {
+            const value = em.get(key) orelse continue;
+            try appendUniqueOwned(aliases, gpa, value);
+        }
+    }
+    if (machineId(gpa, io)) |id| {
+        defer gpa.free(id);
+        try appendUniqueOwned(aliases, gpa, id);
+    }
+}
+
+/// Release every owned slice in `aliases` and the backing list itself.
+pub fn deinitHostAliases(gpa: std.mem.Allocator, aliases: *std.ArrayList([]u8)) void {
+    for (aliases.items) |alias| gpa.free(alias);
+    aliases.deinit(gpa);
+}
+
+/// Append a cloned alias only when `value` is non-empty and not already present
+/// by exact bytes. Exact deduplication keeps distinct case variants in SQL
+/// `IN (...)` predicates, which are case-sensitive in SQLite and PostgreSQL.
+fn appendUniqueOwned(aliases: *std.ArrayList([]u8), gpa: std.mem.Allocator, value: []const u8) !void {
+    if (value.len == 0) return;
+    for (aliases.items) |existing| {
+        if (std.mem.eql(u8, existing, value)) return;
+    }
+    const owned = try gpa.dupe(u8, value);
+    errdefer gpa.free(owned);
+    try aliases.append(gpa, owned);
+}
+
+/// True when `candidate` belongs to the same-machine alias set. Case-insensitive
+/// because hostnames and Windows machine names are case-insensitive in
+/// practice; exact matches are the common path.
+pub fn isHostAlias(candidate: []const u8, aliases: anytype) bool {
+    for (aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(candidate, alias)) return true;
+    }
+    return false;
+}
+
 /// Read the OS machine id (`/etc/machine-id`, then `/var/lib/dbus/machine-id`).
 /// Returns null on platforms without one or on read failure. Caller owns the
 /// result.
-fn machineId(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
+pub fn machineId(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
     const candidates = [_][]const u8{ "/etc/machine-id", "/var/lib/dbus/machine-id" };
     for (candidates) |path| {
         const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256)) catch continue;
@@ -589,4 +648,46 @@ test "local query infers column type from the first non-NULL row" {
     var all_null = try backend.query(io, "select null as empty", &.{});
     defer all_null.deinit();
     try std.testing.expectEqual(ColumnType.text, all_null.types[0]);
+}
+
+test "hostAliases collects owned unique aliases without default-host and handles OOM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("ZAY_HOST_ID", "Debian");
+    try env.put("COMPUTERNAME", "");
+    try env.put("HOSTNAME", "debian");
+
+    var aliases: std.ArrayList([]u8) = .empty;
+    defer deinitHostAliases(gpa, &aliases);
+    try hostAliases(&aliases, gpa, io, "Debian", &env);
+
+    // Exact deduplication keeps both "Debian" and "debian" for case-sensitive
+    // SQL `IN (...)` predicates, while never including `default_host_id`.
+    try std.testing.expect(aliases.items.len >= 2);
+    try std.testing.expectEqualStrings("Debian", aliases.items[0]);
+    try std.testing.expectEqualStrings("debian", aliases.items[1]);
+    try std.testing.expect(!isHostAlias(default_host_id, aliases.items));
+    try std.testing.expect(isHostAlias("DEBIAN", aliases.items));
+
+    if (machineId(gpa, io)) |id| {
+        defer gpa.free(id);
+        // Must still be valid owned memory after `hostAliases` returns.
+        try std.testing.expectEqualStrings(id, aliases.items[aliases.items.len - 1]);
+    }
+
+    // OOM at any point in `hostAliases` must unwind cleanly without leaking.
+    var fail_index: usize = 0;
+    while (fail_index < 12) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var oom_aliases: std.ArrayList([]u8) = .empty;
+        hostAliases(&oom_aliases, fa.allocator(), io, "Debian", &env) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        deinitHostAliases(fa.allocator(), &oom_aliases);
+        break;
+    }
 }

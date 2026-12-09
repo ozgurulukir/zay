@@ -257,6 +257,9 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
             break :blk null;
         };
         defer manager.deinit();
+        manager.addHostAliasesFromEnv(init.environ_map) catch |err| {
+            log.warn("session.autoresume.host_aliases_failed err={s}", .{@errorName(err)});
+        };
         // 1. Validated driver pin. A non-null result's allocation passes to
         // the caller (freed with `resume_session_id`) — never deferred-freed
         // here.
@@ -319,6 +322,7 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
                 .config = load_result.config,
                 .diagnostics = diagnostics,
                 .host_id = host_id,
+                .environ_map = init.environ_map,
             });
         };
     } else {
@@ -332,6 +336,7 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
             .config = load_result.config,
             .diagnostics = diagnostics,
             .host_id = host_id,
+            .environ_map = init.environ_map,
         });
     }
     diagnostics_owned = false;

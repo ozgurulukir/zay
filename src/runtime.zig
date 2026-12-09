@@ -110,6 +110,7 @@ pub const AgentRuntime = struct {
         config: config_mod.Config,
         diagnostics: []config_mod.Diagnostic,
         host_id: []const u8,
+        environ_map: ?*const std.process.Environ.Map = null,
         session_id: ?[]const u8 = null,
         session_store: ?session_mod.SessionStore = null,
         /// App config arena for `restoreResumedModel`'s overwrite-in-arena
