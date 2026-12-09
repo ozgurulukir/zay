@@ -6,6 +6,24 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+### Added
+- TUI: inline completion preview with Tab accept, per-code-block copy chips, clickable status bar segments with a compact fallback, and hover highlighting for links and picker rows (#761, #759).
+
+### Changed
+- TUI: side-by-side diff layout on wide terminals; split oversized widget files and unify flat-picker scaffolding (#760, #758).
+- Docs: sync user docs, patterns, skills, and the help overlay with recent behavior; document same-machine host-alias lookup and legacy migration (#817, #819).
+- Build: drop the unused uucode dependency and document `NO_COLOR` and `EDITOR` (#813).
+
+### Fixed
+- TUI: correct lane, diff, search, paste, status bar, and input edge cases; open links on Windows through ShellExecuteW; stamp running tool rows only on tool delta events; cover diff drain arms and warm refresh paths (#782, #804, #808, #810, #811).
+- Security: close containment and read-only SQL bypasses, tighten URL redaction, and harden the shell, database, Lua, and classifier boundaries (#780, #796, #802).
+- Session/agent: make local result storage atomic, keep v9 project bindings across host-id changes, own host aliases, exit non-zero when queued session writes are dropped, drain the agent queue atomically, and surface lost messages and dropped requeues (#781, #785, #795, #807, #818).
+- AI/MCP: omit anonymous auth, tolerate stream oddities, redact logged URLs, silence anonymous Codex handshakes, keep discovery on MCP refresh failures, match response IDs, and bound stdio writes and SSE reads (#783, #784, #794, #797).
+- Lua/plugins: checkpoint JSON encoding against the dispatch budget and bound encode walks (#786, #795).
+- CI: cover new plugins and Windows-gated containment suites, fix plugin discovery and docs checks, and run the Windows release smoke test (#787, #793, #812).
+
 ## [0.12.5] - 2026-12-04
 
 ### Fixed
@@ -264,7 +282,8 @@ See the [GitHub releases](https://github.com/ozgurulukir/zay/releases) and git
 history for prior changes. Older entries are not yet backfilled in this file
 (TODO: backfill from release notes).
 
-[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.12.5...HEAD
+[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ozgurulukir/zay/releases/tag/v0.13.0
 [0.12.5]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.5
 [0.12.4]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.4
 [0.12.3]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.3
