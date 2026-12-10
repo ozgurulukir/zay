@@ -238,6 +238,45 @@ pub fn isSuccess(status: u16) bool {
     return status >= 200 and status < 300;
 }
 
+/// Read a whole (decompressed) response body into owned memory, bounded at
+/// `max_bytes`. Caller frees the returned slice with `gpa`.
+///
+/// This is the one canonical read+decompress sequence (#815.2): the
+/// `content_encoding` switch sizes a heap window buffer for zstd/deflate/
+/// gzip (identity needs none), `.compress` is rejected with
+/// `error.UnsupportedCompressionMethod`, and the decompressing reader is
+/// drained via `allocRemaining(..., .limited(max_bytes))` — so an oversized
+/// body fails with `error.StreamTooLong` and every other read error passes
+/// through unchanged. Callers map `StreamTooLong` to their own size error
+/// (e.g. `error.ResponseTooLarge`) because that name is per-module.
+///
+/// Streaming consumers (SSE / incremental parsers) must NOT use this: they
+/// need `Response.readerDecompressing` directly so chunks can be observed
+/// as they arrive (see `src/ai/transport.zig`).
+pub fn readBody(gpa: std.mem.Allocator, response: *std.http.Client.Response, max_bytes: usize) ![]u8 {
+    var empty_decompress_buffer: [0]u8 = .{};
+    var decompress_buffer: []u8 = &empty_decompress_buffer;
+    var decompress_buffer_owned = false;
+    switch (response.head.content_encoding) {
+        .identity => {},
+        .zstd => {
+            decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
+            decompress_buffer_owned = true;
+        },
+        .deflate, .gzip => {
+            decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
+            decompress_buffer_owned = true;
+        },
+        .compress => return error.UnsupportedCompressionMethod,
+    }
+    defer if (decompress_buffer_owned) gpa.free(decompress_buffer);
+
+    var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    return reader.allocRemaining(gpa, .limited(max_bytes));
+}
+
 /// Pure head-cut for log lines: bodies at or under `log_head_bytes_max` pass
 /// through verbatim (no allocation, no marker); longer bodies are cut at the
 /// Pure head-cut for log lines: bodies at or under `log_head_bytes_max` pass

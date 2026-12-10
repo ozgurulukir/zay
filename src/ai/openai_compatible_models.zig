@@ -7,7 +7,6 @@ const openai_endpoint = @import("openai_endpoint.zig");
 const provider_headers = @import("provider_headers.zig");
 
 const redirect_buffer_bytes = http.redirect_buffer_bytes;
-const transfer_buffer_bytes = http.transfer_buffer_bytes;
 const response_bytes_max: u32 = 1 * 1024 * 1024;
 const model_count_max: u32 = 512;
 
@@ -126,27 +125,7 @@ pub fn listModels(
 }
 
 fn readBody(gpa: std.mem.Allocator, response: *std.http.Client.Response) ![]u8 {
-    var empty_decompress_buffer: [0]u8 = .{};
-    var decompress_buffer: []u8 = &empty_decompress_buffer;
-    var decompress_buffer_owned = false;
-    switch (response.head.content_encoding) {
-        .identity => {},
-        .zstd => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
-            decompress_buffer_owned = true;
-        },
-        .deflate, .gzip => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
-            decompress_buffer_owned = true;
-        },
-        .compress => return error.UnsupportedCompressionMethod,
-    }
-    defer if (decompress_buffer_owned) gpa.free(decompress_buffer);
-
-    var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return reader.allocRemaining(gpa, .limited(response_bytes_max)) catch |err| switch (err) {
+    return http.readBody(gpa, response, response_bytes_max) catch |err| switch (err) {
         error.StreamTooLong => error.ResponseTooLarge,
         else => |e| e,
     };
