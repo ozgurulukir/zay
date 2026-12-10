@@ -84,7 +84,7 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
             // Paste bypasses ProviderPicker.handle, so mark the key dirty
             // here too — otherwise a pasted key over a pre-filled one stays
             // masked and the user can't verify the paste.
-            app.pickers.provider.key_dirty = true;
+            app.provider_state.picker.key_dirty = true;
         },
         .settings_value => try app.input_buffers.settings_text.appendSlice(app.gpa, clean_text),
         .diff_comment => try app.inputs.comment.insertSliceAtCursor(clean_text),
@@ -428,13 +428,13 @@ test "pasteToFocusedInput inserts text into provider key input in provider form"
     defer app.deinit();
 
     app.mode = .provider_picker;
-    app.pickers.provider.stage = .form;
+    app.provider_state.picker.stage = .form;
 
     try pasteToFocusedInput(&app, "sk-proj-12345");
-    try std.testing.expectEqualStrings("sk-proj-12345", app.input_buffers.provider_key.items);
+    try std.testing.expectEqualStrings("sk-proj-12345", app.provider_state.key_input.items);
     // Paste bypasses ProviderPicker.handle, so it must mark the key dirty to
     // reveal the pasted value for verification.
-    try std.testing.expect(app.pickers.provider.key_dirty);
+    try std.testing.expect(app.provider_state.picker.key_dirty);
 }
 
 test "extractFirstCodeBlock extracts fenced content" {

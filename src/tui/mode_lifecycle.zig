@@ -40,10 +40,10 @@ pub fn syncModeWithInput(app: *App, value: []const u8) !void {
 pub fn cancelMode(app: *App) !bool {
     if (app.mode == .normal) return false;
     // Esc inside the provider setup form returns to the provider list.
-    if (app.mode == .provider_picker and app.pickers.provider.stage == .form) {
-        app.pickers.provider.stage = .list;
-        app.pickers.provider.form_handle = null;
-        app.input_buffers.provider_key.clearRetainingCapacity();
+    if (app.mode == .provider_picker and app.provider_state.picker.stage == .form) {
+        app.provider_state.picker.stage = .list;
+        app.provider_state.picker.form_handle = null;
+        app.provider_state.key_input.clearRetainingCapacity();
         return true;
     }
     // Settings: Esc cancels any active text edit, or closes the panel.
@@ -154,7 +154,7 @@ pub fn modeTextInputSlot(app: *const App) TextInputSlot {
             // lands in the (retained) palette filter.
             .browsing, .deleting, .blocked => .palette,
         },
-        .provider_picker => if (app.pickers.provider.stage == .form) .provider_key else .none,
+        .provider_picker => if (app.provider_state.picker.stage == .form) .provider_key else .none,
         .settings => if (app.pickers.settings.edit_target != .none) .settings_value else .none,
         .diff_viewer => switch (app.diff.sub) {
             .commenting => .diff_comment,
@@ -234,10 +234,10 @@ pub fn closeRuntimeBoundOverlays(app: *App, lane_id: []const u8) bool {
         },
         .session_picker => app.resumeClear(),
         .provider_picker => {
-            if (app.pickers.provider.stage == .form) {
-                app.pickers.provider.stage = .list;
-                app.pickers.provider.form_handle = null;
-                app.input_buffers.provider_key.clearRetainingCapacity();
+            if (app.provider_state.picker.stage == .form) {
+                app.provider_state.picker.stage = .list;
+                app.provider_state.picker.form_handle = null;
+                app.provider_state.key_input.clearRetainingCapacity();
             }
         },
         else => {},
@@ -262,8 +262,8 @@ fn submitProviderPicker(app: *App) !bool {
     // them run. Opening a fresh entry form on an idle lane is blocked too
     // — its submit would crash, so blocking at entry is consistent.
     if (refuseOnIdleLane(app)) return true;
-    if (app.pickers.provider.stage == .form) {
-        if (app.pickers.provider.form_handle) |handle| {
+    if (app.provider_state.picker.stage == .form) {
+        if (app.provider_state.picker.form_handle) |handle| {
             switch (handle) {
                 .builtin => |provider| provider_model.submitProviderSetup(app, provider) catch |err| try app.reportConnectionError(err),
                 .dynamic => |provider| provider_model.submitDynamicProviderSetup(app, provider) catch |err| try app.reportConnectionError(err),
@@ -275,7 +275,7 @@ fn submitProviderPicker(app: *App) !bool {
     }
     const filter = try app.peekPaletteInput();
     defer app.gpa.free(filter);
-    if (app.pickers.provider.selectedAction(filter)) |action| {
+    if (app.provider_state.picker.selectedAction(filter)) |action| {
         switch (action) {
             .connect_codex => provider_model.connectCodex(app) catch |err| try app.reportConnectionError(err),
             .sign_out_codex => {
@@ -633,7 +633,7 @@ pub fn shouldOpenCommandMenuForSlash(app: *const App, key: vaxis.Key) bool {
         // Don't open the command menu while the user is renaming or deleting.
         .session_picker => app.nav.session_action == .browsing and app.inputs.palette.buf.realLength() == 0,
         .model_picker, .tree_picker, .theme_picker => app.inputs.palette.buf.realLength() == 0,
-        .provider_picker => app.pickers.provider.stage == .list and app.inputs.palette.buf.realLength() == 0,
+        .provider_picker => app.provider_state.picker.stage == .list and app.inputs.palette.buf.realLength() == 0,
         // In search mode a leading '/' opens the command menu only when the
         // search box is still empty; once a query is active it stays part of it.
         .search => app.inputs.palette.buf.realLength() == 0,
@@ -1041,12 +1041,12 @@ test "closeRuntimeBoundOverlays resets each runtime-bound mode with a notice" {
 
     // Provider picker form: borrowed handle dropped, back to list stage.
     app.mode = .provider_picker;
-    app.pickers.provider.stage = .form;
-    app.pickers.provider.form_handle = .{ .builtin = .openai };
+    app.provider_state.picker.stage = .form;
+    app.provider_state.picker.form_handle = .{ .builtin = .openai };
     try std.testing.expect(closeRuntimeBoundOverlays(&app, "w1"));
     try std.testing.expectEqual(App.Mode.normal, app.mode);
-    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.list, app.pickers.provider.stage);
-    try std.testing.expect(app.pickers.provider.form_handle == null);
+    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.list, app.provider_state.picker.stage);
+    try std.testing.expect(app.provider_state.picker.form_handle == null);
 
     // Model picker / tree picker / save message: plain close.
     for ([_]App.Mode{ .model_picker, .tree_picker, .save_message }) |m| {
@@ -1133,9 +1133,9 @@ test "modeTextInputSlot set is exhaustive and stable" {
     try std.testing.expectEqual(TextInputSlot.session_project_root, modeTextInputSlot(&app));
 
     app.mode = .provider_picker;
-    app.pickers.provider.stage = .list;
+    app.provider_state.picker.stage = .list;
     try std.testing.expectEqual(TextInputSlot.none, modeTextInputSlot(&app));
-    app.pickers.provider.stage = .form;
+    app.provider_state.picker.stage = .form;
     try std.testing.expectEqual(TextInputSlot.provider_key, modeTextInputSlot(&app));
 
     app.mode = .settings;

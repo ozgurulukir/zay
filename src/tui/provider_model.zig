@@ -61,7 +61,7 @@ pub fn openProviderPicker(self: *App) !void {
     // on the UI thread froze the whole TUI on slow networks). A background
     // refresh job keeps the registry fresh instead.
     try ensureModelsDevRegistry(self);
-    self.pickers.provider.reset();
+    self.provider_state.picker.reset();
     self.setMode(.provider_picker);
     // Background registry refresh: keeps newly added providers visible
     // without a blocking network fetch on the UI thread (the picker is
@@ -92,7 +92,7 @@ pub fn rebuildProviderEntries(self: *App) !void {
     else
         &.{};
     try buildMergedProviderList(self, providers);
-    self.pickers.provider.clampSelection();
+    self.provider_state.picker.clampSelection();
 }
 
 /// Drop the merged provider entries + form state. Entries and form handles
@@ -100,12 +100,11 @@ pub fn rebuildProviderEntries(self: *App) !void {
 /// replaced (e.g. the cross-project session switch frees the old config) —
 /// otherwise the next frame would render freed memory.
 pub fn invalidateProviderEntries(self: *App) void {
-    if (self.provider_state.entries_slice) |slice| self.gpa.free(slice);
-    self.provider_state.entries_slice = null;
-    self.pickers.provider.entries = &.{};
-    self.pickers.provider.selection = 0;
-    self.pickers.provider.stage = .list;
-    self.pickers.provider.form_handle = null;
+    if (self.provider_state.picker.entries.len > 0) self.gpa.free(self.provider_state.picker.entries);
+    self.provider_state.picker.entries = &.{};
+    self.provider_state.picker.selection = 0;
+    self.provider_state.picker.stage = .list;
+    self.provider_state.picker.form_handle = null;
 }
 
 /// Three-layer merge: builtin catalogue → models.dev (overrides) → config
@@ -151,13 +150,12 @@ fn buildMergedProviderList(self: *App, all_providers: []const modelsdev.Provider
 
     // Allocate the replacement before freeing the old slice: on OOM the old
     // entries stay installed and valid. Freeing first would leave
-    // `entries_slice` (and `pickers.provider.entries`) pointing at freed
-    // memory, and `deinitSharedServices` would free it again — UAF +
-    // double-free.
+    // `picker.entries` pointing at freed memory, and the deinit path would
+    // free it again — UAF + double-free. The old slice is heap-owned
+    // whenever non-empty (the `&.{}` default is never freed).
     const owned = try entries.toOwnedSlice(self.gpa);
-    if (self.provider_state.entries_slice) |old| self.gpa.free(old);
-    self.provider_state.entries_slice = owned;
-    self.pickers.provider.entries = owned;
+    if (self.provider_state.picker.entries.len > 0) self.gpa.free(self.provider_state.picker.entries);
+    self.provider_state.picker.entries = owned;
 }
 
 fn findEntryIndex(entries: []const provider_picker.ProviderHandle, id: []const u8) ?usize {
@@ -211,13 +209,13 @@ pub fn applyProviderOutcomes(self: *App, outcomes: []const model_loader.Provider
 }
 
 pub fn openProviderEntryForm(self: *App, handle: provider_picker.ProviderHandle) void {
-    self.pickers.provider.stage = .form;
-    self.pickers.provider.form_handle = handle;
-    self.pickers.provider.form_error = null;
-    self.pickers.provider.key_dirty = false;
-    self.input_buffers.provider_key.clearRetainingCapacity();
+    self.provider_state.picker.stage = .form;
+    self.provider_state.picker.form_handle = handle;
+    self.provider_state.picker.form_error = null;
+    self.provider_state.picker.key_dirty = false;
+    self.provider_state.key_input.clearRetainingCapacity();
     if (self.provider_state.api_keys.get(handle.id())) |existing| {
-        self.input_buffers.provider_key.appendSlice(self.gpa, existing) catch {};
+        self.provider_state.key_input.appendSlice(self.gpa, existing) catch {};
     }
 }
 
@@ -680,11 +678,11 @@ fn resolveProviderKey(
 fn commitProviderKey(self: *App, auth_id: []const u8, requires_key: bool) !?[]const u8 {
     if (self.thread.turn.isActive()) return error.InFlightTurn;
     const key = resolveProviderKey(
-        self.input_buffers.provider_key.items,
+        self.provider_state.key_input.items,
         self.provider_state.api_keys.get(auth_id),
         requires_key,
     ) orelse {
-        self.pickers.provider.form_error = "API key is required to connect to this provider.";
+        self.provider_state.picker.form_error = "API key is required to connect to this provider.";
         return null;
     };
 
@@ -706,9 +704,9 @@ fn commitProviderKey(self: *App, auth_id: []const u8, requires_key: bool) !?[]co
 /// Shared back half of every provider-form submit: close the form and hand
 /// off to the model picker with a fresh selection.
 fn finishProviderSetup(self: *App) void {
-    self.pickers.provider.stage = .list;
-    self.pickers.provider.form_handle = null;
-    self.input_buffers.provider_key.clearRetainingCapacity();
+    self.provider_state.picker.stage = .list;
+    self.provider_state.picker.form_handle = null;
+    self.provider_state.key_input.clearRetainingCapacity();
 
     self.setMode(.model_picker);
     tui.rebuildReasoningOptsCache(self);
@@ -1935,13 +1933,13 @@ test "buildMergedProviderList keeps old entries installed on OOM" {
 
     // First build installs a valid slice (builtin catalogue, no registry).
     try buildMergedProviderList(&app, &.{});
-    const installed = app.provider_state.entries_slice.?;
+    const installed = app.provider_state.picker.entries;
     const installed_len = installed.len;
     try std.testing.expect(installed_len > 0);
 
     // Every allocation failure during a rebuild must leave that exact slice
     // installed and valid — freeing the old slice before the replacement
-    // alloc would leave entries_slice dangling (UAF now, double-free at
+    // alloc would leave picker.entries dangling (UAF now, double-free at
     // deinit). The testing allocator flags both at process end.
     var succeeded = false;
     var i: usize = 0;
@@ -1955,8 +1953,8 @@ test "buildMergedProviderList keeps old entries installed on OOM" {
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(installed, app.provider_state.entries_slice.?);
-            try std.testing.expectEqual(installed_len, app.pickers.provider.entries.len);
+            try std.testing.expectEqual(installed, app.provider_state.picker.entries);
+            try std.testing.expectEqual(installed_len, app.provider_state.picker.entries.len);
         }
     }
     try std.testing.expect(succeeded);
@@ -1993,10 +1991,10 @@ test "rebuildProviderEntries merges registry providers and clamps selection" {
     // (the background registry refresh can shrink the list) clamps to 0.
     app.provider_state.modelsdev_registry = modelsdev.loadRegistryCached(app.gpa, std.testing.io, "");
     try std.testing.expect(app.provider_state.modelsdev_registry != null);
-    app.pickers.provider.selection = 99;
+    app.provider_state.picker.selection = 99;
     try rebuildProviderEntries(&app);
-    try std.testing.expect(app.pickers.provider.entries.len > 0);
-    try std.testing.expectEqual(@as(u32, 0), app.pickers.provider.selection);
+    try std.testing.expect(app.provider_state.picker.entries.len > 0);
+    try std.testing.expectEqual(@as(u32, 0), app.provider_state.picker.selection);
 }
 
 test "mergeRegistryModels appends registry models for fetched providers, deduped" {
@@ -2095,4 +2093,19 @@ test "mergeRegistryModels skips unknown, codex, and non-compatible conns" {
     try mergeRegistryModels(gpa, &catalogue, &reg, &sources);
 
     try std.testing.expectEqual(@as(u32, 0), catalogue.len());
+}
+
+test "provider setup state has a single owner behind ProviderState" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    // Pointer identity: the accessors must return the ProviderState-owned
+    // storage itself, so the picker/key-input fold cannot silently regress
+    // into split storage in PickerStates/InputBuffers (#828).
+    try std.testing.expectEqual(@as(*provider_picker.State, &app.provider_state.picker), app.getProviderPicker());
+    try std.testing.expectEqual(@as(*std.ArrayList(u8), &app.provider_state.key_input), app.getProviderKeyInput());
 }

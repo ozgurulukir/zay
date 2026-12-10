@@ -1076,8 +1076,8 @@ test "provider setup form renders for opencode zen without crashing" {
     defer app.deinit();
 
     app.mode = .provider_picker;
-    app.pickers.provider.stage = .form;
-    app.pickers.provider.form_handle = .{ .builtin = .opencode_zen };
+    app.provider_state.picker.stage = .form;
+    app.provider_state.picker.form_handle = .{ .builtin = .opencode_zen };
 
     var root: RootWidget = .{ .app = &app };
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1887,11 +1887,11 @@ test "provider picker selects sign out horizontally" {
     app.codex_signed_in = true;
 
     app.mode = .provider_picker;
-    app.pickers.provider.column = .provider;
+    app.provider_state.picker.column = .provider;
     try std.testing.expect(try app.handleCommandKey(.{ .codepoint = vaxis.Key.right }));
-    try std.testing.expectEqual(provider_picker.Column.sign_out, app.pickers.provider.column);
+    try std.testing.expectEqual(provider_picker.Column.sign_out, app.provider_state.picker.column);
     try std.testing.expect(try app.handleCommandKey(.{ .codepoint = vaxis.Key.tab }));
-    try std.testing.expectEqual(provider_picker.Column.provider, app.pickers.provider.column);
+    try std.testing.expectEqual(provider_picker.Column.provider, app.provider_state.picker.column);
 }
 
 test "compatible base url falls back when cached local provider differs" {

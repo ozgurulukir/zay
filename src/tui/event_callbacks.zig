@@ -58,9 +58,9 @@ pub fn paletteInputChanged(userdata: ?*anyopaque, ctx: *vxfw.EventContext, value
             }
         },
         .provider_picker => {
-            if (app.pickers.provider.stage == .list) {
-                const count = provider_picker.countMatching(app.pickers.provider.entries, value);
-                if (app.pickers.provider.selection >= count) app.pickers.provider.selection = 0;
+            if (app.provider_state.picker.stage == .list) {
+                const count = provider_picker.countMatching(app.provider_state.picker.entries, value);
+                if (app.provider_state.picker.selection >= count) app.provider_state.picker.selection = 0;
             }
         },
         .diff_viewer => {

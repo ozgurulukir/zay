@@ -631,11 +631,11 @@ pub const App = struct {
     }
 
     pub fn getProviderPicker(self: *App) *provider_picker.State {
-        return &self.pickers.provider;
+        return &self.provider_state.picker;
     }
 
     pub fn getProviderKeyInput(self: *App) *std.ArrayList(u8) {
-        return &self.input_buffers.provider_key;
+        return &self.provider_state.key_input;
     }
 
     pub fn getModels(self: *App) *model_catalogue.ModelCatalogue {

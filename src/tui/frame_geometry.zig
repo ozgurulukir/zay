@@ -140,7 +140,7 @@ pub fn computeFrameGeometry(
     if (overlay_visible) {
         const size = overlay_mod.overlaySizeFor(
             app.mode,
-            app.pickers.provider.stage == .form,
+            app.provider_state.picker.stage == .form,
             width,
             root_lay.transcript_height,
         );

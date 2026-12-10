@@ -101,8 +101,8 @@ pub fn adoptRefreshedRegistry(app: *App, registry: modelsdev.Registry) void {
 /// are enum values and `.config` handles borrow cached_config — both pass
 /// through untouched.
 fn rebindDynamicFormHandle(app: *App) void {
-    if (app.pickers.provider.stage != .form) return;
-    const handle = app.pickers.provider.form_handle orelse return;
+    if (app.provider_state.picker.stage != .form) return;
+    const handle = app.provider_state.picker.form_handle orelse return;
     if (handle != .dynamic) return;
 
     const rebound: ?modelsdev.Provider = if (app.provider_state.modelsdev_registry) |*reg|
@@ -110,11 +110,11 @@ fn rebindDynamicFormHandle(app: *App) void {
     else
         null;
     if (rebound) |fresh| {
-        app.pickers.provider.form_handle = .{ .dynamic = fresh };
+        app.provider_state.picker.form_handle = .{ .dynamic = fresh };
     } else {
-        app.pickers.provider.stage = .list;
-        app.pickers.provider.form_handle = null;
-        app.input_buffers.provider_key.clearRetainingCapacity();
+        app.provider_state.picker.stage = .list;
+        app.provider_state.picker.form_handle = null;
+        app.provider_state.key_input.clearRetainingCapacity();
     }
 }
 
@@ -192,21 +192,21 @@ test "adoptRefreshedRegistry rebinds or drops a stale dynamic form handle" {
     @memcpy(id_buf[0..id_len], stale.id[0..id_len]);
     const original_id = id_buf[0..id_len];
 
-    app.pickers.provider.stage = .form;
-    app.pickers.provider.form_handle = .{ .dynamic = stale };
+    app.provider_state.picker.stage = .form;
+    app.provider_state.picker.form_handle = .{ .dynamic = stale };
 
     // Fresh registry still has the provider: the form rebinds into the NEW
     // storage and stays open.
     const reg_b = modelsdev.loadRegistryCached(gpa, std.testing.io, "");
     adoptRefreshedRegistry(&app, reg_b);
-    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.form, app.pickers.provider.stage);
-    const handle = app.pickers.provider.form_handle.?;
+    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.form, app.provider_state.picker.stage);
+    const handle = app.provider_state.picker.form_handle.?;
     try std.testing.expectEqualStrings(original_id, handle.dynamic.id);
 
     // Registry without the provider: the form is dropped back to the list.
     adoptRefreshedRegistry(&app, .{ .providers = &.{}, .models = &.{}, .strings = .empty });
-    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.list, app.pickers.provider.stage);
-    try std.testing.expect(app.pickers.provider.form_handle == null);
+    try std.testing.expectEqual(@import("widgets/provider_picker.zig").Stage.list, app.provider_state.picker.stage);
+    try std.testing.expect(app.provider_state.picker.form_handle == null);
 }
 
 test "adoptRefreshedRegistry invalidates entries when the rebuild fails" {
@@ -220,9 +220,9 @@ test "adoptRefreshedRegistry invalidates entries when the rebuild fails" {
     // Installed entries that would dangle once the old registry is freed.
     app.provider_state.modelsdev_registry = modelsdev.loadRegistryCached(gpa, std.testing.io, "");
     try provider_model.rebuildProviderEntries(&app);
-    try std.testing.expect(app.provider_state.entries_slice != null);
+    try std.testing.expect(app.provider_state.picker.entries.len > 0);
 
-    // Every rebuild failure must leave entries INVALIDATED (null), never the
+    // Every rebuild failure must leave entries INVALIDATED (empty), never the
     // stale installed slice — it borrows the old registry being freed.
     var succeeded = false;
     var i: usize = 0;
@@ -231,7 +231,7 @@ test "adoptRefreshedRegistry invalidates entries when the rebuild fails" {
         app.gpa = failing.allocator();
         adoptRefreshedRegistry(&app, .{ .providers = &.{}, .models = &.{}, .strings = .empty });
         app.gpa = gpa;
-        if (app.provider_state.entries_slice == null) continue;
+        if (app.provider_state.picker.entries.len == 0) continue;
         succeeded = true;
         break;
     }

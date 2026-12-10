@@ -67,7 +67,7 @@ fn overlayTargetAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) ?Ove
     if (mouse_row < 0) return null;
     const m_row: u16 = @intCast(mouse_row);
     const mode = app.getMode();
-    const full_panel = (mode == .provider_picker and app.pickers.provider.stage == .form) or
+    const full_panel = (mode == .provider_picker and app.provider_state.picker.stage == .form) or
         mode == .settings or mode == .help or mode == .mcp or
         mode == .plugins or mode == .lanes or mode == .link_picker;
     // `rect` is the Border surface: row +0 is the top border, and height-1 is
@@ -115,9 +115,9 @@ fn overlayTargetAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) ?Ove
             return .{ .links = target };
         },
         .provider_picker => {
-            if (app.pickers.provider.stage != .list) return null;
-            const total: u32 = @intCast(app.pickers.provider.entries.len);
-            const vp = panel.ViewportWindow.computeWithScroll(app.pickers.provider.selection, total, content_h, app.pickers.provider.scroll.scroll_top);
+            if (app.provider_state.picker.stage != .list) return null;
+            const total: u32 = @intCast(app.provider_state.picker.entries.len);
+            const vp = panel.ViewportWindow.computeWithScroll(app.provider_state.picker.selection, total, content_h, app.provider_state.picker.scroll.scroll_top);
             const target = vp.start_index + clicked_row;
             if (target >= total) return null;
             return .{ .provider = target };
@@ -162,7 +162,7 @@ fn selectOverlayRowAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) b
         .theme => |t| app.pickers.theme.selection = t,
         .search => |t| app.pickers.search.selection = t,
         .links => |t| app.pickers.links.selection = t,
-        .provider => |t| app.pickers.provider.selection = t,
+        .provider => |t| app.provider_state.picker.selection = t,
         .models => |t| app.pickers.models.model_selection = t,
         .session => |t| app.nav.resume_selection = t,
         .tree => |t| app.pickers.tree.selection = t,
@@ -2001,7 +2001,9 @@ test "selectOverlayRowAt maps rendered screen row to item k across all selectabl
         .{ .builtin = .anthropic },
         .{ .builtin = .ollama },
     };
-    app.pickers.provider.entries = &provider_entries;
+    // picker.entries is the owned merged-list slice (freed at deinit), so
+    // heap-dupe rather than borrowing this stack array.
+    app.provider_state.picker.entries = try gpa.dupe(provider_picker.ProviderHandle, &provider_entries);
     app.list_widgets.model_list.item_count = 5; // Header + 4 models
     app.list_widgets.model_list.scroll.top = 0;
     app.list_widgets.resume_list.item_count = 4;
@@ -2040,7 +2042,7 @@ test "selectOverlayRowAt maps rendered screen row to item k across all selectabl
         const actual: u32 = switch (c.mode) {
             .command => app.nav.command_selection,
             .theme_picker => app.pickers.theme.selection,
-            .provider_picker => app.pickers.provider.selection,
+            .provider_picker => app.provider_state.picker.selection,
             .search => app.pickers.search.selection,
             .session_picker => app.nav.resume_selection,
             .model_picker => app.pickers.models.model_selection,
