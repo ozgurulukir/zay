@@ -152,6 +152,7 @@ pub const LaneBridge = struct {
         defer self.mutex.unlock(io);
         return self.remove(req);
     }
+
     /// Unlink `req` from the in-flight list. Returns whether it was present
     /// (a cancelled wait can race a service that already resolved it).
     fn remove(self: *LaneBridge, req: *Request) bool {

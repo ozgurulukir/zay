@@ -16,6 +16,7 @@ const queue_ops = @import("../agent/queue_ops.zig");
 
 const App = tui.App;
 const Thread = tui.Thread;
+
 pub fn appendSkillInvocationsToTranscript(app: *App, lane: *Thread, prompt: []const u8) !void {
     // The LANE's runtime, not the focused one — a background lane's queued
     // flush must mirror the skills of the runtime that will answer it.

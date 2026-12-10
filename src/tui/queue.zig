@@ -64,44 +64,10 @@ pub fn steerSelectedQueued(app: *App) void {
 
 const agent_mod = @import("../agent.zig");
 
-test "M2: raw delivery keeps the UI mirror 1:1 with the agent queue" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
-    defer agent.deinit();
-    var app = try tui.App.init(io, gpa, &agent);
-    defer app.deinit();
-
-    // A raw message enqueued on the agent queue, mirrored into the UI queue.
-    const seq = try queue_ops.enqueueRaw(&agent, "lane finished");
-    lane_inbox.mirrorRawEnqueue(&app, app.thread, "lane finished", seq);
-
-    // Mirror and agent queue are the same length; the entry is marked raw.
-    try std.testing.expectEqual(@as(usize, 1), app.thread.queued.items.len);
-    try std.testing.expectEqual(@as(u32, 1), agent.message_queue.len());
-    try std.testing.expect(app.thread.queued.items[0].raw);
-    try std.testing.expectEqualStrings("lane finished", app.thread.queued.items[0].text);
-}
-
-test "M2: mirrorSteerEnqueue mirrors the steer entry with its seq" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
-    defer agent.deinit();
-    var app = try tui.App.init(io, gpa, &agent);
-    defer app.deinit();
-
-    const seq = try queue_ops.enqueueSteer(&agent, "change course");
-    lane_inbox.mirrorSteerEnqueue(&app, app.thread, "change course", seq);
-
-    // The mirror row carries the steer flag (rendered as the steer affordance)
-    // and the agent-side sequence id, and is not a raw entry.
-    try std.testing.expectEqual(@as(usize, 1), app.thread.queued.items.len);
-    try std.testing.expect(app.thread.queued.items[0].steer);
-    try std.testing.expect(!app.thread.queued.items[0].raw);
-    try std.testing.expectEqual(seq, app.thread.queued.items[0].seq);
-    try std.testing.expectEqualStrings("change course", app.thread.queued.items[0].text);
-}
+// The raw/steer mirror tests for `lane_inbox` live with that module
+// (`src/tui/lane_inbox.zig`, wired in via `src/root.zig`); the
+// index-alignment test below stays here because it exercises
+// `steerSelectedQueued`, which still lives in this file.
 
 test "M2: steer marks the selected entry despite interleaved raw messages" {
     const gpa = std.testing.allocator;
