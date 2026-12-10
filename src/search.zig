@@ -35,6 +35,7 @@ const max_index_depth: u32 = 32;
 /// ecosystems, and they are ignored even when a project has no .gitignore.
 const always_ignored_dirs: []const []const u8 = &.{
     ".git",
+    ".zay", // Zay's own per-project state (todos, plugin caches); never user source
     ".zig-cache",
     "zig-out",
     "node_modules",
