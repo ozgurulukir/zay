@@ -100,13 +100,7 @@ pub const LaneBridge = struct {
     pub fn request(self: *LaneBridge, io: std.Io, req: *Request) error{Canceled}!Response {
         self.mutex.lock(io) catch return error.Canceled;
         defer self.mutex.unlock(io);
-        self.next_serial +%= 1;
-        req.serial = self.next_serial;
-        // Append to the in-flight list; each request waits on its OWN
-        // response field, so concurrent requesters never clobber each other.
-        req.next = null;
-        if (self.last) |tail| tail.next = req else self.pending = req;
-        self.last = req;
+        self.enqueueLocked(req);
         while (req.response == null) {
             self.condition.wait(io, &self.mutex) catch {
                 // A cancelled wait can race a service that already resolved
@@ -123,6 +117,41 @@ pub const LaneBridge = struct {
         return resp;
     }
 
+    /// Assign a serial and append `req` to the in-flight list. Caller holds
+    /// `mutex`. Each request waits on its OWN response field, so concurrent
+    /// requesters never clobber each other.
+    fn enqueueLocked(self: *LaneBridge, req: *Request) void {
+        self.next_serial +%= 1;
+        req.serial = self.next_serial;
+        req.next = null;
+        if (self.last) |tail| tail.next = req else self.pending = req;
+        self.last = req;
+    }
+
+    /// Non-blocking post: enqueue `req` through the same path as `request`
+    /// without waiting for a response. Test seam for driving the UI-side
+    /// `service` without touching `pending`/`mutex` directly; the caller
+    /// keeps `req` alive until it is resolved or withdrawn.
+    pub fn post(self: *LaneBridge, io: std.Io, req: *Request) error{Canceled}!void {
+        self.mutex.lock(io) catch return error.Canceled;
+        defer self.mutex.unlock(io);
+        self.enqueueLocked(req);
+    }
+
+    /// Whether `req` is still awaiting service (locks internally).
+    pub fn isPending(self: *LaneBridge, io: std.Io, req: *const Request) bool {
+        self.mutex.lock(io) catch return false;
+        defer self.mutex.unlock(io);
+        return self.containsPendingLocked(req);
+    }
+
+    /// Drop `req` from the in-flight list (a poller giving up). Returns
+    /// whether it was still queued.
+    pub fn withdraw(self: *LaneBridge, io: std.Io, req: *Request) bool {
+        self.mutex.lock(io) catch return false;
+        defer self.mutex.unlock(io);
+        return self.remove(req);
+    }
     /// Unlink `req` from the in-flight list. Returns whether it was present
     /// (a cancelled wait can race a service that already resolved it).
     fn remove(self: *LaneBridge, req: *Request) bool {

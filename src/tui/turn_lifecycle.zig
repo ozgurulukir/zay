@@ -10,7 +10,7 @@ const agent_worker = @import("agent_worker.zig");
 const turn_cancel = @import("turn_cancel.zig");
 const lanes_util = @import("lanes.zig");
 const lane_recovery = @import("lanes/recovery.zig");
-const queue_mod = @import("queue.zig");
+const lane_inbox = @import("lane_inbox.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const runtime_mod = @import("../runtime.zig");
 const settings_lifecycle = @import("settings_lifecycle.zig");
@@ -240,7 +240,7 @@ pub fn beginSubmit(app: *App) !bool {
         app.scheduleLaneNaming(app.thread, worker_prompt) catch {};
     }
     try setLaneTitleIfUnset(app, app.thread, worker_prompt);
-    try queue_mod.appendSkillInvocationsToTranscript(app, app.thread, worker_prompt);
+    try lane_inbox.appendSkillInvocationsToTranscript(app, app.thread, worker_prompt);
     try spawnTurn(app, app.thread, .{ .prompt = worker_prompt });
     return true;
 }
@@ -404,7 +404,7 @@ pub fn startQueuedTurn(app: *App, lane: *Thread) !bool {
         // Flush the mirror first so it stays 1:1 with the cleared agent
         // queue (raw entries are dropped unrendered; a stray mirror entry
         // would shift every `steerSelectedQueued` index).
-        try queue_mod.flushQueuedUserMessagesToTranscript(app, lane, @intCast(lane.queued.items.len));
+        try lane_inbox.flushQueuedUserMessagesToTranscript(app, lane, @intCast(lane.queued.items.len));
         queue_ops.clearQueue(agent);
         return true;
     }
@@ -550,7 +550,7 @@ pub fn applyAgentEvent(app: *App, lane: *Thread, event: agent_mod.Agent.Event) !
     switch (event) {
         .queued_messages_flushed => |count| {
             if (count > 0 and lane.queued.items.len > 0) {
-                try queue_mod.flushQueuedUserMessagesToTranscript(app, lane, count);
+                try lane_inbox.flushQueuedUserMessagesToTranscript(app, lane, count);
                 visible_change = true;
             }
         },
@@ -560,7 +560,7 @@ pub fn applyAgentEvent(app: *App, lane: *Thread, event: agent_mod.Agent.Event) !
         app.awaitTurnFor(lane);
         checkpoint_mod.checkpointFinishedTurn(app, lane);
         if (lane.queued.items.len > 0) {
-            queue_mod.clearQueuedUserMessages(app, lane);
+            lane_inbox.clearQueuedUserMessages(app, lane);
             visible_change = true;
         }
     }
