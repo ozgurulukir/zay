@@ -42,8 +42,8 @@ pub fn acceptSearchSelection(app: *App) !void {
             break;
         }
     }
-    if (match.message_index < app.thread.transcript.messages.items.len) {
-        app.thread.transcript.select(match.message_index);
+    if (app.thread.transcript.sliceIndex(match.message_index)) |slice| {
+        app.thread.transcript.select(@intCast(slice));
         app.setThreadAutoScroll(false);
         scrollMatchIntoView(app, match);
     }
@@ -57,8 +57,8 @@ pub fn acceptSearchSelection(app: *App) !void {
 /// at both ends of the document (#502).
 pub fn cycleSearchMatch(app: *App, forward: bool) bool {
     const hit = app.pickers.search.cycleHit(forward) orelse return false;
-    if (hit.message_index < app.thread.transcript.messages.items.len) {
-        app.thread.transcript.select(hit.message_index);
+    if (app.thread.transcript.sliceIndex(hit.message_index)) |slice| {
+        app.thread.transcript.select(@intCast(slice));
         app.setThreadAutoScroll(false);
         scrollMatchIntoView(app, .{
             .message_index = hit.message_index,
@@ -76,7 +76,8 @@ pub fn cycleSearchMatch(app: *App, forward: bool) bool {
 /// (markdown countRows for agent bodies, the byte-based textRows for plain
 /// kinds) at the live transcript width, then clamped to the message height.
 fn scrollMatchIntoView(app: *App, match: search_widget.Match) void {
-    const message = &app.thread.transcript.messages.items[match.message_index];
+    const slice = app.thread.transcript.sliceIndex(match.message_index) orelse return;
+    const message = &app.thread.transcript.messages.items[slice];
     const body: []const u8 = switch (message.*) {
         .user => |m| m.body,
         .agent => |m| m.body,
@@ -103,7 +104,7 @@ fn scrollMatchIntoView(app: *App, match: search_widget.Match) void {
     rows_before += 1;
     const total_rows = tui_metrics.messageRowsCached(message, width, app.presentation);
     const offset = @min(rows_before, total_rows -| 1);
-    transcript_nav.setSelectedMessageOffset(app, match.message_index, offset);
+    transcript_nav.setSelectedMessageOffset(app, @intCast(slice), offset);
 }
 
 /// Rebuild the match list from the current transcript for `filter`, in document
@@ -125,7 +126,9 @@ pub fn rebuildMatches(app: *App, filter: []const u8) !void {
     if (filter.len == 0) return;
 
     const messages = app.thread.transcript.messages.items;
+    const base_index = app.thread.transcript.base_index;
     for (messages, 0..) |message, index| {
+        const absolute_index = base_index + @as(u64, @intCast(index));
         const src = search_widget.searchable(message) orelse continue;
         const body_match = firstMatchingLine(src.body, filter);
         if (panel.containsIgnoreCase(src.title, filter) or body_match != null) {
@@ -135,7 +138,7 @@ pub fn rebuildMatches(app: *App, filter: []const u8) !void {
             while (pos + filter.len <= src.body.len and state.hits.items.len < search_widget.max_hits and per_msg < 32) {
                 if (std.ascii.eqlIgnoreCase(src.body[pos .. pos + filter.len], filter)) {
                     try state.hits.append(app.gpa, .{
-                        .message_index = @intCast(index),
+                        .message_index = absolute_index,
                         .start = pos,
                         .end = pos + filter.len,
                     });
@@ -153,7 +156,7 @@ pub fn rebuildMatches(app: *App, filter: []const u8) !void {
             const snippet = try app.gpa.dupe(u8, body_match orelse src.title);
             errdefer app.gpa.free(snippet);
             try state.matches.append(app.gpa, .{
-                .message_index = @intCast(index),
+                .message_index = absolute_index,
                 .role = src.role,
                 .snippet = snippet,
                 .start = range.start,
@@ -205,4 +208,41 @@ test "rebuildMatches records byte ranges and keeps the query after accept" {
     try std.testing.expect(state.query != null);
     state.reset(gpa, false);
     try std.testing.expect(state.query == null);
+}
+
+test "search matches are absolute after eviction; evicted jump is a safe no-op (#823)" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.thread.transcript.max_messages = 8;
+    _ = try app.thread.transcript.append(gpa, .user, "you", "needle first");
+    for (1..8) |i| {
+        var buf: [24]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    }
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", "needle last");
+    try std.testing.expectEqual(@as(u64, 3), app.thread.transcript.base_index);
+
+    try rebuildMatches(&app, "needle");
+    try std.testing.expectEqual(@as(usize, 1), app.pickers.search.matches.items.len);
+    // Absolute: slice 5 (retained len 6) + base 3 = 8, the row the user sees
+    // labeled with its ever-increasing message number.
+    try std.testing.expectEqual(@as(u64, 8), app.pickers.search.matches.items[0].message_index);
+    try std.testing.expectEqual(@as(u64, 8), app.pickers.search.hits.items[0].message_index);
+
+    // Navigating to a retained match selects its slice position.
+    try app.acceptSearchSelection();
+    try std.testing.expectEqual(@as(?u32, 5), app.thread.transcript.selected);
+
+    // A stale (evicted) match address navigates nowhere but never panics:
+    // restore a synthetic evicted hit and cycle through it.
+    try app.pickers.search.hits.append(gpa, .{ .message_index = 0, .start = 0, .end = 6 });
+    app.pickers.search.active_hit = app.pickers.search.hits.items.len - 1;
+    _ = cycleSearchMatch(&app, true);
+    try std.testing.expectEqual(@as(?u32, 5), app.thread.transcript.selected);
 }

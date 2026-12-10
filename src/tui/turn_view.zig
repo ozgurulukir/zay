@@ -16,21 +16,25 @@ const tool_policy = @import("tool_policy.zig");
 const assert = std.debug.assert;
 
 pub const TurnView = struct {
-    agent_index: ?u32 = null,
-    thinking_index: ?u32 = null,
+    /// Streaming positions are ABSOLUTE transcript indices (#823): they are
+    /// held across appends that may evict front rows, so a slice index
+    /// would silently retarget a surviving row. Patch APIs resolve them
+    /// through `sliceIndex` and no-op once evicted.
+    agent_index: ?u64 = null,
+    thinking_index: ?u64 = null,
     /// Monotonic milliseconds when the current turn started (set by `reset`);
     /// drives the elapsed-time segment of the loading row.
     started_ms: i64 = 0,
     activity: Activity = .idle,
     tool_seen_in_response: bool = false,
     pending_redraw: bool = false,
-    tool_indexes: std.ArrayList(?u32) = .empty,
+    tool_indexes: std.ArrayList(?u64) = .empty,
 
     pub const Activity = union(enum) {
         idle,
         awaiting_model,
-        thinking: u32,
-        writing_response: u32,
+        thinking: u64,
+        writing_response: u64,
         calling_tools,
     };
 
@@ -302,7 +306,8 @@ pub const TurnView = struct {
         if (self.agent_index) |index| {
             try transcript.appendAgentDelta(gpa, index, delta);
         } else {
-            self.agent_index = try transcript.append(gpa, .agent, "agent", delta);
+            const slice_idx = try transcript.append(gpa, .agent, "agent", delta);
+            self.agent_index = transcript.absoluteIndex(slice_idx);
         }
         if (self.tool_seen_in_response) {
             if (selected) |index| transcript.select(index);
@@ -313,8 +318,8 @@ pub const TurnView = struct {
 
     fn finishThinking(self: *TurnView, gpa: std.mem.Allocator, transcript: *transcript_mod.Transcript) !bool {
         const index = self.thinking_index orelse return false;
-        if (index >= transcript.messages.items.len) return false;
-        if (std.mem.eql(u8, transcript.messages.items[index].mirror().title, "Thoughts")) return false;
+        const slice = transcript.sliceIndex(index) orelse return false;
+        if (std.mem.eql(u8, transcript.messages.items[slice].mirror().title, "Thoughts")) return false;
         try transcript.finishThinking(gpa, index);
         return true;
     }
@@ -330,7 +335,8 @@ pub const TurnView = struct {
         if (self.thinking_index) |index| {
             try transcript.appendThinkingDelta(gpa, index, delta);
         } else {
-            self.thinking_index = try transcript.append(gpa, .thinking, "Thinking...", delta);
+            const slice_idx = try transcript.append(gpa, .thinking, "Thinking...", delta);
+            self.thinking_index = transcript.absoluteIndex(slice_idx);
             visible_change = true;
         }
         if (self.agent_index == null and !self.tool_seen_in_response) selectGeneratedMessage(transcript, self.thinking_index.?);
@@ -390,13 +396,15 @@ pub const TurnView = struct {
         const was_awaiting = self.awaitingOutput();
 
         var visible_change = false;
-        if (self.toolTranscriptIndex(tool.index)) |index| {
-            visible_change = !toolDisplayMatches(transcript.messages.items[index], display);
-            try transcript.updateToolExpanded(gpa, index, display.label, display.expanded_label);
+        if (self.toolTranscriptIndex(tool.index)) |index_abs| {
+            const slice = transcript.sliceIndex(index_abs) orelse return false;
+            visible_change = !toolDisplayMatches(transcript.messages.items[slice], display);
+            try transcript.updateToolExpanded(gpa, index_abs, display.label, display.expanded_label);
         } else {
-            const index = try transcript.startTool(gpa, display.label);
-            try transcript.updateToolExpanded(gpa, index, display.label, display.expanded_label);
-            try self.putToolTranscriptIndex(gpa, tool.index, index);
+            const slice_idx = try transcript.startTool(gpa, display.label);
+            const index_abs = transcript.absoluteIndex(slice_idx);
+            try transcript.updateToolExpanded(gpa, index_abs, display.label, display.expanded_label);
+            try self.putToolTranscriptIndex(gpa, tool.index, index_abs);
             visible_change = true;
         }
         self.tool_seen_in_response = true;
@@ -404,9 +412,9 @@ pub const TurnView = struct {
         return was_awaiting or visible_change;
     }
 
-    fn setSkillMessage(gpa: std.mem.Allocator, transcript: *transcript_mod.Transcript, index: u32, title: []const u8) !void {
-        assert(index < transcript.messages.items.len);
-        const message = &transcript.messages.items[index];
+    fn setSkillMessage(gpa: std.mem.Allocator, transcript: *transcript_mod.Transcript, index: u64, title: []const u8) !void {
+        const slice = transcript.sliceIndex(index) orelse return;
+        const message = &transcript.messages.items[slice];
         const owned_title = try gpa.dupe(u8, title);
         errdefer gpa.free(owned_title);
         const owned_body = try gpa.dupe(u8, "");
@@ -448,13 +456,14 @@ pub const TurnView = struct {
 
         const was_awaiting = self.awaitingOutput();
         var visible_change = false;
-        if (self.toolTranscriptIndex(tool_index)) |index| {
-            const m = transcript.messages.items[index].mirror();
+        if (self.toolTranscriptIndex(tool_index)) |index_abs| {
+            const slice = transcript.sliceIndex(index_abs) orelse return false;
+            const m = transcript.messages.items[slice].mirror();
             visible_change = m.kind != .skill or !std.mem.eql(u8, m.title, title);
-            if (visible_change) try setSkillMessage(gpa, transcript, index, title);
+            if (visible_change) try setSkillMessage(gpa, transcript, index_abs, title);
         } else {
-            const index = try transcript.append(gpa, .skill, title, "");
-            try self.putToolTranscriptIndex(gpa, tool_index, index);
+            const slice_idx = try transcript.append(gpa, .skill, title, "");
+            try self.putToolTranscriptIndex(gpa, tool_index, transcript.absoluteIndex(slice_idx));
             visible_change = true;
         }
         self.tool_seen_in_response = true;
@@ -471,20 +480,22 @@ pub const TurnView = struct {
         const policy = tool_policy.forName(tool.name);
         const existing_index = self.toolTranscriptIndex(tool.index);
         if (std.mem.eql(u8, tool.name, "skill")) {
-            const target_index = if (existing_index) |idx| idx: {
-                if (idx < transcript.messages.items.len and transcript.messages.items[idx] != .skill) {
-                    const skill_name = if (tool.display_expanded_label) |exp|
-                        (if (std.mem.startsWith(u8, exp, "skill: ")) exp[7..] else exp)
-                    else
-                        (if (std.mem.startsWith(u8, tool.display_label, "Read ") and std.mem.endsWith(u8, tool.display_label, " skill"))
-                            tool.display_label[5 .. tool.display_label.len - 6]
+            const target_index = if (existing_index) |idx_abs| idx: {
+                if (transcript.sliceIndex(idx_abs)) |idx| {
+                    if (transcript.messages.items[idx] != .skill) {
+                        const skill_name = if (tool.display_expanded_label) |exp|
+                            (if (std.mem.startsWith(u8, exp, "skill: ")) exp[7..] else exp)
                         else
-                            tool.display_label);
-                    const title = try std.fmt.allocPrint(gpa, "[SKILL] {s}", .{skill_name});
-                    defer gpa.free(title);
-                    try setSkillMessage(gpa, transcript, idx, title);
+                            (if (std.mem.startsWith(u8, tool.display_label, "Read ") and std.mem.endsWith(u8, tool.display_label, " skill"))
+                                tool.display_label[5 .. tool.display_label.len - 6]
+                            else
+                                tool.display_label);
+                        const title = try std.fmt.allocPrint(gpa, "[SKILL] {s}", .{skill_name});
+                        defer gpa.free(title);
+                        try setSkillMessage(gpa, transcript, idx_abs, title);
+                    }
                 }
-                break :idx idx;
+                break :idx idx_abs;
             } else idx: {
                 const skill_name = if (tool.display_expanded_label) |exp|
                     (if (std.mem.startsWith(u8, exp, "skill: ")) exp[7..] else exp)
@@ -495,7 +506,8 @@ pub const TurnView = struct {
                         tool.display_label);
                 const title = try std.fmt.allocPrint(gpa, "[SKILL] {s}", .{skill_name});
                 defer gpa.free(title);
-                const created = try transcript.append(gpa, .skill, title, "");
+                const created_slice = try transcript.append(gpa, .skill, title, "");
+                const created = transcript.absoluteIndex(created_slice);
                 try self.putToolTranscriptIndex(gpa, tool.index, created);
                 break :idx created;
             };
@@ -504,24 +516,33 @@ pub const TurnView = struct {
             self.agent_index = null;
             return true;
         }
-        if (existing_index) |index| {
-            if (index < transcript.messages.items.len and transcript.messages.items[index].mirror().kind == .skill) {
-                try transcript.finishSkill(gpa, index, tool.display_body, tool.failed);
-                self.tool_seen_in_response = true;
-                self.agent_index = null;
-                return true;
+        if (existing_index) |index_abs| {
+            if (transcript.sliceIndex(index_abs)) |slice| {
+                if (transcript.messages.items[slice].mirror().kind == .skill) {
+                    try transcript.finishSkill(gpa, index_abs, tool.display_body, tool.failed);
+                    self.tool_seen_in_response = true;
+                    self.agent_index = null;
+                    return true;
+                }
             }
         }
-        const index = if (existing_index) |index| index else index: {
-            const created = try transcript.startTool(gpa, tool.display_label);
+        const index = if (existing_index) |index_abs| index_abs else index: {
+            const created_slice = try transcript.startTool(gpa, tool.display_label);
+            const created = transcript.absoluteIndex(created_slice);
             try transcript.updateToolExpanded(gpa, created, tool.display_label, tool.display_expanded_label);
             try self.putToolTranscriptIndex(gpa, tool.index, created);
             break :index created;
         };
+        const index_slice = transcript.sliceIndex(index) orelse {
+            // The tool row was evicted before finishing; nothing to patch.
+            self.tool_seen_in_response = true;
+            self.agent_index = null;
+            return true;
+        };
 
-        const visible_before = toolFinishVisibleChange(transcript, index, tool.display_label);
-        const was_expanded = transcript.messages.items[index].mirror().expanded;
-        const was_running = transcript.messages.items[index].mirror().tool_running;
+        const visible_before = toolFinishVisibleChange(transcript, @intCast(index_slice), tool.display_label);
+        const was_expanded = transcript.messages.items[index_slice].mirror().expanded;
+        const was_running = transcript.messages.items[index_slice].mirror().tool_running;
         // M4: compute the render before finishTool — it now consumes it. A diff
         // body keeps diff rendering; a plain body gets JSON/text classification.
         const is_diff = tool.display_kind == .diff;
@@ -532,11 +553,12 @@ pub const TurnView = struct {
         transcript.setExpanded(index, expand);
         var final_index = index;
         if (!expand) {
-            if (try transcript.mergeConsecutiveTool(gpa, index)) |merged_index| {
+            if (try transcript.mergeConsecutiveTool(gpa, index)) |merged_slice| {
+                const merged_abs = transcript.absoluteIndex(merged_slice);
                 if (tool.index < self.tool_indexes.items.len) {
-                    self.tool_indexes.items[tool.index] = merged_index;
+                    self.tool_indexes.items[tool.index] = merged_abs;
                 }
-                final_index = merged_index;
+                final_index = merged_abs;
             }
         }
         selectGeneratedMessage(transcript, final_index);
@@ -545,12 +567,12 @@ pub const TurnView = struct {
         return existing_index == null or was_running or visible_before or expand != was_expanded;
     }
 
-    fn selectGeneratedMessage(transcript: *transcript_mod.Transcript, index: u32) void {
-        assert(index < transcript.messages.items.len);
+    fn selectGeneratedMessage(transcript: *transcript_mod.Transcript, index: u64) void {
+        const slice = transcript.sliceIndex(index) orelse return;
         if (transcript.selected) |selected| {
-            if (selected != index) return;
+            if (selected != slice) return;
         }
-        transcript.select(index);
+        transcript.select(@intCast(slice));
     }
 
     fn toolFinishVisibleChange(transcript: *const transcript_mod.Transcript, index: u32, command: []const u8) bool {
@@ -561,7 +583,7 @@ pub const TurnView = struct {
         return !toolTitleMatchesCommand(message.tool.title, command);
     }
 
-    fn toolTranscriptIndex(self: *const TurnView, tool_index: u32) ?u32 {
+    fn toolTranscriptIndex(self: *const TurnView, tool_index: u32) ?u64 {
         if (tool_index >= self.tool_indexes.items.len) return null;
         return self.tool_indexes.items[tool_index];
     }
@@ -615,7 +637,7 @@ pub const TurnView = struct {
         self: *TurnView,
         gpa: std.mem.Allocator,
         tool_index: u32,
-        transcript_index: u32,
+        transcript_index: u64,
     ) !void {
         while (self.tool_indexes.items.len <= tool_index) {
             try self.tool_indexes.append(gpa, null);
@@ -772,7 +794,7 @@ test "turn view streams content into transcript" {
     try std.testing.expectEqual(@as(usize, 1), transcript.messages.items.len);
     try std.testing.expectEqualStrings("hello", transcript.messages.items[0].mirror().body);
     try std.testing.expect(turn_view.activity == .writing_response);
-    try std.testing.expectEqual(@as(u32, 0), turn_view.activity.writing_response);
+    try std.testing.expectEqual(@as(u64, 0), turn_view.activity.writing_response);
 }
 
 test "history compacted appends a white info notice, not a red error" {
@@ -850,4 +872,33 @@ test "formatProgressLabel shows phase, elapsed, and cancel hint" {
         "Working · 0s · esc to cancel",
         TurnView.formatProgressLabel(&buf, .idle, -5, false),
     );
+}
+
+test "streaming deltas keep targeting the right row after front eviction (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    var turn_view: TurnView = .{};
+    defer turn_view.deinit(gpa);
+
+    // Fill to the cap so the next append triggers a batch eviction.
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "old{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    _ = try turn_view.apply(gpa, &transcript, .{ .response_delta = "streamed " });
+    // The eviction dropped old0..old2; the streaming row is absolute 8.
+    try std.testing.expectEqual(@as(u64, 8), turn_view.agent_index.?);
+    try std.testing.expectEqual(@as(u64, 3), transcript.base_index);
+
+    _ = try turn_view.apply(gpa, &transcript, .{ .response_delta = "tail" });
+    const slice = transcript.sliceIndex(turn_view.agent_index.?).?;
+    try std.testing.expectEqualStrings("streamed tail", transcript.messages.items[slice].mirror().body);
+
+    // Thinking deltas follow the same absolute addressing.
+    _ = try turn_view.apply(gpa, &transcript, .{ .thinking_delta = "hmm " });
+    _ = try turn_view.apply(gpa, &transcript, .{ .thinking_delta = "more" });
+    const tslice = transcript.sliceIndex(turn_view.thinking_index.?).?;
+    try std.testing.expectEqualStrings("hmm more", transcript.messages.items[tslice].mirror().body);
 }

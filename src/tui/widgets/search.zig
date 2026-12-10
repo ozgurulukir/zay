@@ -19,7 +19,9 @@ const transcript_mod = @import("../../transcript.zig");
 /// free) the very body a borrowed snippet pointed into. `role` is a static
 /// literal from `searchable` and stays borrowed.
 pub const Match = struct {
-    message_index: u32,
+    /// Absolute transcript index (`base_index` + slice index, #823): matches
+    /// are long-lived across streaming appends that may evict front rows.
+    message_index: u64,
     role: []const u8,
     snippet: []const u8,
     /// Byte range of the first query hit inside the message body (issue #484
@@ -29,7 +31,7 @@ pub const Match = struct {
 };
 
 pub const Hit = struct {
-    message_index: u32,
+    message_index: u64,
     start: usize,
     end: usize,
 };
@@ -246,13 +248,13 @@ test "State.cycleHit wraps at both ends and formats n/m counter" {
     try std.testing.expectEqualStrings("1/3", state.hitCounterText(&cbuf).?);
 
     const h1 = state.cycleHit(true).?;
-    try std.testing.expectEqual(@as(u32, 2), h1.message_index);
+    try std.testing.expectEqual(@as(u64, 2), h1.message_index);
     try std.testing.expectEqualStrings("2/3", state.hitCounterText(&cbuf).?);
 
     const h2 = state.cycleHit(true).?;
     try std.testing.expectEqual(@as(usize, 10), h2.start);
     const h_wrap_fwd = state.cycleHit(true).?;
-    try std.testing.expectEqual(@as(u32, 0), h_wrap_fwd.message_index);
+    try std.testing.expectEqual(@as(u64, 0), h_wrap_fwd.message_index);
 
     const h_wrap_back = state.cycleHit(false).?;
     try std.testing.expectEqual(@as(usize, 10), h_wrap_back.start);

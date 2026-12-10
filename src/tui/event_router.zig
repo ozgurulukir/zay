@@ -497,16 +497,17 @@ fn routeMouse(
                 // Sync the ListView cursor so `TranscriptWidget.syncCursor` does not
                 // trigger `ensureScroll()` and jump the viewport mid-click/drag.
                 app.thread.transcript_list.cursor = hit.message_index;
+                const hit_absolute = app.thread.transcript.absoluteIndex(hit.message_index);
                 if (app.nav.mouse_click_count == 2) {
                     const wr = mouse_sel.wordRange(body, hit.byte_offset);
-                    app.thread.transcript.body_selection = .{ .message_index = hit.message_index, .anchor = wr[0], .focus = wr[1] };
+                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = wr[0], .focus = wr[1] };
                     app.nav.mouse_drag_active = false;
                 } else if (app.nav.mouse_click_count == 3) {
                     const lr = mouse_sel.lineRange(body, hit.byte_offset);
-                    app.thread.transcript.body_selection = .{ .message_index = hit.message_index, .anchor = lr[0], .focus = lr[1] };
+                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = lr[0], .focus = lr[1] };
                     app.nav.mouse_drag_active = false;
                 } else {
-                    app.thread.transcript.body_selection = .{ .message_index = hit.message_index, .anchor = hit.byte_offset, .focus = hit.byte_offset };
+                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = hit.byte_offset, .focus = hit.byte_offset };
                     app.nav.mouse_drag_active = true;
                 }
                 ctx.consumeAndRedraw();
@@ -524,18 +525,18 @@ fn routeMouse(
             return;
         }
         if (app.thread.transcript.body_selection) |*sel| {
-            if (sel.message_index >= app.thread.transcript.messages.items.len) {
+            const sel_slice = app.thread.transcript.sliceIndex(sel.message_index) orelse {
                 app.thread.transcript.body_selection = null;
                 app.nav.mouse_drag_active = false;
                 return;
-            }
+            };
             const mouse_sel = @import("mouse_selection.zig");
             if (mouse.row >= 0 and mouse.col >= 0) {
                 if (mouse_sel.hitTestTranscript(app, @intCast(mouse.row), @intCast(mouse.col))) |hit| {
-                    if (hit.message_index == sel.message_index) {
+                    if (hit.message_index == sel_slice) {
                         sel.focus = hit.byte_offset;
-                    } else if (hit.message_index > sel.message_index) {
-                        sel.focus = app.thread.transcript.messages.items[sel.message_index].mirror().body.len;
+                    } else if (hit.message_index > sel_slice) {
+                        sel.focus = app.thread.transcript.messages.items[sel_slice].mirror().body.len;
                     } else {
                         sel.focus = 0;
                     }
@@ -554,7 +555,7 @@ fn routeMouse(
                     return;
                 }
                 if (mouse.row >= bottom_screen_row) {
-                    sel.focus = app.thread.transcript.messages.items[sel.message_index].mirror().body.len;
+                    sel.focus = app.thread.transcript.messages.items[sel_slice].mirror().body.len;
                     ctx.consumeAndRedraw();
                     return;
                 }

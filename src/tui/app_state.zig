@@ -474,7 +474,9 @@ pub const HoverTarget = union(enum) {
     link: u64,
     /// A rendered code-fence header row (`╭─ lang ─…`) in an agent message:
     /// the per-message 0-based block index whose copy chip shows (issue #737).
-    code_block: struct { message_index: u32, block_index: u32 },
+    /// `message_index` is ABSOLUTE (#823): hover state is stored across
+    /// frames while streaming appends may evict front rows.
+    code_block: struct { message_index: u64, block_index: u32 },
 };
 
 pub const PermissionButton = struct {

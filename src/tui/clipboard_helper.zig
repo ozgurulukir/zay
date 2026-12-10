@@ -144,7 +144,7 @@ pub fn copySelectedTranscriptBlock(app: *App) !bool {
     // A within-body selection (issue #487) copies just the selected logical
     // bytes — unwrapped source text, no card margins or bar glyphs.
     if (app.thread.transcript.body_selection) |selection| {
-        if (selection.message_index == selected_idx) {
+        if (selection.message_index == app.thread.transcript.absoluteIndex(selected_idx)) {
             const range = selection.range();
             if (range[1] > range[0] and range[1] <= text.len) {
                 const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), text[range[0]..range[1]]);
@@ -191,7 +191,7 @@ pub fn copyFirstPathToken(app: *App) !bool {
 
     var scan_slice: []const u8 = body;
     if (app.thread.transcript.body_selection) |selection| {
-        if (selection.message_index == selected_idx) {
+        if (selection.message_index == app.thread.transcript.absoluteIndex(selected_idx)) {
             const range = selection.range();
             if (range[1] > range[0] and range[1] <= body.len) {
                 const sel_tokens = try token_scan.scanPathLineTokens(app.gpa, body[range[0]..range[1]], 1);
@@ -258,9 +258,9 @@ pub fn extractNthCodeBlock(text: []const u8, block_index: u32) ?[]const u8 {
 }
 
 /// Copy the hovered code block (issue #737) with a toast confirmation.
-pub fn copyCodeBlockFromMessage(app: *App, message_index: u32, block_index: u32) !bool {
-    if (message_index >= app.thread.transcript.messages.items.len) return false;
-    const msg = &app.thread.transcript.messages.items[message_index];
+pub fn copyCodeBlockFromMessage(app: *App, message_index: u64, block_index: u32) !bool {
+    const slice = app.thread.transcript.sliceIndex(message_index) orelse return false;
+    const msg = &app.thread.transcript.messages.items[slice];
     const text = switch (msg.*) {
         .agent => |m| m.body,
         else => return false,

@@ -232,6 +232,7 @@ pub fn buildTranscriptProps(app: *App, lane: *tui.Thread, now_ms: i64) tx_widget
     const active_hit = app.pickers.search.activeHit();
     return .{
         .messages = lane.transcript.messages.items,
+        .base_index = lane.transcript.base_index,
         .selected = lane.transcript.selected,
         .auto_scroll = lane.auto_scroll,
         .transcript_list = &lane.transcript_list,

@@ -122,6 +122,9 @@ pub fn rebuildTranscriptFromAgent(app: *App) !void {
 /// from the persisted conversation). Prior rows are cleared in place.
 pub fn rebuildTranscriptRows(app: *App, lane: *Thread) !void {
     const agent = lane.agent orelse return;
+    // Rebuild clears into a FRESH transcript below (`deinit` + `= .{}`), so
+    // `base_index` resets to 0; if the rebuilt rows exceed the cap, natural
+    // eviction re-advances it (#823). Agent history itself is untouched.
     if (lane.transcript.messages.items.len > 0) {
         lane.transcript.deinit(app.gpa);
         lane.transcript = .{};
