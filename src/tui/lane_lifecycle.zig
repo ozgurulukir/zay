@@ -18,7 +18,7 @@ const lane_recovery = @import("lanes/recovery.zig");
 const turn_lifecycle = @import("turn_lifecycle.zig");
 const lifecycle = @import("lifecycle.zig");
 const mode_lifecycle = @import("mode_lifecycle.zig");
-const queue_mod = @import("queue.zig");
+const lane_inbox = @import("lane_inbox.zig");
 const job_mod = @import("job.zig");
 const runtime_mod = @import("../runtime.zig");
 const session_mod = @import("../session.zig");
@@ -1584,8 +1584,8 @@ fn steerLaneOp(app: *App, req: *const lane_bridge.Request) ?Resp {
         else => return failResp(app.gpa, "lane: steer failed: {s}\n", .{@errorName(err)}),
     };
     // UI mirror for the queued-messages-flush render path (best-effort, same
-    // policy as every mirror append in queue.zig).
-    queue_mod.mirrorSteerEnqueue(app, target, text, seq);
+    // policy as every mirror append in lane_inbox.zig).
+    lane_inbox.mirrorSteerEnqueue(app, target, text, seq);
     return resp(app.gpa, "Steered lane {s}: {s}\n", .{ id, text }, id, null);
 }
 
@@ -1794,7 +1794,7 @@ pub fn deliverPendingLaneCompletions(app: *App) !bool {
         // queue is full, nothing has been written yet (agent queue and mirror
         // alike) and the next tick retries — the worker's result is never
         // dropped while a notice claims delivery.
-        if (!queue_mod.enqueueRawMirrored(app, spawner, message)) continue;
+        if (!lane_inbox.enqueueRawMirrored(app, spawner, message)) continue;
         _ = spawner.transcript.append(app.gpa, .notice, "lane", message) catch {};
         if (spawner == active) changed = true;
         lane.completion_delivered = true;
@@ -1854,7 +1854,7 @@ fn deliverReviewCompletion(app: *App, lane: *Thread, spawner: *Thread) bool {
     lane.spawned_by_generation = null;
     lane.completion_delivered = true;
     lane_recovery.syncLaneUpdated(app, lane);
-    if (!queue_mod.enqueueRawMirrored(app, spawner, notice)) return false;
+    if (!lane_inbox.enqueueRawMirrored(app, spawner, notice)) return false;
     _ = spawner.transcript.append(app.gpa, .notice, "lane review", notice) catch {};
     _ = app.startQueuedTurnOn(spawner) catch |err| {
         log.warn("lane review turn restart failed err={s}", .{@errorName(err)});
@@ -1898,7 +1898,7 @@ fn deliverReviewFailure(app: *App, lane: *Thread, spawner: *Thread, reason: []co
     if (spawner.turn.state != .idle) return false;
     const notice = std.fmt.allocPrint(app.gpa, "Review {s} for lane {s} FAILED: {s}", .{ review.id[0..], laneIdOf(lane) orelse "?", reason }) catch return false;
     defer app.gpa.free(notice);
-    if (!queue_mod.enqueueRawMirrored(app, spawner, notice)) return false;
+    if (!lane_inbox.enqueueRawMirrored(app, spawner, notice)) return false;
     _ = spawner.transcript.append(app.gpa, .notice, "lane review", notice) catch {};
     lane.review_run = null;
     lane.spawned_by_generation = null;
@@ -1920,13 +1920,11 @@ test "serviceLaneBridge resolves a list request against a test App" {
     const bridge = app.lane_bridge.?;
     var req = lane_bridge.Request{ .op = .list, .requester = &agent };
     defer req.deinit(gpa);
-    bridge.mutex.lock(std.testing.io) catch unreachable;
-    bridge.pending = &req;
-    bridge.mutex.unlock(std.testing.io);
+    try bridge.post(std.testing.io, &req);
 
     serviceLaneBridge(&app);
 
-    try std.testing.expect(bridge.pending == null);
+    try std.testing.expect(!bridge.isPending(std.testing.io, &req));
     const result = req.response.?;
     defer app.gpa.free(result.text);
     try std.testing.expectEqual(@as(u8, 0), result.code);
@@ -1948,13 +1946,11 @@ test "serviceLaneBridge refuses a non-primary spawn with the crisp F2 message" {
     const bridge = app.lane_bridge.?;
     var req = lane_bridge.Request{ .op = .spawn, .task = try gpa.dupe(u8, "do work"), .requester = &stranger };
     defer req.deinit(gpa);
-    bridge.mutex.lock(std.testing.io) catch unreachable;
-    bridge.pending = &req;
-    bridge.mutex.unlock(std.testing.io);
+    try bridge.post(std.testing.io, &req);
 
     serviceLaneBridge(&app);
 
-    try std.testing.expect(bridge.pending == null);
+    try std.testing.expect(!bridge.isPending(std.testing.io, &req));
     const result = req.response.?;
     defer app.gpa.free(result.text);
     try std.testing.expect(result.code != 0);
@@ -1979,15 +1975,10 @@ fn gitOk(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []co
 /// Post a request to the app's bridge and service it until resolved (simulating UI ticks).
 fn postAndService(io: std.Io, app: *App, req: *lane_bridge.Request) lane_bridge.Response {
     const bridge = app.lane_bridge.?;
-    bridge.mutex.lock(io) catch unreachable;
-    bridge.pending = req;
-    bridge.mutex.unlock(io);
+    bridge.post(io, req) catch unreachable;
     while (true) {
         serviceLaneBridge(app);
-        bridge.mutex.lock(io) catch unreachable;
-        const done = bridge.pending == null;
-        bridge.mutex.unlock(io);
-        if (done) break;
+        if (!bridge.isPending(io, req)) break;
         io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     const out = req.response.?;
@@ -2598,12 +2589,10 @@ test "lane await resolves an idle lane immediately and polls a running one" {
     var run_req = lane_bridge.Request{ .op = .await, .lane = try gpa.dupe(u8, "running"), .requester = &agent };
     defer run_req.deinit(gpa);
     const bridge = app.lane_bridge.?;
-    bridge.mutex.lock(io) catch unreachable;
-    bridge.pending = &run_req;
-    bridge.mutex.unlock(io);
+    try bridge.post(io, &run_req);
     serviceLaneBridge(&app);
-    try std.testing.expect(bridge.pending == &run_req); // still in flight
-    bridge.pending = null; // test teardown: drop the poll
+    try std.testing.expect(bridge.isPending(io, &run_req)); // still in flight
+    try std.testing.expect(bridge.withdraw(io, &run_req)); // test teardown: drop the poll
 }
 
 test "lane await resolves a stalled worker once, then latches the stall warning" {
@@ -2637,12 +2626,10 @@ test "lane await resolves a stalled worker once, then latches the stall warning"
     var req2 = lane_bridge.Request{ .op = .await, .lane = try gpa.dupe(u8, "stalled"), .requester = &agent };
     defer req2.deinit(gpa);
     const bridge = app.lane_bridge.?;
-    bridge.mutex.lock(io) catch unreachable;
-    bridge.pending = &req2;
-    bridge.mutex.unlock(io);
+    try bridge.post(io, &req2);
     serviceLaneBridge(&app);
-    try std.testing.expect(bridge.pending == &req2); // back to blocking
-    bridge.pending = null;
+    try std.testing.expect(bridge.isPending(io, &req2)); // back to blocking
+    try std.testing.expect(bridge.withdraw(io, &req2));
 
     // After another full stall window passes without output, awaiting again surfaces an updated warning:
     stalled.last_stall_warn_ms -= worker_stall_ms + 1000;

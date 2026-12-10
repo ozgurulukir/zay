@@ -9,7 +9,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const tui = @import("../tui.zig");
-const queue_mod = @import("queue.zig");
+const lane_inbox = @import("lane_inbox.zig");
 const app_state = @import("app_state.zig");
 const background_jobs_widget = @import("widgets/background_jobs.zig");
 const background_tool = @import("../tools/background.zig");
@@ -117,7 +117,7 @@ pub fn deliverPendingBackground(app: *App) !bool {
             // Atomic enqueue + mirror: a QueueFull drop writes nothing on
             // either side, so the mirror stays 1:1 with the agent queue and
             // `steerSelectedQueued` indices stay aligned.
-            _ = queue_mod.enqueueRawMirrored(app, lane, message);
+            _ = lane_inbox.enqueueRawMirrored(app, lane, message);
         }
         freeDelivery(app, delivery);
         _ = app.background_modal_state.pending.orderedRemove(i);

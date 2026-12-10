@@ -781,6 +781,7 @@ test {
     // module directly so its inline mirror/steering tests cannot disappear
     // behind the lazy production import.
     _ = @import("tui/queue.zig");
+    _ = @import("tui/lane_inbox.zig");
     _ = @import("lua/root.zig");
     _ = @import("lua/execution.zig");
     _ = @import("lua/state.zig");

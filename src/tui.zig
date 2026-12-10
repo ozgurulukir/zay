@@ -92,6 +92,7 @@ const at_search_mod = @import("tui/at_search.zig");
 const permission_mod = @import("tui/permission.zig");
 const event_callbacks = @import("tui/event_callbacks.zig");
 const queue_mod = @import("tui/queue.zig");
+const lane_inbox = @import("tui/lane_inbox.zig");
 pub const MentionSearchKind = at_search_mod.MentionSearchKind;
 
 /// A single-row clickable region on screen (absolute coordinates). Used to
@@ -1296,15 +1297,15 @@ pub const App = struct {
     }
 
     pub fn flushQueuedUserMessagesToTranscript(self: *App, lane: *Thread, count: u32) !void {
-        return queue_mod.flushQueuedUserMessagesToTranscript(self, lane, count);
+        return lane_inbox.flushQueuedUserMessagesToTranscript(self, lane, count);
     }
 
     pub fn appendSkillInvocationsToTranscript(self: *App, lane: *Thread, prompt: []const u8) !void {
-        return queue_mod.appendSkillInvocationsToTranscript(self, lane, prompt);
+        return lane_inbox.appendSkillInvocationsToTranscript(self, lane, prompt);
     }
 
     pub fn clearQueuedUserMessages(self: *App, lane: *Thread) void {
-        queue_mod.clearQueuedUserMessages(self, lane);
+        lane_inbox.clearQueuedUserMessages(self, lane);
     }
 
     pub fn createParallelLane(self: *App) !void {
