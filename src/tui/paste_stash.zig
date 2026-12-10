@@ -34,6 +34,19 @@ pub fn shouldCollapse(text: []const u8) bool {
 pub const PasteStash = struct {
     entries: std.ArrayList(Entry) = .empty,
     next_id: usize = 1,
+    /// Identity of the last text `syncWithText` reconciled against, so a
+    /// repeat sync over unchanged text is an O(1) hash compare instead of
+    /// an O(entries × text) `indexOfPos` scan on every key (#815.8). A
+    /// collision (wyhash + length + buffer address) would skip a needed
+    /// resync and leave a stale start/eviction until the text next changes
+    /// — the same accepted risk as the codebase's other wyhash handles
+    /// (`auth/store.zig`, `search.zig`). `valid` is false until the first
+    /// sync and after any `stashAt`/`clear`, which change the entry set a
+    /// cached verdict was computed against.
+    last_sync_valid: bool = false,
+    last_sync_hash: u64 = 0,
+    last_sync_len: usize = 0,
+    last_sync_ptr: usize = 0,
 
     pub fn deinit(self: *PasteStash, gpa: std.mem.Allocator) void {
         self.clear(gpa);
@@ -47,6 +60,7 @@ pub const PasteStash = struct {
             gpa.free(entry.full_text);
         }
         self.entries.clearRetainingCapacity();
+        self.last_sync_valid = false;
     }
 
     /// Stash `full_text` and return its borrowed placeholder slice (valid
@@ -91,6 +105,9 @@ pub const PasteStash = struct {
             .full_text = owned_full,
             .start = insert_pos,
         });
+        // A new entry invalidates any cached sync verdict: the next
+        // `syncWithText` must reconcile it even over text whose hash matches.
+        self.last_sync_valid = false;
         return placeholder;
     }
 
@@ -109,7 +126,29 @@ pub const PasteStash = struct {
     /// Reconcile stashed entries against the current prompt `text`: evict any
     /// entry whose placeholder is no longer present in `text`, and update
     /// tracked positions for surviving entries.
+    ///
+    /// Hot path (#815.8): `routeKeySyncPasteStash` calls this before every
+    /// key and `input_undo` on tick/undo/redo, so unchanged text — the
+    /// common case while typing around a paste — short-circuits on the
+    /// cached wyhash+length+address of the last synced text. Callers only
+    /// invoke this when entries exist; an empty stash records no verdict.
     pub fn syncWithText(self: *PasteStash, gpa: std.mem.Allocator, text: []const u8) void {
+        if (self.entries.items.len == 0) return;
+        const text_ptr: usize = if (text.len > 0) @intFromPtr(text.ptr) else 0;
+        const text_hash = std.hash.Wyhash.hash(0, text);
+        if (self.last_sync_valid and
+            self.last_sync_hash == text_hash and
+            self.last_sync_len == text.len and
+            self.last_sync_ptr == text_ptr)
+        {
+            return;
+        }
+        defer {
+            self.last_sync_valid = true;
+            self.last_sync_hash = text_hash;
+            self.last_sync_len = text.len;
+            self.last_sync_ptr = text_ptr;
+        }
         var i: usize = 0;
         while (i < self.entries.items.len) {
             const entry = &self.entries.items[i];
@@ -312,4 +351,39 @@ test "PasteStash avoids colliding with literal placeholder text and evicts delet
     const literal_after_clear = try stash.expandAndClear(gpa, "[Pasted 3 lines]");
     defer gpa.free(literal_after_clear);
     try std.testing.expectEqualStrings("[Pasted 3 lines]", literal_after_clear);
+}
+
+test "PasteStash syncWithText skips unchanged text and resyncs on change (#815.8)" {
+    const gpa = std.testing.allocator;
+    var stash: PasteStash = .{};
+    defer stash.deinit(gpa);
+
+    _ = try stash.stashAt(gpa, "one\ntwo\nthree", "", 0);
+    const base = "[Pasted 3 lines] tail";
+    stash.syncWithText(gpa, base);
+    try std.testing.expect(stash.last_sync_valid);
+    try std.testing.expectEqual(@as(usize, 1), stash.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items[0].start);
+
+    // Unchanged text (same slice) short-circuits: starts are preserved and
+    // no entry is evicted, even though a full scan would find the same.
+    stash.syncWithText(gpa, base);
+    try std.testing.expectEqual(@as(usize, 1), stash.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items[0].start);
+
+    // Changed text (placeholder shifted right) resyncs the tracked start.
+    const shifted = "xx [Pasted 3 lines] tail";
+    stash.syncWithText(gpa, shifted);
+    try std.testing.expectEqual(@as(usize, 3), stash.entries.items[0].start);
+
+    // Changed text without the placeholder evicts the entry.
+    stash.syncWithText(gpa, "no placeholder here");
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items.len);
+
+    // A fresh stash invalidates the cached verdict: syncing the SAME text
+    // that was just synced must still reconcile the new entry.
+    _ = try stash.stashAt(gpa, "a\nb\nc", "", 0);
+    try std.testing.expect(!stash.last_sync_valid);
+    stash.syncWithText(gpa, "no placeholder here");
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items.len);
 }
