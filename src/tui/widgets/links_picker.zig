@@ -153,14 +153,17 @@ pub const State = struct {
     }
 };
 
+/// Whether a transcript link may be handed to the platform opener. Delegates
+/// to the leaf's canonical allow-list (`terminal_markdown.isAllowedHyperlinkUri`:
+/// `http:`/`https:`/`mailto:` only, control-byte and length bounded) — the same
+/// predicate that decides whether a markdown link becomes an OSC 8 cell link,
+/// so the picker and the OSC 8 path can never drift (#814). `file://` is not
+/// allowed: a transcript is untrusted content (LLM/tool output), and opening
+/// it reaches OS file associations that can execute (Windows `ShellExecuteW`
+/// on a `.bat`/`.lnk`/`.exe` target runs with no confirmation). Users can
+/// still open local files from their terminal directly; security wins.
 pub fn isAllowedOpenScheme(url: []const u8) bool {
-    const prefixes = [_][]const u8{ "https://", "http://", "mailto:", "file://" };
-    for (prefixes) |prefix| {
-        if (url.len >= prefix.len and std.ascii.eqlIgnoreCase(url[0..prefix.len], prefix)) {
-            return true;
-        }
-    }
-    return false;
+    return terminal_markdown.isAllowedHyperlinkUri(url);
 }
 
 /// Open `url` in the platform's default handler. Never invokes a shell or
@@ -292,13 +295,52 @@ test "State.loadFromBody extracts markdown and bare URLs without duplicates" {
     try std.testing.expectEqualStrings("https://example.com/a", state.items.items[1].url);
 }
 
-test "isAllowedOpenScheme rejects javascript and data URIs" {
+test "isAllowedOpenScheme allows http, https and mailto only" {
     try std.testing.expect(isAllowedOpenScheme("https://example.com"));
     try std.testing.expect(isAllowedOpenScheme("HTTP://example.com"));
     try std.testing.expect(isAllowedOpenScheme("mailto:a@b.c"));
     try std.testing.expect(isAllowedOpenScheme("https://example.com/?a=1&b=2"));
+    // The leaf predicate matches on `<scheme>:` without requiring `//`; the
+    // picker inherits that canonical policy (see isAllowedOpenScheme).
+    try std.testing.expect(isAllowedOpenScheme("http:example.com"));
     try std.testing.expect(!isAllowedOpenScheme("javascript:alert(1)"));
     try std.testing.expect(!isAllowedOpenScheme("data:text/plain,hi"));
+    try std.testing.expect(!isAllowedOpenScheme(""));
+}
+
+test "isAllowedOpenScheme rejects file URIs in every case spelling" {
+    // A transcript is untrusted content: a file:// target reaches OS file
+    // associations that can execute (Windows ShellExecuteW on .bat/.lnk/.exe
+    // runs with no confirmation), so the picker must reject it outright (#814).
+    for ([_][]const u8{
+        "file:///etc/passwd",
+        "FILE:///C:/Windows/System32/cmd.exe",
+        "File://evil.bat",
+        "file:///tmp/run.lnk",
+        "file://host/share/tool.exe",
+    }) |url| {
+        try std.testing.expect(!isAllowedOpenScheme(url));
+    }
+}
+
+test "isAllowedOpenScheme matches the OSC8 hyperlink predicate" {
+    // The picker must enforce exactly the leaf allow-list that gates OSC 8
+    // emission, so the two paths cannot drift again (#814).
+    const cases = [_][]const u8{
+        "https://example.com",
+        "HTTP://example.com",
+        "http:example.com",
+        "mailto:a@b.c",
+        "file:///etc/passwd",
+        "FILE:///C:/evil.bat",
+        "javascript:alert(1)",
+        "data:text/plain,hi",
+        "",
+        "https://example.com/\x01",
+    };
+    for (cases) |url| {
+        try std.testing.expectEqual(terminal_markdown.isAllowedHyperlinkUri(url), isAllowedOpenScheme(url));
+    }
 }
 
 test "windows link opener passes cmd metacharacters as URL data" {
