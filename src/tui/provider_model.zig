@@ -671,33 +671,60 @@ fn resolveProviderKey(
     return key;
 }
 
+/// Shared front half of every provider-form submit: refuse during a turn,
+/// resolve the typed-or-saved key, persist it (or drop a stale on-disk key
+/// when a keyless provider is submitted blank), and refresh the key cache.
+/// Returns the key (borrowed from the input buffer / key cache), or null
+/// after setting the form error when a required key is missing.
+/// `auth_id` is the auth.json identity (`label()` / `id` / config `name`).
+fn commitProviderKey(self: *App, auth_id: []const u8, requires_key: bool) !?[]const u8 {
+    if (self.thread.turn.isActive()) return error.InFlightTurn;
+    const key = resolveProviderKey(
+        self.input_buffers.provider_key.items,
+        self.provider_state.api_keys.get(auth_id),
+        requires_key,
+    ) orelse {
+        self.pickers.provider.form_error = "API key is required to connect to this provider.";
+        return null;
+    };
+
+    const home = self.liveRuntime().?.home_dir;
+    if (key.len > 0) {
+        try auth.saveProviderApiKey(self.gpa, self.io, home, auth_id, key);
+    } else {
+        // Anonymous free tier: drop any stale key so we connect without one.
+        // A failed removal leaves the old key on disk while the UI proceeds
+        // keyless — warn so the divergence is discoverable in zay.log.
+        auth.removeProviderApiKey(self.gpa, self.io, home, auth_id) catch |err| {
+            log.warn("provider key removal failed provider={s} err={s}", .{ auth_id, @errorName(err) });
+        };
+    }
+    try refreshProviderApiKeys(self);
+    return key;
+}
+
+/// Shared back half of every provider-form submit: close the form and hand
+/// off to the model picker with a fresh selection.
+fn finishProviderSetup(self: *App) void {
+    self.pickers.provider.stage = .list;
+    self.pickers.provider.form_handle = null;
+    self.input_buffers.provider_key.clearRetainingCapacity();
+
+    self.setMode(.model_picker);
+    tui.rebuildReasoningOptsCache(self);
+    self.pickers.models.model_column = .model;
+    self.pickers.models.model_selection = 0;
+    self.pickers.models.model_scope = defaultModelScope(self);
+    self.pickers.models.reasoning_snapshot.clearRetainingCapacity();
+    self.pickers.models.model_selection_snapshot = 0;
+}
+
 /// Save the entered API key for a catalogue provider, then fetch just that
 /// provider's models and merge them into the catalogue before handing off to
 /// the model picker. A blank key is allowed only for providers that don't
 /// require one (`requiresApiKey() == false`); all current ones do.
 pub fn submitProviderSetup(self: *App, provider: config_mod.Provider) !void {
-    if (self.thread.turn.isActive()) return error.InFlightTurn;
-    const key = resolveProviderKey(
-        self.input_buffers.provider_key.items,
-        self.provider_state.api_keys.get(provider.label()),
-        provider.requiresApiKey(),
-    ) orelse {
-        self.pickers.provider.form_error = "API key is required to connect to this provider.";
-        return;
-    };
-
-    const home = self.liveRuntime().?.home_dir;
-    if (key.len > 0) {
-        try auth.saveProviderApiKey(self.gpa, self.io, home, provider.label(), key);
-    } else {
-        // Anonymous free tier: drop any stale key so we connect without one.
-        // A failed removal leaves the old key on disk while the UI proceeds
-        // keyless — warn so the divergence is discoverable in zay.log.
-        auth.removeProviderApiKey(self.gpa, self.io, home, provider.label()) catch |err| {
-            log.warn("provider key removal failed provider={s} err={s}", .{ provider.label(), @errorName(err) });
-        };
-    }
-    try refreshProviderApiKeys(self);
+    const key = (try commitProviderKey(self, provider.label(), provider.requiresApiKey())) orelse return;
 
     // Clear stale connection state when switching to a builtin. Without
     // this, legacy fields from a previous dynamic/config provider linger
@@ -719,39 +746,11 @@ pub fn submitProviderSetup(self: *App, provider: config_mod.Provider) !void {
     // `connect_key` may alias the input buffer — fetch (which dupes it) first.
     try startProviderModelLoad(self, provider, connect_key);
 
-    self.pickers.provider.stage = .list;
-    self.pickers.provider.form_handle = null;
-    self.input_buffers.provider_key.clearRetainingCapacity();
-
-    self.setMode(.model_picker);
-    tui.rebuildReasoningOptsCache(self);
-    self.pickers.models.model_column = .model;
-    self.pickers.models.model_selection = 0;
-    self.pickers.models.model_scope = defaultModelScope(self);
-    self.pickers.models.reasoning_snapshot.clearRetainingCapacity();
-    self.pickers.models.model_selection_snapshot = 0;
+    finishProviderSetup(self);
 }
 
 pub fn submitDynamicProviderSetup(self: *App, provider: modelsdev.Provider) !void {
-    if (self.thread.turn.isActive()) return error.InFlightTurn;
-    const key = resolveProviderKey(
-        self.input_buffers.provider_key.items,
-        self.provider_state.api_keys.get(provider.id),
-        provider.requires_api_key,
-    ) orelse {
-        self.pickers.provider.form_error = "API key is required to connect to this provider.";
-        return;
-    };
-
-    const home = self.liveRuntime().?.home_dir;
-    if (key.len > 0) {
-        try auth.saveProviderApiKey(self.gpa, self.io, home, provider.id, key);
-    } else {
-        auth.removeProviderApiKey(self.gpa, self.io, home, provider.id) catch |err| {
-            log.warn("provider key removal failed provider={s} err={s}", .{ provider.id, @errorName(err) });
-        };
-    }
-    try refreshProviderApiKeys(self);
+    const key = (try commitProviderKey(self, provider.id, provider.requires_api_key)) orelse return;
 
     // Stash the dynamic provider's base_url and api_key into cached_config.
     // applySelectedModel no longer trusts these — it resolves directly from
@@ -775,36 +774,13 @@ pub fn submitDynamicProviderSetup(self: *App, provider: modelsdev.Provider) !voi
     const connect_key = if (key.len > 0) key else (provider.anonymous_key orelse key);
     try startDynamicProviderModelLoad(self, provider, connect_key);
 
-    self.pickers.provider.stage = .list;
-    self.pickers.provider.form_handle = null;
-    self.input_buffers.provider_key.clearRetainingCapacity();
-
-    self.setMode(.model_picker);
-    tui.rebuildReasoningOptsCache(self);
-    self.pickers.models.model_column = .model;
-    self.pickers.models.model_selection = 0;
-    self.pickers.models.model_scope = defaultModelScope(self);
-    self.pickers.models.reasoning_snapshot.clearRetainingCapacity();
-    self.pickers.models.model_selection_snapshot = 0;
+    finishProviderSetup(self);
 }
 
 pub fn submitConfigProviderSetup(self: *App, provider: config_mod.ProviderConfig) !void {
-    if (self.thread.turn.isActive()) return error.InFlightTurn;
-    var key = std.mem.trim(u8, self.input_buffers.provider_key.items, " \t\r\n");
-    if (key.len == 0) {
-        if (self.provider_state.api_keys.get(provider.name)) |existing| {
-            key = existing;
-        }
-    }
-
-    if (key.len == 0) {
-        self.pickers.provider.form_error = "API key is required to connect to this provider.";
-        return;
-    }
-
-    const home = self.liveRuntime().?.home_dir;
-    try auth.saveProviderApiKey(self.gpa, self.io, home, provider.name, key);
-    try refreshProviderApiKeys(self);
+    // Config providers always need a key, so a blank submit never reaches the
+    // remove-key branch of `commitProviderKey`.
+    const key = (try commitProviderKey(self, provider.name, true)) orelse return;
 
     // Resolve the base URL: explicit custom URL wins, otherwise fall back
     // to the provider enum's default (e.g. openai_compatible has none).
@@ -827,17 +803,7 @@ pub fn submitConfigProviderSetup(self: *App, provider: config_mod.ProviderConfig
     // (provider.name) — thread it so models are stamped with the right id.
     try startOpenAiCompatibleModelLoad(self, base_url, key, provider.name, provider.name);
 
-    self.pickers.provider.stage = .list;
-    self.pickers.provider.form_handle = null;
-    self.input_buffers.provider_key.clearRetainingCapacity();
-
-    self.setMode(.model_picker);
-    tui.rebuildReasoningOptsCache(self);
-    self.pickers.models.model_column = .model;
-    self.pickers.models.model_selection = 0;
-    self.pickers.models.model_scope = defaultModelScope(self);
-    self.pickers.models.reasoning_snapshot.clearRetainingCapacity();
-    self.pickers.models.model_selection_snapshot = 0;
+    finishProviderSetup(self);
 }
 
 pub fn startDynamicProviderModelLoad(self: *App, provider: modelsdev.Provider, key: []const u8) !void {
