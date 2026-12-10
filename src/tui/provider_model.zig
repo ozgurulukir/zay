@@ -718,6 +718,7 @@ fn finishProviderSetup(self: *App) void {
     self.pickers.models.reasoning_snapshot.clearRetainingCapacity();
     self.pickers.models.model_selection_snapshot = 0;
 }
+
 /// Save the entered API key for a catalogue provider, then fetch just that
 /// provider's models and merge them into the catalogue before handing off to
 /// the model picker. A blank key is allowed only for providers that don't
