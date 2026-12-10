@@ -6,6 +6,9 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Security/TUI: drop `file://` from the links picker's open-scheme allow-list so it enforces the same `http:`/`https:`/`mailto:` policy as OSC 8 hyperlink emission (#814). A transcript is untrusted content (LLM/tool output); opening a `file://` link reached OS file associations that can execute with no confirmation. Local files remain openable directly from the terminal.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added

@@ -1901,7 +1901,7 @@ fn consumeInlineConstruct(
                     try flushPlainSpan(spans, gpa, line, plain_start, index, base);
                     const anchor_text = line[index + 1 .. close_bracket];
                     const raw_url = line[close_bracket + 2 .. close_paren];
-                    const link_url = if (isSafeHyperlinkUri(raw_url)) raw_url else "";
+                    const link_url = if (isAllowedHyperlinkUri(raw_url)) raw_url else "";
                     try appendSpanWithLink(spans, gpa, anchor_text, .link, link_url);
                     return close_paren + 1;
                 }
@@ -1914,7 +1914,7 @@ fn consumeInlineConstruct(
         const url_end = bareUrlEnd(line, index);
         try flushPlainSpan(spans, gpa, line, plain_start, index, base);
         const raw_url = line[index..url_end];
-        const link_url = if (isSafeHyperlinkUri(raw_url)) raw_url else "";
+        const link_url = if (isAllowedHyperlinkUri(raw_url)) raw_url else "";
         try appendSpanWithLink(spans, gpa, raw_url, .link, link_url);
         return url_end;
     }
@@ -2019,24 +2019,32 @@ fn bareUrlEnd(line: []const u8, index: usize) usize {
     return url_end;
 }
 
-/// A hyperlink URI is emitted as an OSC 8 cell link only when it uses an
-/// allow-listed scheme and carries no control bytes. `javascript:`/`data:`/
-/// custom-scheme URIs from model output render as styled plain text instead of
-/// clickable links. `file:` is deliberately not allow-listed: verifying "an
-/// existing local path" needs filesystem access this pure leaf module must not
-/// perform, so file URIs render unlinked (the safe default).
-fn isSafeHyperlinkUri(uri: []const u8) bool {
+/// The one allow-list for every URI a transcript can turn into an openable
+/// link: OSC 8 cell links emitted from this module, and the links picker's
+/// `open` action (`src/tui/widgets/links_picker.zig`), which delegates here
+/// so the two paths cannot drift (#814). A URI qualifies only when it uses an
+/// allow-listed scheme (`http:`/`https:`/`mailto:`, case-insensitive — a
+/// scheme is `<name>:`, so `http:foo` without `//` also qualifies; that is the
+/// canonical policy both paths share) and carries no control bytes within the
+/// length bound. `file:` is deliberately excluded: a transcript is untrusted
+/// content (LLM/tool output), and opening a `file://` URI reaches OS file
+/// associations that can execute with no confirmation (Windows
+/// `ShellExecuteW` on a `.bat`/`.lnk`/`.exe` target). Users who want a local
+/// file open it from their terminal directly; security wins.
+pub fn isAllowedHyperlinkUri(uri: []const u8) bool {
     if (uri.len == 0 or uri.len > 2048) return false;
     for (uri) |b| {
         if (b < 0x20 or b == 0x7f) return false;
         if (b >= 0x80 and b <= 0x9f) return false;
     }
-    return allowedHyperlinkScheme(uri);
+    return isAllowedHyperlinkScheme(uri);
 }
 
 /// Case-insensitive scheme allow-list: `http:`, `https:`, `mailto:` (a scheme
-/// is `<name>:`; relative destinations have none and are not linked).
-fn allowedHyperlinkScheme(uri: []const u8) bool {
+/// is `<name>:`; relative destinations have none and are not linked). Exposed
+/// through `isAllowedHyperlinkUri` above; this is the single prefix list both
+/// the OSC 8 emission path and the links picker consult.
+pub fn isAllowedHyperlinkScheme(uri: []const u8) bool {
     const schemes = [_][]const u8{ "http:", "https:", "mailto:" };
     for (schemes) |scheme| {
         if (uri.len >= scheme.len and std.ascii.eqlIgnoreCase(uri[0..scheme.len], scheme)) return true;
@@ -3208,7 +3216,7 @@ test "sql keywords match case-insensitively" {
 
 test "disallowed schemes render as styled text without a link" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "[click](javascript:alert(1))", "[doc](file:///etc/passwd)", "[x](data:text/plain,hi)" }) |text| {
+    for ([_][]const u8{ "[click](javascript:alert(1))", "[doc](file:///etc/passwd)", "[doc](FILE:///C:/evil.bat)", "[x](data:text/plain,hi)" }) |text| {
         var out = try render(gpa, text, 80);
         defer out.deinit(gpa);
         for (out.rows[0].spans) |span| {
