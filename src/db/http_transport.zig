@@ -201,11 +201,9 @@ fn fetchUnbounded(
     var redirect_buffer: [http.redirect_buffer_bytes]u8 = undefined;
     var http_response = request.receiveHead(&redirect_buffer) catch |err| return mapRequestError(&request, err);
 
-    var transfer_buffer: [http.transfer_buffer_bytes]u8 = undefined;
-    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = http_response.readerDecompressing(&transfer_buffer, &decompress, &decompress_buffer);
-    const body = reader.allocRemaining(allocator, .limited(options.response_max_bytes)) catch |err| switch (err) {
+    // Heap window buffers via the shared reader: the former stack
+    // `[std.compress.flate.max_window_len]` buffer undersized zstd bodies.
+    const body = http.readBody(allocator, &http_response, options.response_max_bytes) catch |err| switch (err) {
         error.StreamTooLong => return error.ResponseTooLarge,
         else => {
             if (err == error.ReadFailed) {

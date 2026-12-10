@@ -896,27 +896,11 @@ fn isEventStream(head: std.http.Client.Response.Head) bool {
 /// (mirrors `modelsdev.fetchApiJson`: Cloudflare-style hosts may gzip it).
 /// Returns the owned body; caller frees.
 fn readJsonBody(gpa: std.mem.Allocator, response: *std.http.Client.Response) ![]u8 {
-    var empty_decompress_buffer: [0]u8 = .{};
-    var decompress_buffer: []u8 = &empty_decompress_buffer;
-    var decompress_buffer_owned = false;
-    switch (response.head.content_encoding) {
-        .identity => {},
-        .zstd => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
-            decompress_buffer_owned = true;
-        },
-        .deflate, .gzip => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
-            decompress_buffer_owned = true;
-        },
-        .compress => return error.UnsupportedCompressionMethod,
-    }
-    defer if (decompress_buffer_owned) gpa.free(decompress_buffer);
-
-    var transfer_buffer: [http_transfer_buffer_bytes]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return reader.allocRemaining(gpa, .limited(http_response_bytes_max)) catch |err| switch (err) {
+    // The shared reader uses `http.transfer_buffer_bytes` (4 KiB) instead of
+    // the former local 64 KiB `http_transfer_buffer_bytes` (still used by the
+    // SSE `response.reader` path above); transfer-buffer size is a tuning
+    // knob only and does not change the bytes read.
+    return http.readBody(gpa, response, http_response_bytes_max) catch |err| switch (err) {
         error.StreamTooLong => error.McpResponseTooLarge,
         else => |e| e,
     };

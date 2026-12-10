@@ -1057,26 +1057,7 @@ fn fetchHttp(gpa: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usi
         var redirect_buffer: [http.redirect_buffer_bytes]u8 = undefined;
         var response = try request.receiveHead(&redirect_buffer);
         if (http.isSuccess(@intFromEnum(response.head.status))) {
-            var empty_decompress_buffer: [0]u8 = .{};
-            var decompress_buffer: []u8 = &empty_decompress_buffer;
-            var decompress_owned = false;
-            switch (response.head.content_encoding) {
-                .identity => {},
-                .zstd => {
-                    decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
-                    decompress_owned = true;
-                },
-                .deflate, .gzip => {
-                    decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
-                    decompress_owned = true;
-                },
-                .compress => return error.UnsupportedCompressionMethod,
-            }
-            defer if (decompress_owned) gpa.free(decompress_buffer);
-            var transfer_buffer: [http.transfer_buffer_bytes]u8 = undefined;
-            var decompress: std.http.Decompress = undefined;
-            const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-            return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+            return http.readBody(gpa, &response, max_bytes) catch |err| switch (err) {
                 error.StreamTooLong => error.ResponseTooLarge,
                 else => |e| e,
             };

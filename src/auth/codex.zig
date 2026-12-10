@@ -705,37 +705,16 @@ fn tokenRequest(gpa: std.mem.Allocator, io: std.Io, body: []const u8) !Credentia
     return try parseTokenResponse(gpa, io, bytes);
 }
 
-/// Token responses are larger than the shared 4 KB transfer buffer used by
-/// the AI clients, so this deliberately keeps its own 8 KB size instead of
-/// aliasing `http.transfer_buffer_bytes`.
-const token_transfer_buffer_bytes: usize = 8192;
-
 /// Upper bound on a decompressed token response. The real payload is a few
 /// KiB; the registry fetcher's sizing discipline applies here too, so a
 /// misbehaving server cannot balloon this reader's memory.
 const token_response_bytes_max: usize = 1 * 1024 * 1024;
 
 fn readResponseBody(gpa: std.mem.Allocator, response: *std.http.Client.Response) ![]u8 {
-    var empty_decompress_buffer: [0]u8 = .{};
-    var decompress_buffer: []u8 = &empty_decompress_buffer;
-    var decompress_buffer_owned = false;
-    switch (response.head.content_encoding) {
-        .identity => {},
-        .zstd => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.zstd.default_window_len);
-            decompress_buffer_owned = true;
-        },
-        .deflate, .gzip => {
-            decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
-            decompress_buffer_owned = true;
-        },
-        .compress => return error.UnsupportedCompressionMethod,
-    }
-    defer if (decompress_buffer_owned) gpa.free(decompress_buffer);
-    var transfer_buffer: [token_transfer_buffer_bytes]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return reader.allocRemaining(gpa, .limited(token_response_bytes_max)) catch |err| switch (err) {
+    // The shared reader uses `http.transfer_buffer_bytes` (4 KiB) instead of
+    // the former local 8 KiB `token_transfer_buffer_bytes`; transfer-buffer
+    // size is a tuning knob only and does not change the bytes read.
+    return http.readBody(gpa, response, token_response_bytes_max) catch |err| switch (err) {
         error.StreamTooLong => error.TokenResponseTooLarge,
         else => |e| e,
     };

@@ -866,6 +866,11 @@ test {
     // reload/replace conversation), extracted from agent.zig; referenced
     // explicitly so its inline tests run.
     _ = @import("agent/compaction_ops.zig");
+    // Agent run-loop spoke (turn finalization policy tests, #815.7) and the
+    // git-shadow snapshotter; both were reachable only transitively through
+    // agent.zig, so inline tests added here would be silently dropped.
+    _ = @import("agent/run_loop.zig");
+    _ = @import("agent/snapshotter.zig");
     _ = @import("auth/keyring.zig");
     _ = @import("config/database_backend.zig");
     _ = @import("config/plugin_tests.zig");
