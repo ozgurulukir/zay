@@ -482,3 +482,23 @@ pub fn ensureAssistantBeforeContinuation(self: *Agent, turn_owned: bool) !void {
         try message_ops.appendMessage(self, .assistant, "[Response truncated before text was emitted]");
     }
 }
+
+test "runTurnFinalizationOutcome decision order (#340, #815.7)" {
+    // Tool calls always dispatch first, ahead of every recovery arm.
+    try std.testing.expectEqual(TurnFinalizationOutcome.dispatch, runTurnFinalizationOutcome(.tool_calls, true, true, 3, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.dispatch, runTurnFinalizationOutcome(.length, true, false, 0, false));
+    // A queued user message drains before truncation/length recovery.
+    try std.testing.expectEqual(TurnFinalizationOutcome.continue_after_queued_drain, runTurnFinalizationOutcome(.tool_calls, false, true, 3, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.continue_after_queued_drain, runTurnFinalizationOutcome(.length, false, true, 0, false));
+    // Provider-severed calls (counted, or the fully-severed tool_calls
+    // shape with no count) get the one-shot hint retry, then stop.
+    try std.testing.expectEqual(TurnFinalizationOutcome.retry_truncation_hint, runTurnFinalizationOutcome(.stop, false, false, 1, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.retry_truncation_hint, runTurnFinalizationOutcome(.tool_calls, false, false, 0, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.retry_exhausted_stop, runTurnFinalizationOutcome(.tool_calls, false, false, 0, true));
+    try std.testing.expectEqual(TurnFinalizationOutcome.retry_exhausted_stop, runTurnFinalizationOutcome(.stop, false, false, 2, true));
+    // Length cut with nothing queued or severed goes to length policy;
+    // anything else ends the turn.
+    try std.testing.expectEqual(TurnFinalizationOutcome.length_cut_pending, runTurnFinalizationOutcome(.length, false, false, 0, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.end_turn, runTurnFinalizationOutcome(.stop, false, false, 0, false));
+    try std.testing.expectEqual(TurnFinalizationOutcome.end_turn, runTurnFinalizationOutcome(null, false, false, 0, true));
+}
