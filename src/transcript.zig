@@ -386,7 +386,10 @@ pub const Message = union(enum) {
 pub const BodySelectionStep = enum { left, right, up, down };
 
 pub const BodySelection = struct {
-    message_index: u32,
+    /// Absolute message index (`base_index` + slice index). Stored across
+    /// frames, so it must survive eviction of earlier rows while remaining
+    /// meaningful; the draw path resolves it back through the transcript.
+    message_index: u64,
     anchor: usize,
     focus: usize,
 
@@ -397,8 +400,27 @@ pub const BodySelection = struct {
     }
 };
 
+/// Default retained-message cap for a transcript (issue #823). The display
+/// history is allowed to forget: agent history, compaction, and session
+/// persistence are unaffected — this bounds only the in-memory mirror the
+/// TUI draws. Tests override `max_messages` with a small value.
+pub const default_max_retained_messages: usize = 2000;
+
+/// Eviction trims back to `retained_target_fraction_num/den` of the cap, so
+/// the front-memmove runs once per ~500 appends at the default cap instead
+/// of on every append past it.
+pub const retained_target_fraction_num: usize = 3;
+pub const retained_target_fraction_den: usize = 4;
+
 pub const Transcript = struct {
     messages: std.ArrayList(Message) = .empty,
+    /// Absolute index of `messages.items[0]` (issue #823). Everything that
+    /// outlives a frame — `selected` stays slice-relative and is re-based by
+    /// eviction, while search matches, hover state, and `TurnView` positions
+    /// are absolute — resolves through `sliceIndex`.
+    base_index: u64 = 0,
+    /// Retained-message cap; see `default_max_retained_messages`.
+    max_messages: usize = default_max_retained_messages,
     selected: ?u32 = null,
     /// Shift-arrow selection over the selected message's body (issue #487).
     body_selection: ?BodySelection = null,
@@ -409,6 +431,25 @@ pub const Transcript = struct {
         }
         self.messages.deinit(gpa);
         self.* = undefined;
+    }
+
+    /// Absolute index (the stable address space) for a slice position.
+    pub fn absoluteIndex(self: *const Transcript, slice_index: usize) u64 {
+        return self.base_index + @as(u64, @intCast(slice_index));
+    }
+
+    /// Slice position for an absolute index, or null when that message was
+    /// evicted (or not yet appended).
+    pub fn sliceIndex(self: *const Transcript, absolute: u64) ?usize {
+        if (absolute < self.base_index) return null;
+        const offset = absolute - self.base_index;
+        if (offset >= self.messages.items.len) return null;
+        return @intCast(offset);
+    }
+
+    /// Number of messages evicted from the front so far.
+    pub fn hiddenCount(self: *const Transcript) u64 {
+        return self.base_index;
     }
 
     pub fn append(
@@ -435,7 +476,11 @@ pub const Transcript = struct {
         };
         try self.messages.append(gpa, try payloadToMessage(kind, payload));
         if (kind.selectable() and following_tail) self.selected = index;
-        return index;
+        const absolute_new = self.absoluteIndex(index);
+        self.evictIfNeeded(gpa);
+        // The returned index must name the new message in the CURRENT slice;
+        // eviction may have shifted it toward the front.
+        return @intCast(self.sliceIndex(absolute_new).?);
     }
 
     /// Invalidate every message's cached row height (used when layout-wide
@@ -485,11 +530,11 @@ pub const Transcript = struct {
     pub fn appendAgentDelta(
         self: *Transcript,
         gpa: std.mem.Allocator,
-        index: u32,
+        index: u64,
         delta: []const u8,
     ) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .agent);
         try appendOwned(gpa, message.bodyPtr(), delta);
         message.invalidateRowCache();
@@ -498,11 +543,11 @@ pub const Transcript = struct {
     pub fn appendThinkingDelta(
         self: *Transcript,
         gpa: std.mem.Allocator,
-        index: u32,
+        index: u64,
         delta: []const u8,
     ) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .thinking);
         try appendOwned(gpa, message.bodyPtr(), delta);
         message.invalidateRowCache();
@@ -546,7 +591,9 @@ pub const Transcript = struct {
             },
         });
         if (MessageKind.tool.selectable() and following_tail) self.selected = index;
-        return index;
+        const absolute_new = self.absoluteIndex(index);
+        self.evictIfNeeded(gpa);
+        return @intCast(self.sliceIndex(absolute_new).?);
     }
 
     pub fn insert(
@@ -574,7 +621,83 @@ pub const Transcript = struct {
         if (self.selected) |selected| {
             if (selected >= index) self.selected = selected + 1;
         }
-        return index;
+        const absolute_inserted = self.absoluteIndex(index);
+        if (self.body_selection) |*sel| {
+            // NOTE (#823): insert shifts every later row's absolute index by
+            // +1, so absolute addresses held elsewhere (search matches,
+            // TurnView positions) that pointed past the insertion point are
+            // off by one afterwards. `insert` has no production callers
+            // today; if one appears, holders must be remapped or insert
+            // must be restricted to the tail.
+            if (sel.message_index >= absolute_inserted) sel.message_index += 1;
+        }
+        self.evictIfNeeded(gpa);
+        // Eviction may have dropped the just-inserted front row itself
+        // (insert at slice 0 of a full transcript): fall back to the new
+        // first retained row instead of panicking on the dead address.
+        if (self.sliceIndex(absolute_inserted)) |slice| return @intCast(slice);
+        return 0;
+    }
+
+    /// Drop the oldest messages when the retained slice exceeds
+    /// `max_messages`, trimming to 3/4 of the cap in one batch so the
+    /// front-memmove amortizes (issue #823). No-op at or under the cap, and
+    /// when the cap is 0 (unbounded — tests that build long synthetic
+    /// transcripts rely on the default instead).
+    ///
+    /// Boundary rule: the retained slice must never START with an orphaned
+    /// continuation. `appendTool`/`startTool` rows are self-contained
+    /// (a finished tool call carries label + result together), but a
+    /// `.thinking` row that begins a turn reads as the tail of a reasoning
+    /// sequence whose agent text/front was dropped, and `.skill` rows are
+    /// the tail halves of tool calls in the turn view — so the cutoff
+    /// advances past leading `.thinking`/`.skill` rows. `.tool` rows stay
+    /// legal leaders (they render standalone).
+    fn evictIfNeeded(self: *Transcript, gpa: std.mem.Allocator) void {
+        if (self.max_messages == 0) return;
+        if (self.messages.items.len <= self.max_messages) return;
+        var target = (self.max_messages * retained_target_fraction_num) / retained_target_fraction_den;
+        if (target == 0) target = 1;
+        if (target >= self.messages.items.len) return;
+        var cutoff = self.messages.items.len - target;
+        while (cutoff < self.messages.items.len) : (cutoff += 1) {
+            switch (self.messages.items[cutoff].kind()) {
+                .thinking, .skill => continue,
+                else => break,
+            }
+        }
+        if (cutoff == self.messages.items.len) cutoff = self.messages.items.len - target;
+        if (cutoff == 0) return;
+
+        const selected_absolute: ?u64 = if (self.selected) |sel| self.absoluteIndex(sel) else null;
+
+        for (self.messages.items[0..cutoff]) |*dropped| {
+            dropped.deinit(gpa);
+        }
+        // Memmove survivors to the front of the SAME backing array, then
+        // shrink the slice length without freeing capacity: `items.ptr`
+        // stays put, so later append/deinit bookkeeping stays valid, and
+        // the tail slots beyond the new length are dead bytes that
+        // `shrinkRetainingCapacity` blanks.
+        std.mem.copyForwards(Message, self.messages.items[0 .. self.messages.items.len - cutoff], self.messages.items[cutoff..]);
+        const new_len = self.messages.items.len - cutoff;
+        self.messages.shrinkRetainingCapacity(new_len);
+        self.base_index += @intCast(cutoff);
+
+        if (selected_absolute) |sel_abs| {
+            if (sel_abs < self.base_index) {
+                // The selected message itself was dropped: fall back to the
+                // first selectable retained row (or null).
+                self.selected = self.nearestSelectable(0);
+            } else {
+                self.selected = @intCast(self.sliceIndex(sel_abs).?);
+            }
+        }
+        if (self.body_selection) |*sel| {
+            if (sel.message_index < self.base_index) {
+                self.body_selection = null;
+            }
+        }
     }
 
     pub fn select(self: *Transcript, index: u32) void {
@@ -597,14 +720,14 @@ pub const Transcript = struct {
         if (body.len == 0) return false;
 
         const sel = self.body_selection orelse BodySelection{
-            .message_index = index,
+            .message_index = self.absoluteIndex(index),
             .anchor = if (direction == .left) body.len else 0,
             .focus = if (direction == .left) body.len else 0,
         };
-        if (sel.message_index != index) {
+        if (sel.message_index != self.absoluteIndex(index)) {
             // Stale selection from another message: restart at the edge.
             self.body_selection = .{
-                .message_index = index,
+                .message_index = self.absoluteIndex(index),
                 .anchor = if (direction == .left) body.len else 0,
                 .focus = if (direction == .left) body.len else 0,
             };
@@ -617,7 +740,7 @@ pub const Transcript = struct {
             .down => nextLineBoundary(body, sel.focus),
         };
         if (moved_focus == sel.focus) return false;
-        self.body_selection = .{ .message_index = index, .anchor = sel.anchor, .focus = moved_focus };
+        self.body_selection = .{ .message_index = self.absoluteIndex(index), .anchor = sel.anchor, .focus = moved_focus };
         return true;
     }
 
@@ -657,6 +780,14 @@ pub const Transcript = struct {
 
     pub fn remove(self: *Transcript, gpa: std.mem.Allocator, index: u32) void {
         assert(index < self.messages.items.len);
+        // INVARIANT (#823): `remove` preserves the absolute addressing of
+        // every surviving row — it memmoves within the slice WITHOUT
+        // advancing `base_index`, so absolute index N still resolves to the
+        // same message it named before the removal EXCEPT for rows after
+        // the gap, whose absolute indices shift down by one. Long-lived
+        // absolute holders (search matches, TurnView) pointing past the
+        // removed row must be remapped by the caller; the only production
+        // caller is `dropIntroLogo` (slice 0, before any holder exists).
         self.messages.items[index].deinit(gpa);
         _ = self.messages.orderedRemove(index);
 
@@ -689,22 +820,24 @@ pub const Transcript = struct {
             },
         });
         if (MessageKind.tool.selectable() and following_tail) self.selected = index;
-        return index;
+        const absolute_new = self.absoluteIndex(index);
+        self.evictIfNeeded(gpa);
+        return @intCast(self.sliceIndex(absolute_new).?);
     }
 
-    pub fn updateTool(self: *Transcript, gpa: std.mem.Allocator, index: u32, command: []const u8) !void {
+    pub fn updateTool(self: *Transcript, gpa: std.mem.Allocator, index: u64, command: []const u8) !void {
         try self.updateToolExpanded(gpa, index, command, null);
     }
 
     pub fn updateToolExpanded(
         self: *Transcript,
         gpa: std.mem.Allocator,
-        index: u32,
+        index: u64,
         command: []const u8,
         expanded_command: ?[]const u8,
     ) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .tool);
 
         const title = try toolTitle(gpa, command);
@@ -726,9 +859,9 @@ pub const Transcript = struct {
         message.invalidateRowCache();
     }
 
-    pub fn finishThinking(self: *Transcript, gpa: std.mem.Allocator, index: u32) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+    pub fn finishThinking(self: *Transcript, gpa: std.mem.Allocator, index: u64) !void {
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .thinking);
         if (std.mem.eql(u8, message.thinking.title, "Thoughts")) return;
 
@@ -740,7 +873,7 @@ pub const Transcript = struct {
     pub fn finishTool(
         self: *Transcript,
         gpa: std.mem.Allocator,
-        index: u32,
+        index: u64,
         body: []const u8,
         stderr_body: ?[]const u8,
         failed: bool,
@@ -748,8 +881,8 @@ pub const Transcript = struct {
         duration_ms: u32,
         exit_code: u8,
     ) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .tool);
         const t = &message.tool;
         t.running = false;
@@ -780,7 +913,8 @@ pub const Transcript = struct {
 
     /// Merge `index` into `index - 1` when both are finished, collapsed,
     /// same-tool, same-outcome calls (#500). Returns the merged index or null.
-    pub fn mergeConsecutiveTool(self: *Transcript, gpa: std.mem.Allocator, index: u32) !?u32 {
+    pub fn mergeConsecutiveTool(self: *Transcript, gpa: std.mem.Allocator, index_absolute: u64) !?u32 {
+        const index = self.sliceIndex(index_absolute) orelse return null;
         if (index == 0 or index + 1 != self.messages.items.len) return null;
         const prev_msg = &self.messages.items[index - 1];
         const cur_msg = &self.messages.items[index];
@@ -849,20 +983,20 @@ pub const Transcript = struct {
         removed.deinit(gpa);
         prev_msg.invalidateRowCache();
         if (self.selected) |sel| {
-            if (sel >= self.messages.items.len) self.selected = index - 1;
+            if (sel >= self.messages.items.len) self.selected = @intCast(index - 1);
         }
-        return index - 1;
+        return @intCast(index - 1);
     }
 
     pub fn finishSkill(
         self: *Transcript,
         gpa: std.mem.Allocator,
-        index: u32,
+        index: u64,
         body: []const u8,
         failed: bool,
     ) !void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         assert(message.* == .skill);
         try appendOwned(gpa, &message.skill.body, body);
         message.skill.failed = failed;
@@ -872,9 +1006,9 @@ pub const Transcript = struct {
     /// Set a message's expanded state, invalidating its cached row count. The
     /// The turn view mutates `expanded` when a tool finishes; route it
     /// through here so the cache stays correct.
-    pub fn setExpanded(self: *Transcript, index: u32, value: bool) void {
-        assert(index < self.messages.items.len);
-        const message = &self.messages.items[index];
+    pub fn setExpanded(self: *Transcript, index: u64, value: bool) void {
+        const slice = self.sliceIndex(index) orelse return;
+        const message = &self.messages.items[slice];
         message.expandedPtr().* = value;
         message.invalidateRowCache();
     }
@@ -1169,7 +1303,7 @@ test "consecutive tools remain separate messages" {
     defer transcript.deinit(gpa);
 
     const first = try transcript.startTool(gpa, "ls");
-    try transcript.finishTool(gpa, first, "ls\n", null, false, .plain, 0, 0);
+    try transcript.finishTool(gpa, transcript.absoluteIndex(first), "ls\n", null, false, .plain, 0, 0);
     const second = try transcript.startTool(gpa, "pwd");
     try std.testing.expect(first != second);
     try std.testing.expectEqual(@as(usize, 2), transcript.messages.items.len);
@@ -1198,7 +1332,7 @@ test "finishTool builds a json part and sets render" {
     defer transcript.deinit(gpa);
 
     const index = try transcript.startTool(gpa, "curl");
-    try transcript.finishTool(gpa, index, "{\"a\":1}", null, false, .plain, 0, 0);
+    try transcript.finishTool(gpa, transcript.absoluteIndex(index), "{\"a\":1}", null, false, .plain, 0, 0);
     const t = &transcript.messages.items[index].tool;
     try std.testing.expectEqual(Render.plain, t.render);
     try std.testing.expectEqual(@as(usize, 1), t.parts.len);
@@ -1213,7 +1347,7 @@ test "diff render yields a single diff part" {
     defer transcript.deinit(gpa);
 
     const index = try transcript.startTool(gpa, "git diff");
-    try transcript.finishTool(gpa, index, "+ added\n- removed", null, false, .diff, 0, 0);
+    try transcript.finishTool(gpa, transcript.absoluteIndex(index), "+ added\n- removed", null, false, .diff, 0, 0);
     const t = &transcript.messages.items[index].tool;
     try std.testing.expectEqual(Render.diff, t.render);
     try std.testing.expectEqual(@as(usize, 1), t.parts.len);
@@ -1226,7 +1360,7 @@ test "updateToolExpanded formats JSON args into expanded_title_formatted" {
     defer transcript.deinit(gpa);
 
     const index = try transcript.startTool(gpa, "greet");
-    try transcript.updateToolExpanded(gpa, index, "greet", "greet {\"name\":\"x\"}");
+    try transcript.updateToolExpanded(gpa, transcript.absoluteIndex(index), "greet", "greet {\"name\":\"x\"}");
     const t = &transcript.messages.items[index].tool;
     try std.testing.expect(t.expanded_title_formatted != null);
     try std.testing.expect(std.mem.startsWith(u8, t.expanded_title_formatted.?, "greet {"));
@@ -1379,14 +1513,14 @@ test "mergeConsecutiveTool groups consecutive collapsed same-tool same-outcome c
     defer transcript.deinit(gpa);
 
     const idx0 = try transcript.startTool(gpa, "bash ls");
-    try transcript.finishTool(gpa, idx0, "ok", null, false, .shell, 100, 0);
-    transcript.setExpanded(idx0, false);
+    try transcript.finishTool(gpa, transcript.absoluteIndex(idx0), "ok", null, false, .shell, 100, 0);
+    transcript.setExpanded(transcript.absoluteIndex(idx0), false);
 
     const idx1 = try transcript.startTool(gpa, "bash pwd");
-    try transcript.finishTool(gpa, idx1, "/tmp", null, false, .shell, 200, 0);
-    transcript.setExpanded(idx1, false);
+    try transcript.finishTool(gpa, transcript.absoluteIndex(idx1), "/tmp", null, false, .shell, 200, 0);
+    transcript.setExpanded(transcript.absoluteIndex(idx1), false);
 
-    const merged = try transcript.mergeConsecutiveTool(gpa, idx1);
+    const merged = try transcript.mergeConsecutiveTool(gpa, transcript.absoluteIndex(idx1));
     try std.testing.expectEqual(@as(?u32, idx0), merged);
     try std.testing.expectEqual(@as(usize, 1), transcript.messages.items.len);
     const tv = transcript.messages.items[0].tool;
@@ -1409,4 +1543,162 @@ test "toggleAll expands truncated bodies in place when expanding" {
     transcript.toggleAll();
     try std.testing.expect(transcript.messages.items[0].thinking.expanded);
     try std.testing.expect(transcript.messages.items[0].thinking.body_expanded_in_place);
+}
+
+test "eviction drops front whole messages and tracks base_index" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expectEqual(@as(usize, 8), transcript.messages.items.len);
+    try std.testing.expectEqual(@as(u64, 0), transcript.hiddenCount());
+
+    // Append past the cap: one batch trim to 6 (3/4 of 8), dropping the
+    // three oldest rows; the dropped bodies are freed (leak-checked).
+    _ = try transcript.append(gpa, .agent, "agent", "msg8");
+    try std.testing.expectEqual(@as(usize, 6), transcript.messages.items.len);
+    try std.testing.expectEqual(@as(u64, 3), transcript.base_index);
+    try std.testing.expectEqual(@as(u64, 3), transcript.hiddenCount());
+    try std.testing.expectEqualStrings("msg3", transcript.messages.items[0].mirror().body);
+    try std.testing.expectEqual(@as(u64, 8), transcript.absoluteIndex(5));
+    try std.testing.expectEqual(@as(?usize, 0), transcript.sliceIndex(3));
+    try std.testing.expectEqual(@as(?usize, null), transcript.sliceIndex(2));
+    try std.testing.expectEqual(@as(?usize, null), transcript.sliceIndex(9));
+}
+
+test "eviction never leaves an orphaned thinking or skill row at the front" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+
+    // Sequences mimic a turn: agent text, thinking, then a skill tail.
+    _ = try transcript.append(gpa, .agent, "agent", "a0");
+    _ = try transcript.append(gpa, .thinking, "Thoughts", "t1");
+    _ = try transcript.append(gpa, .thinking, "Thoughts", "t2");
+    _ = try transcript.append(gpa, .skill, "[SKILL] x", "");
+    _ = try transcript.append(gpa, .agent, "agent", "a4");
+    _ = try transcript.append(gpa, .user, "you", "u5");
+    _ = try transcript.append(gpa, .agent, "agent", "a6");
+    _ = try transcript.append(gpa, .agent, "agent", "a7");
+
+    _ = try transcript.append(gpa, .agent, "agent", "a8");
+    // Raw cutoff would land on thinking t2 (len 9 - target 6 = 3 keeps
+    // skill; boundary advances past skill to a4).
+    try std.testing.expect(transcript.messages.items[0].kind() != .thinking);
+    try std.testing.expect(transcript.messages.items[0].kind() != .skill);
+    try std.testing.expectEqualStrings("a4", transcript.messages.items[0].mirror().body);
+    try std.testing.expectEqual(@as(u64, 4), transcript.hiddenCount());
+}
+
+test "eviction re-bases selected and clears dropped body selection" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    transcript.select(5);
+    try std.testing.expect(transcript.extendBodySelection(.right));
+    try std.testing.expect(transcript.body_selection != null);
+    try std.testing.expectEqual(@as(u64, 5), transcript.body_selection.?.message_index);
+
+    _ = try transcript.append(gpa, .agent, "agent", "msg8");
+    // Selected (absolute 5) survives the drop of 0..2 and shifts to slice 2.
+    try std.testing.expectEqual(@as(?u32, 2), transcript.selected);
+    try std.testing.expectEqualStrings("msg5", transcript.messages.items[2].mirror().body);
+    // Body selection is absolute, so it survives untouched.
+    try std.testing.expectEqual(@as(u64, 5), transcript.body_selection.?.message_index);
+    try std.testing.expect(transcript.isFollowingTail() == false);
+
+    // Now select the front row and push it out: selection falls back to the
+    // first selectable retained row and the body selection clears.
+    transcript.select(0);
+    try std.testing.expect(transcript.extendBodySelection(.right));
+    for (9..13) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.hiddenCount() > 3);
+    try std.testing.expect(transcript.selected != null);
+    try std.testing.expectEqual(@as(u64, transcript.hiddenCount()), transcript.absoluteIndex(transcript.selected.?));
+    try std.testing.expect(transcript.body_selection == null);
+}
+
+test "following-tail selection survives eviction of the tail" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.isFollowingTail());
+    _ = try transcript.append(gpa, .agent, "agent", "msg8");
+    try std.testing.expect(transcript.isFollowingTail());
+    try std.testing.expectEqualStrings("msg8", transcript.messages.items[transcript.selected.?].mirror().body);
+}
+
+test "absolute patch APIs hit the right message after eviction and no-op when evicted" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+
+    const tool_idx = try transcript.startTool(gpa, "ls");
+    const tool_abs = transcript.absoluteIndex(tool_idx);
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    // The tool row (absolute 0) was evicted by the batch trim: patching it
+    // is a safe no-op, and appending deltas to a dead agent index is too.
+    try std.testing.expect(transcript.sliceIndex(tool_abs) == null);
+    try transcript.updateToolExpanded(gpa, tool_abs, "pwd", null);
+    try transcript.finishTool(gpa, tool_abs, "out", null, false, .plain, 0, 0);
+    try transcript.appendAgentDelta(gpa, 0, "late");
+
+    // A surviving tool patched by absolute index lands on the right row even
+    // after further front eviction.
+    const tool2_idx = try transcript.startTool(gpa, "pwd");
+    const tool2_abs = transcript.absoluteIndex(tool2_idx);
+    for (0..3) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "tail{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try transcript.finishTool(gpa, tool2_abs, "done", null, false, .plain, 0, 0);
+    const slice2 = transcript.sliceIndex(tool2_abs).?;
+    try std.testing.expectEqualStrings("done", transcript.messages.items[slice2].tool.body);
+}
+
+test "insert at the front never panics when eviction drops the inserted row (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    // Inserting at slice 0 makes len 9 > cap: the batch trim drops the
+    // front rows including the just-inserted one. This must not panic on
+    // resolving the inserted row's post-eviction slice index.
+    const idx = try transcript.insert(gpa, 0, .agent, "agent", "inserted");
+    // The trim dropped 3 front rows (inserted + msg0 + msg1): base advanced
+    // by 3, the inserted row is gone, and the fallback names slice 0.
+    try std.testing.expectEqual(@as(u64, 3), transcript.base_index);
+    try std.testing.expect(transcript.sliceIndex(@as(u64, 0)) == null);
+    try std.testing.expectEqual(@as(u32, 0), idx);
+    try std.testing.expectEqualStrings("msg2", transcript.messages.items[idx].mirror().body);
 }

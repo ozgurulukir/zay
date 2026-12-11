@@ -185,7 +185,8 @@ fn transcriptHitAt(app: *App, row: u16, col: u16) ?TranscriptHit {
 }
 
 pub const CodeBlockHit = struct {
-    message_index: u32,
+    /// Absolute transcript index (#823): stored in hover state across frames.
+    message_index: u64,
     block_index: u32,
     content_width: u16,
 };
@@ -224,7 +225,7 @@ pub fn codeBlockAt(app: *App, row: u16, col: u16) ?CodeBlockHit {
         if (terminal_markdown.isCodeHeaderRow(md_row)) block_index += 1;
     }
     return .{
-        .message_index = hit.message_index,
+        .message_index = app.thread.transcript.absoluteIndex(hit.message_index),
         .block_index = block_index,
         .content_width = hit.content_width,
     };
@@ -743,7 +744,7 @@ test "codeBlockAt finds the header row and indexes blocks" {
     // Screen row = list_top_pad(1) + messageTop(1) + markdown row index.
     const header_row: u16 = 2 + @as(u16, @intCast(header_md_row));
     const hit = codeBlockAt(&app, header_row, ConversationLayout.left + 3).?;
-    try std.testing.expectEqual(@as(u32, 0), hit.message_index);
+    try std.testing.expectEqual(@as(u64, 0), hit.message_index);
     try std.testing.expectEqual(@as(u32, 0), hit.block_index);
 
     // A plain text row is not a header.
@@ -772,4 +773,34 @@ test "codeBlockChipAt only matches the chip column range" {
     // The chip occupies the last 7 cells before the right margin (2 cols).
     const chip_col: u16 = 60 - ConversationLayout.right - 1;
     try std.testing.expect(codeBlockChipAt(&app, header_row, chip_col) != null);
+}
+
+test "hitTestTranscript stays slice-relative and correct after eviction (#823)" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.thread.transcript.max_messages = 8;
+    for (0..9) |i| {
+        var buf: [24]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "rowmsg{d} alpha", .{i});
+        _ = try app.thread.transcript.append(gpa, .user, "you", body);
+    }
+    try std.testing.expectEqual(@as(u64, 3), app.thread.transcript.base_index);
+    app.thread.transcript_view_width = 40;
+    app.thread.transcript_view_height = 20;
+    app.thread.transcript_list.scroll.top = 0;
+    app.thread.transcript_list.scroll.offset = 0;
+
+    // Screen row = list_top_pad(1) + messageTop(1): first RETAINED row
+    // (slice 0 = absolute 3, "rowmsg3 alpha"). Slice-relative hit testing
+    // needs no offset change; the absolute address resolves via base_index.
+    const hit = hitTestTranscript(&app, 2, ConversationLayout.left + 2).?;
+    try std.testing.expectEqual(@as(u32, 0), hit.message_index);
+    try std.testing.expectEqual(@as(usize, 0), hit.byte_offset);
+    try std.testing.expectEqual(@as(u64, 3), app.thread.transcript.absoluteIndex(hit.message_index));
+    try std.testing.expectEqualStrings("rowmsg3 alpha", app.thread.transcript.messages.items[hit.message_index].mirror().body);
 }

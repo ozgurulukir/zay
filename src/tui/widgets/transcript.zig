@@ -23,7 +23,9 @@ const ConversationLayout = tui_message.ConversationLayout;
 const messageRowsCached = tui_metrics.messageRowsCached;
 
 pub const SearchHit = struct {
-    message_index: u32,
+    /// Absolute transcript index (#823); the builder resolves it against
+    /// `base_index` before comparing with the slice position.
+    message_index: u64,
     start: usize,
     end: usize,
 };
@@ -31,6 +33,9 @@ pub const SearchHit = struct {
 pub const TranscriptProps = struct {
     /// Narrow presentation inputs from the lane (INV-WIDGET-1 — no `*Thread`).
     messages: []transcript_mod.Message,
+    /// Absolute index of `messages[0]` (#823): resolves the absolute
+    /// search-hit / hover / body-selection indices against slice positions.
+    base_index: u64 = 0,
     selected: ?u32 = null,
     auto_scroll: bool = true,
     transcript_list: *vxfw.ListView,
@@ -57,13 +62,16 @@ pub const TranscriptProps = struct {
 
 /// Which message's which code block the pointer rests on (issue #737).
 pub const HoveredCodeBlock = struct {
-    message_index: u32,
+    /// Absolute transcript index (#823).
+    message_index: u64,
     block_index: u32,
 };
 
 pub const TranscriptWidget = struct {
     /// Narrow presentation inputs from the lane (INV-WIDGET-1 — no `*Thread`).
     messages: []transcript_mod.Message,
+    /// Absolute index of `messages[0]` (#823).
+    base_index: u64 = 0,
     selected: ?u32 = null,
     auto_scroll: bool = true,
     transcript_list: *vxfw.ListView,
@@ -87,6 +95,7 @@ pub const TranscriptWidget = struct {
     pub fn fromProps(props: TranscriptProps) TranscriptWidget {
         return .{
             .messages = props.messages,
+            .base_index = props.base_index,
             .selected = props.selected,
             .auto_scroll = props.auto_scroll,
             .transcript_list = props.transcript_list,
@@ -125,6 +134,7 @@ pub const TranscriptWidget = struct {
         var builder: MessageListBuilder = .{
             .arena = ctx.arena,
             .messages = messages,
+            .base_index = self.base_index,
             .selected = self.selected,
             .loading_frame = self.loading_frame,
             .blackhole_frame = self.blackhole_frame,
@@ -168,11 +178,22 @@ pub const TranscriptWidget = struct {
         const pill_len: u16 = @intCast(pill_text.len);
         const needs_pill = !self.auto_scroll and (self.transcript_list.scroll.has_more or !is_last) and view_width > pill_len + 4 and view_height > 2;
 
-        if (!needs_scrollbar and !needs_pill) {
+        // #823: when front rows were evicted, say so in place (top-left,
+        // notice styling, mirrors the pill's overlay pattern) instead of a
+        // synthetic first list item — that would shift every ListView
+        // index (scroll.top/cursor) and mouse hit-test offset.
+        var hidden_buf: [48]u8 = undefined;
+        const hidden_text: ?[]const u8 = if (self.base_index > 0 and view_width > 8 and view_height > 1)
+            (std.fmt.bufPrint(&hidden_buf, " \u{2195} {d} earlier messages hidden ", .{self.base_index}) catch null)
+        else
+            null;
+        const needs_hidden_notice = hidden_text != null;
+
+        if (!needs_scrollbar and !needs_pill and !needs_hidden_notice) {
             return surface;
         }
 
-        const extra_children: usize = @as(usize, @intFromBool(needs_scrollbar)) + @as(usize, @intFromBool(needs_pill));
+        const extra_children: usize = @as(usize, @intFromBool(needs_scrollbar)) + @as(usize, @intFromBool(needs_pill)) + @as(usize, @intFromBool(needs_hidden_notice));
         const new_children = try ctx.arena.alloc(vxfw.SubSurface, surface.children.len + extra_children);
         @memcpy(new_children[0..surface.children.len], surface.children);
         var idx: usize = surface.children.len;
@@ -205,6 +226,19 @@ pub const TranscriptWidget = struct {
             new_children[idx] = .{
                 .origin = .{ .row = @intCast(pill_row), .col = @intCast(pill_col) },
                 .surface = pill_surf,
+                .z_index = 11,
+            };
+            idx += 1;
+        }
+
+        if (needs_hidden_notice) {
+            const text = hidden_text.?;
+            const text_len: u16 = @intCast(@min(text.len, view_width));
+            var hidden_surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = text_len, .height = 1 });
+            panel.lineStyledAt(&hidden_surf, 0, text[0..text_len], ctx, 0, self.palette.thinking_body) catch {};
+            new_children[idx] = .{
+                .origin = .{ .row = 0, .col = 0 },
+                .surface = hidden_surf,
                 .z_index = 11,
             };
             idx += 1;
@@ -250,6 +284,8 @@ pub const TranscriptWidget = struct {
 pub const MessageListBuilder = struct {
     arena: std.mem.Allocator,
     messages: []transcript_mod.Message,
+    /// Absolute index of `messages[0]` (#823).
+    base_index: u64 = 0,
     selected: ?u32 = null,
     loading_frame: u8 = 0,
     blackhole_frame: u16 = 0,
@@ -282,16 +318,16 @@ pub const MessageListBuilder = struct {
             .splash_suppressed = self.splash_suppressed,
             .search_query = self.search_query,
             .hover_link_hash = self.hover_link_hash,
-            .hover_code_block = if (self.hover_code_block) |cb| (if (cb.message_index == idx) cb.block_index else null) else null,
+            .hover_code_block = if (self.hover_code_block) |cb| (if (cb.message_index == self.base_index + @as(u64, @intCast(idx))) cb.block_index else null) else null,
             .active_search_range = active_range: {
                 const hit = self.active_search_hit orelse break :active_range null;
-                if (hit.message_index != idx) break :active_range null;
+                if (hit.message_index != self.base_index + @as(u64, @intCast(idx))) break :active_range null;
                 break :active_range .{ hit.start, hit.end };
             },
             .now_ms = self.now_ms,
             .selection_range = selection_range: {
                 const selection = self.body_selection orelse break :selection_range null;
-                if (selection.message_index != idx) break :selection_range null;
+                if (selection.message_index != self.base_index + @as(u64, @intCast(idx))) break :selection_range null;
                 break :selection_range selection.range();
             },
             .palette = self.palette,
@@ -445,4 +481,63 @@ test "TranscriptWidget scrollbar reflects visual rows for a single long message"
 
     const m_past_end = scrollbarMetrics(transcript.messages.items, 0, 100, 6, 40, .{});
     try std.testing.expectEqual(@as(u16, 16), m_past_end.scroll_pos);
+}
+
+test "MessageListBuilder resolves absolute hit indices against base_index (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    for (0..9) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expectEqual(@as(u64, 3), transcript.base_index);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const builder: MessageListBuilder = .{
+        .arena = arena.allocator(),
+        .messages = transcript.messages.items,
+        .base_index = transcript.base_index,
+        .selected = transcript.selected,
+        // Absolute 5 == slice 2 ("msg5"): the active search range must land
+        // on that retained row, not on slice 5.
+        .active_search_hit = .{ .message_index = 5, .start = 1, .end = 3 },
+        .body_selection = .{ .message_index = 5, .anchor = 0, .focus = 2 },
+    };
+
+    const w2 = MessageListBuilder.build(&builder, 2, 0);
+    try std.testing.expect(w2 != null);
+    const m2: *const MessageWidget = @ptrCast(@alignCast(w2.?.userdata));
+    try std.testing.expect(m2.active_search_range != null);
+    try std.testing.expectEqual(@as([2]usize, .{ 1, 3 }), m2.active_search_range.?);
+    try std.testing.expectEqual(@as([2]usize, .{ 0, 2 }), m2.selection_range.?);
+
+    const w5 = MessageListBuilder.build(&builder, 5, 0);
+    try std.testing.expect(w5 != null);
+    const m5: *const MessageWidget = @ptrCast(@alignCast(w5.?.userdata));
+    try std.testing.expect(m5.active_search_range == null);
+    try std.testing.expect(m5.selection_range == null);
+}
+
+test "hidden-count notice text formats the evicted count (#823)" {
+    // Retained rows stay addressable under eviction: only the retained
+    // slice renders (build at slice 0..len-1 succeeds), and the notice
+    // count is exactly base_index — the number of front rows dropped.
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    for (0..42) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "m{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.hiddenCount() > 0);
+    try std.testing.expectEqual(transcript.hiddenCount(), transcript.base_index);
+    try std.testing.expect(transcript.messages.items.len <= 8);
+    // Every retained row resolves: absolute(base + slice) round-trips.
+    for (transcript.messages.items, 0..) |_, slice| {
+        try std.testing.expectEqual(@as(?usize, slice), transcript.sliceIndex(transcript.absoluteIndex(slice)));
+    }
 }

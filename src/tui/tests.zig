@@ -4144,7 +4144,7 @@ test "search matches are case-insensitive substrings over user, agent, and tool 
     // Tool-body matching: the grep output line is searched, not just the title.
     try search_lifecycle.rebuildMatches(&app, "output");
     try std.testing.expectEqual(@as(usize, 1), app.pickers.search.matches.items.len);
-    try std.testing.expectEqual(@as(u32, 2), app.pickers.search.matches.items[0].message_index);
+    try std.testing.expectEqual(@as(u64, 2), app.pickers.search.matches.items[0].message_index);
     try std.testing.expectEqualStrings("tool", app.pickers.search.matches.items[0].role);
     try std.testing.expectEqualStrings("output line", app.pickers.search.matches.items[0].snippet);
 }
@@ -4166,8 +4166,8 @@ test "search match list covers mixed roles in document order and an empty transc
     try search_lifecycle.rebuildMatches(&app, "tests");
     try std.testing.expectEqual(@as(usize, 3), app.pickers.search.matches.items.len);
     // Document order (oldest → newest).
-    try std.testing.expectEqual(@as(u32, 0), app.pickers.search.matches.items[0].message_index);
-    try std.testing.expectEqual(@as(u32, 2), app.pickers.search.matches.items[2].message_index);
+    try std.testing.expectEqual(@as(u64, 0), app.pickers.search.matches.items[0].message_index);
+    try std.testing.expectEqual(@as(u64, 2), app.pickers.search.matches.items[2].message_index);
 }
 
 test "search Enter-jump pins the selected message and disables auto-scroll" {
