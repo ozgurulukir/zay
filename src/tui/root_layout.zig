@@ -165,7 +165,7 @@ fn buildInputProps(app: *App, arena: std.mem.Allocator, combined_text: []const u
             .mode = app.mode,
             .at_search_active = app.at_search == .open,
             .session_action = app.nav.session_action,
-            .provider_stage = app.pickers.provider.stage,
+            .provider_stage = app.provider_state.picker.stage,
             .lanes_purpose = app.nav.lanes_purpose,
         }),
         .pending_quit = app.quit_gate.isPending(),

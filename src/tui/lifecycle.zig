@@ -119,9 +119,9 @@ fn deinitSharedServices(self: *App) void {
         r.deinit(self.gpa);
         self.provider_state.modelsdev_registry = null;
     }
-    if (self.provider_state.entries_slice) |slice| {
-        self.gpa.free(slice);
-        self.provider_state.entries_slice = null;
+    if (self.provider_state.picker.entries.len > 0) {
+        self.gpa.free(self.provider_state.picker.entries);
+        self.provider_state.picker.entries = &.{};
     }
 
     log.info("shutdown.mcp.begin", .{});
@@ -190,7 +190,7 @@ fn deinitOwnedState(self: *App) void {
     self.inputs.comment.deinit();
     self.inputs.paste_stash.deinit(self.gpa);
 
-    self.input_buffers.provider_key.deinit(self.gpa);
+    self.provider_state.key_input.deinit(self.gpa);
     self.input_buffers.settings_text.deinit(self.gpa);
     self.input_buffers.mcp_url.deinit(self.gpa);
     self.input_buffers.plugin_store_url.deinit(self.gpa);

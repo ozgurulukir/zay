@@ -1095,16 +1095,16 @@ test "provider picker setup form captures key codepoints and text without swallo
     var app = try App.init(std.testing.io, gpa, &agent);
     defer app.deinit();
 
-    app.pickers.provider.stage = .form;
+    app.provider_state.picker.stage = .form;
 
     try std.testing.expect(try ProviderPicker.handle(&app, .{ .codepoint = 's' }));
-    try std.testing.expectEqualStrings("s", app.input_buffers.provider_key.items);
+    try std.testing.expectEqualStrings("s", app.provider_state.key_input.items);
 
     try std.testing.expect(try ProviderPicker.handle(&app, .{ .codepoint = 'k' }));
-    try std.testing.expectEqualStrings("sk", app.input_buffers.provider_key.items);
+    try std.testing.expectEqualStrings("sk", app.provider_state.key_input.items);
 
     try std.testing.expect(try ProviderPicker.handle(&app, .{ .codepoint = vaxis.Key.backspace }));
-    try std.testing.expectEqualStrings("s", app.input_buffers.provider_key.items);
+    try std.testing.expectEqualStrings("s", app.provider_state.key_input.items);
 
     try std.testing.expect(!try ProviderPicker.handle(&app, .{ .codepoint = vaxis.Key.enter }));
 }
@@ -1116,27 +1116,27 @@ test "provider picker setup form marks the key dirty on any edit" {
     var app = try App.init(std.testing.io, gpa, &agent);
     defer app.deinit();
 
-    app.pickers.provider.stage = .form;
-    try std.testing.expect(!app.pickers.provider.key_dirty);
+    app.provider_state.picker.stage = .form;
+    try std.testing.expect(!app.provider_state.picker.key_dirty);
 
     // A codepoint edit marks it dirty.
     _ = try ProviderPicker.handle(&app, .{ .codepoint = 's' });
-    try std.testing.expect(app.pickers.provider.key_dirty);
+    try std.testing.expect(app.provider_state.picker.key_dirty);
 
     // Backspace keeps it dirty.
     _ = try ProviderPicker.handle(&app, .{ .codepoint = vaxis.Key.backspace });
-    try std.testing.expect(app.pickers.provider.key_dirty);
+    try std.testing.expect(app.provider_state.picker.key_dirty);
 
     // Enter does not mark it dirty (it submits, not edits).
-    app.pickers.provider.key_dirty = false;
+    app.provider_state.picker.key_dirty = false;
     _ = try ProviderPicker.handle(&app, .{ .codepoint = vaxis.Key.enter });
-    try std.testing.expect(!app.pickers.provider.key_dirty);
+    try std.testing.expect(!app.provider_state.picker.key_dirty);
 
     // A non-editing key (arrow) does not mark it dirty — a pre-filled key
     // must stay masked until an actual edit.
-    app.pickers.provider.key_dirty = false;
+    app.provider_state.picker.key_dirty = false;
     _ = try ProviderPicker.handle(&app, .{ .codepoint = vaxis.Key.down });
-    try std.testing.expect(!app.pickers.provider.key_dirty);
+    try std.testing.expect(!app.provider_state.picker.key_dirty);
 }
 
 test "provider picker setup form submit with empty key sets form_error" {
@@ -1147,14 +1147,14 @@ test "provider picker setup form submit with empty key sets form_error" {
     defer app.deinit();
 
     app.mode = .provider_picker;
-    app.pickers.provider.stage = .form;
-    app.pickers.provider.form_handle = .{ .builtin = .openrouter };
+    app.provider_state.picker.stage = .form;
+    app.provider_state.picker.form_handle = .{ .builtin = .openrouter };
 
     provider_model.submitProviderSetup(&app, .openrouter) catch {};
-    try std.testing.expect(app.pickers.provider.form_error != null);
+    try std.testing.expect(app.provider_state.picker.form_error != null);
 
     _ = try ProviderPicker.handle(&app, .{ .codepoint = 'a' });
-    try std.testing.expect(app.pickers.provider.form_error == null);
+    try std.testing.expect(app.provider_state.picker.form_error == null);
 }
 
 /// A `vaxis.Key` carrying a two-byte UTF-8 text payload ('ğ'), as terminals

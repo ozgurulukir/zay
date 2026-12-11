@@ -70,14 +70,14 @@ pub fn buildOverlayWidget(
 ) std.mem.Allocator.Error!overlay.OverlayWidget {
     const size = overlay.overlaySizeFor(
         app.mode,
-        app.pickers.provider.stage == .form,
+        app.provider_state.picker.stage == .form,
         max_w,
         max_h,
     );
     const total_w: u16 = @min(size.width, max_w);
     const total_h: u16 = @min(size.height, max_h);
 
-    const full_panel = (app.mode == .provider_picker and app.pickers.provider.stage == .form) or
+    const full_panel = (app.mode == .provider_picker and app.provider_state.picker.stage == .form) or
         app.mode == .settings or app.mode == .help or app.mode == .mcp or
         app.mode == .plugins or app.mode == .lanes or app.mode == .link_picker;
 
@@ -344,12 +344,12 @@ fn buildSessionContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Er
 fn buildProviderContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.Error!provider_picker.Content {
     const filter = try app.peekPaletteInputArena(arena);
     return .{
-        .state = app.pickers.provider,
-        .scroll_top = app.pickers.provider.scroll.scroll_top,
+        .state = app.provider_state.picker,
+        .scroll_top = app.provider_state.picker.scroll.scroll_top,
         .hover_row = hoverRowIndex(app),
         .codex_signed_in = app.isCodexSignedIn(),
         .statuses = &app.provider_state.conn_status,
-        .key_input = app.input_buffers.provider_key.items,
+        .key_input = app.provider_state.key_input.items,
         .api_keys = &app.provider_state.api_keys,
         .filter = filter,
         .highlight_enabled = app.cached_config.tui.fuzzy_highlight,

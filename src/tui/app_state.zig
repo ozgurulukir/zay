@@ -159,13 +159,13 @@ pub const InputState = struct {
     paste_stash: paste_stash_mod.PasteStash = .{},
 };
 
-/// The four picker widgets: file tree (overlay), model catalogue,
-/// provider list with API-key form, and the settings panel.
+/// The picker widgets other than the provider setup picker (which
+/// lives on `ProviderState` so all provider-setup state has one owner):
+/// file tree (overlay), model catalogue, and the settings panel.
 /// Owns the per-picker state structs.
 pub const PickerStates = struct {
     tree: tree_selector.TreeState,
     models: model_catalogue.ModelCatalogue = .{},
-    provider: provider_picker.State = .{},
     settings: settings_widget.State = .{},
     help: help_picker.State = .{},
     mcp: mcp_status.State = .{},
@@ -326,8 +326,13 @@ pub const ProviderState = struct {
     /// installs the disk cache synchronously; this job keeps it fresh without
     /// a blocking network fetch on the UI thread.
     registry_refresh: RegistryRefreshState = .idle,
-    /// Backing slice for provider picker's merged provider list. Owned; freed in `deinit`.
-    entries_slice: ?[]const provider_picker.ProviderHandle = null,
+    /// The provider setup picker (list + API-key form). Single owner of
+    /// all provider-setup state; `picker.entries` holds the merged
+    /// provider list (owned slice, freed in `deinit`).
+    picker: provider_picker.State = .{},
+    /// Inline edit buffer for the provider setup form's API-key field.
+    /// Owned; freed in `deinit`.
+    key_input: std.ArrayList(u8) = .empty,
     /// Per-model reasoning options from config, cached for the model picker.
     /// Rebuilt when the picker opens or the active model changes. Empty
     /// means "fall back to the global hardcoded list".
@@ -354,9 +359,6 @@ pub const ProviderState = struct {
 /// Inline edit buffers for text fields across overlays. Grouped to keep
 /// the `App` struct lean.
 pub const InputBuffers = struct {
-    /// Inline edit buffer for the provider setup form's API-key field. Owned;
-    /// freed in `deinit`.
-    provider_key: std.ArrayList(u8) = .empty,
     /// Inline edit buffer for the settings panel text fields (system_prompt,
     /// bash_classifier_url). Shared across all edit targets because only one
     /// can be active at a time. Owned; freed in `deinit`.
