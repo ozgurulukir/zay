@@ -522,7 +522,22 @@ test "MessageListBuilder resolves absolute hit indices against base_index (#823)
 }
 
 test "hidden-count notice text formats the evicted count (#823)" {
-    var buf: [48]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, " \u{2195} {d} earlier messages hidden ", .{@as(u64, 42)}) catch "";
-    try std.testing.expect(std.mem.indexOf(u8, text, "42 earlier messages hidden") != null);
+    // Retained rows stay addressable under eviction: only the retained
+    // slice renders (build at slice 0..len-1 succeeds), and the notice
+    // count is exactly base_index — the number of front rows dropped.
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    for (0..42) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "m{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.hiddenCount() > 0);
+    try std.testing.expectEqual(transcript.hiddenCount(), transcript.base_index);
+    try std.testing.expect(transcript.messages.items.len <= 8);
+    // Every retained row resolves: absolute(base + slice) round-trips.
+    for (transcript.messages.items, 0..) |_, slice| {
+        try std.testing.expectEqual(@as(?usize, slice), transcript.sliceIndex(transcript.absoluteIndex(slice)));
+    }
 }

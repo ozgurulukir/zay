@@ -623,10 +623,20 @@ pub const Transcript = struct {
         }
         const absolute_inserted = self.absoluteIndex(index);
         if (self.body_selection) |*sel| {
+            // NOTE (#823): insert shifts every later row's absolute index by
+            // +1, so absolute addresses held elsewhere (search matches,
+            // TurnView positions) that pointed past the insertion point are
+            // off by one afterwards. `insert` has no production callers
+            // today; if one appears, holders must be remapped or insert
+            // must be restricted to the tail.
             if (sel.message_index >= absolute_inserted) sel.message_index += 1;
         }
         self.evictIfNeeded(gpa);
-        return @intCast(self.sliceIndex(absolute_inserted).?);
+        // Eviction may have dropped the just-inserted front row itself
+        // (insert at slice 0 of a full transcript): fall back to the new
+        // first retained row instead of panicking on the dead address.
+        if (self.sliceIndex(absolute_inserted)) |slice| return @intCast(slice);
+        return 0;
     }
 
     /// Drop the oldest messages when the retained slice exceeds
@@ -770,6 +780,14 @@ pub const Transcript = struct {
 
     pub fn remove(self: *Transcript, gpa: std.mem.Allocator, index: u32) void {
         assert(index < self.messages.items.len);
+        // INVARIANT (#823): `remove` preserves the absolute addressing of
+        // every surviving row — it memmoves within the slice WITHOUT
+        // advancing `base_index`, so absolute index N still resolves to the
+        // same message it named before the removal EXCEPT for rows after
+        // the gap, whose absolute indices shift down by one. Long-lived
+        // absolute holders (search matches, TurnView) pointing past the
+        // removed row must be remapped by the caller; the only production
+        // caller is `dropIntroLogo` (slice 0, before any holder exists).
         self.messages.items[index].deinit(gpa);
         _ = self.messages.orderedRemove(index);
 
@@ -1662,4 +1680,25 @@ test "absolute patch APIs hit the right message after eviction and no-op when ev
     try transcript.finishTool(gpa, tool2_abs, "done", null, false, .plain, 0, 0);
     const slice2 = transcript.sliceIndex(tool2_abs).?;
     try std.testing.expectEqualStrings("done", transcript.messages.items[slice2].tool.body);
+}
+
+test "insert at the front never panics when eviction drops the inserted row (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "msg{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    // Inserting at slice 0 makes len 9 > cap: the batch trim drops the
+    // front rows including the just-inserted one. This must not panic on
+    // resolving the inserted row's post-eviction slice index.
+    const idx = try transcript.insert(gpa, 0, .agent, "agent", "inserted");
+    // The trim dropped 3 front rows (inserted + msg0 + msg1): base advanced
+    // by 3, the inserted row is gone, and the fallback names slice 0.
+    try std.testing.expectEqual(@as(u64, 3), transcript.base_index);
+    try std.testing.expect(transcript.sliceIndex(@as(u64, 0)) == null);
+    try std.testing.expectEqual(@as(u32, 0), idx);
+    try std.testing.expectEqualStrings("msg2", transcript.messages.items[idx].mirror().body);
 }

@@ -302,15 +302,28 @@ pub const TurnView = struct {
         delta: []const u8,
     ) !void {
         assert(delta.len > 0);
-        const selected = transcript.selected;
+        // Capture the selection ABSOLUTELY: the append below may evict front
+        // rows, which re-bases `selected` to slice space; restoring the
+        // pre-append slice index afterwards would point at the wrong row.
+        const selected_abs: ?u64 = if (transcript.selected) |sel| transcript.absoluteIndex(sel) else null;
         if (self.agent_index) |index| {
-            try transcript.appendAgentDelta(gpa, index, delta);
+            if (transcript.sliceIndex(index) != null) {
+                try transcript.appendAgentDelta(gpa, index, delta);
+            } else {
+                // The streaming row was evicted mid-turn (>cap rows in one
+                // turn). Recreate it so the rest of the turn's text is not
+                // silently dropped into a dead index (#823).
+                const slice_idx = try transcript.append(gpa, .agent, "agent", delta);
+                self.agent_index = transcript.absoluteIndex(slice_idx);
+            }
         } else {
             const slice_idx = try transcript.append(gpa, .agent, "agent", delta);
             self.agent_index = transcript.absoluteIndex(slice_idx);
         }
         if (self.tool_seen_in_response) {
-            if (selected) |index| transcript.select(index);
+            if (selected_abs) |abs| {
+                if (transcript.sliceIndex(abs)) |slice| transcript.select(@intCast(slice));
+            }
         } else {
             selectGeneratedMessage(transcript, self.agent_index.?);
         }
@@ -333,7 +346,15 @@ pub const TurnView = struct {
         if (delta.len == 0) return false;
         var visible_change = false;
         if (self.thinking_index) |index| {
-            try transcript.appendThinkingDelta(gpa, index, delta);
+            if (transcript.sliceIndex(index) != null) {
+                try transcript.appendThinkingDelta(gpa, index, delta);
+            } else {
+                // Thinking row evicted mid-turn: recreate it (see
+                // applyContentDelta) so later reasoning is not lost (#823).
+                const slice_idx = try transcript.append(gpa, .thinking, "Thinking...", delta);
+                self.thinking_index = transcript.absoluteIndex(slice_idx);
+                visible_change = true;
+            }
         } else {
             const slice_idx = try transcript.append(gpa, .thinking, "Thinking...", delta);
             self.thinking_index = transcript.absoluteIndex(slice_idx);
@@ -397,9 +418,18 @@ pub const TurnView = struct {
 
         var visible_change = false;
         if (self.toolTranscriptIndex(tool.index)) |index_abs| {
-            const slice = transcript.sliceIndex(index_abs) orelse return false;
-            visible_change = !toolDisplayMatches(transcript.messages.items[slice], display);
-            try transcript.updateToolExpanded(gpa, index_abs, display.label, display.expanded_label);
+            if (transcript.sliceIndex(index_abs)) |slice| {
+                visible_change = !toolDisplayMatches(transcript.messages.items[slice], display);
+                try transcript.updateToolExpanded(gpa, index_abs, display.label, display.expanded_label);
+            } else {
+                // Preview row evicted: recreate it so the finish patch has
+                // a live row again (#823).
+                const slice_idx = try transcript.startTool(gpa, display.label);
+                const recreated_abs = transcript.absoluteIndex(slice_idx);
+                try transcript.updateToolExpanded(gpa, recreated_abs, display.label, display.expanded_label);
+                try self.putToolTranscriptIndex(gpa, tool.index, recreated_abs);
+                visible_change = true;
+            }
         } else {
             const slice_idx = try transcript.startTool(gpa, display.label);
             const index_abs = transcript.absoluteIndex(slice_idx);
@@ -457,10 +487,16 @@ pub const TurnView = struct {
         const was_awaiting = self.awaitingOutput();
         var visible_change = false;
         if (self.toolTranscriptIndex(tool_index)) |index_abs| {
-            const slice = transcript.sliceIndex(index_abs) orelse return false;
-            const m = transcript.messages.items[slice].mirror();
-            visible_change = m.kind != .skill or !std.mem.eql(u8, m.title, title);
-            if (visible_change) try setSkillMessage(gpa, transcript, index_abs, title);
+            if (transcript.sliceIndex(index_abs)) |slice| {
+                const m = transcript.messages.items[slice].mirror();
+                visible_change = m.kind != .skill or !std.mem.eql(u8, m.title, title);
+                if (visible_change) try setSkillMessage(gpa, transcript, index_abs, title);
+            } else {
+                // Preview row evicted: recreate it (#823).
+                const slice_idx = try transcript.append(gpa, .skill, title, "");
+                try self.putToolTranscriptIndex(gpa, tool_index, transcript.absoluteIndex(slice_idx));
+                visible_change = true;
+            }
         } else {
             const slice_idx = try transcript.append(gpa, .skill, title, "");
             try self.putToolTranscriptIndex(gpa, tool_index, transcript.absoluteIndex(slice_idx));
@@ -901,4 +937,132 @@ test "streaming deltas keep targeting the right row after front eviction (#823)"
     _ = try turn_view.apply(gpa, &transcript, .{ .thinking_delta = "more" });
     const tslice = transcript.sliceIndex(turn_view.thinking_index.?).?;
     try std.testing.expectEqualStrings("hmm more", transcript.messages.items[tslice].mirror().body);
+}
+
+test "streaming row evicted mid-turn is recreated for later deltas (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    var turn_view: TurnView = .{};
+    defer turn_view.deinit(gpa);
+
+    // Stream one agent row, then push it out with unrelated appends
+    // (a long turn with interleaved tool/notice rows).
+    _ = try turn_view.apply(gpa, &transcript, .{ .response_delta = "early " });
+    const evicted_abs = turn_view.agent_index.?;
+    for (0..9) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "filler{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.sliceIndex(evicted_abs) == null);
+
+    // The next delta must land on a FRESH row, not vanish into the void:
+    // agent_index is repointed and the tail text is present verbatim.
+    _ = try turn_view.apply(gpa, &transcript, .{ .response_delta = "late" });
+    try std.testing.expect(turn_view.agent_index.? != evicted_abs);
+    const slice = transcript.sliceIndex(turn_view.agent_index.?).?;
+    try std.testing.expectEqualStrings("late", transcript.messages.items[slice].mirror().body);
+
+    // Same for thinking deltas.
+    _ = try turn_view.apply(gpa, &transcript, .{ .thinking_delta = "hmm " });
+    const evicted_think = turn_view.thinking_index.?;
+    for (0..9) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "more{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.sliceIndex(evicted_think) == null);
+    _ = try turn_view.apply(gpa, &transcript, .{ .thinking_delta = "again" });
+    try std.testing.expect(turn_view.thinking_index.? != evicted_think);
+    const tslice = transcript.sliceIndex(turn_view.thinking_index.?).?;
+    try std.testing.expectEqualStrings("again", transcript.messages.items[tslice].mirror().body);
+}
+
+test "tool preview recreates its row after eviction (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    var turn_view: TurnView = .{};
+    defer turn_view.deinit(gpa);
+
+    const preview: ai.ToolDelta = .{
+        .index = 3,
+        .name = tools_mod.shellToolName,
+        .arguments = "{\"command\":\"ls\",\"description\":\"List files\"}",
+    };
+    _ = try turn_view.apply(gpa, &transcript, .{ .tool_delta = preview });
+    const evicted_abs = turn_view.toolTranscriptIndex(3).?;
+    for (0..9) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "filler{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.sliceIndex(evicted_abs) == null);
+
+    // A repeat preview for the same tool must recreate the row (the old
+    // code returned false forever, so ToolCallFinished later found nothing).
+    _ = try turn_view.apply(gpa, &transcript, .{ .tool_delta = preview });
+    const recreated_abs = turn_view.toolTranscriptIndex(3).?;
+    try std.testing.expect(recreated_abs != evicted_abs);
+    const slice = transcript.sliceIndex(recreated_abs).?;
+    try std.testing.expect(transcript.messages.items[slice].kind() == .tool);
+}
+
+test "skill preview recreates its row after eviction (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    var turn_view: TurnView = .{};
+    defer turn_view.deinit(gpa);
+
+    const preview: ai.ToolDelta = .{
+        .index = 5,
+        .name = "skill",
+        .arguments = "{\"name\":\"demo\"}",
+    };
+    _ = try turn_view.apply(gpa, &transcript, .{ .tool_delta = preview });
+    const evicted_abs = turn_view.toolTranscriptIndex(5).?;
+    for (0..9) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "filler{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    try std.testing.expect(transcript.sliceIndex(evicted_abs) == null);
+
+    _ = try turn_view.apply(gpa, &transcript, .{ .tool_delta = preview });
+    const recreated_abs = turn_view.toolTranscriptIndex(5).?;
+    try std.testing.expect(recreated_abs != evicted_abs);
+    const slice = transcript.sliceIndex(recreated_abs).?;
+    try std.testing.expect(transcript.messages.items[slice].kind() == .skill);
+}
+
+test "content delta across eviction does not restore a stale slice selection (#823)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{ .max_messages = 8 };
+    defer transcript.deinit(gpa);
+    var turn_view: TurnView = .{};
+    defer turn_view.deinit(gpa);
+
+    for (0..8) |i| {
+        var buf: [16]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        _ = try transcript.append(gpa, .agent, "agent", body);
+    }
+    // Simulate a tool having been seen this response, so applyContentDelta
+    // takes the restore-selected branch; select the OLDEST retained row.
+    turn_view.tool_seen_in_response = true;
+    turn_view.agent_index = transcript.absoluteIndex(0);
+    transcript.select(0);
+    const selected_before_abs = transcript.absoluteIndex(transcript.selected.?);
+    try std.testing.expectEqual(@as(u64, 0), selected_before_abs);
+
+    // This append evicts the front (including the selected row) and the
+    // eviction re-bases selection to the first retained selectable row.
+    _ = try turn_view.apply(gpa, &transcript, .{ .response_delta = "burst" });
+    // The restore must NOT resurrect the stale slice index: selection must
+    // still point at a retained row at or after the eviction frontier.
+    const sel = transcript.selected.?;
+    try std.testing.expect(transcript.absoluteIndex(sel) >= transcript.base_index);
+    try std.testing.expect(sel < transcript.messages.items.len);
 }
