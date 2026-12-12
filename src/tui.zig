@@ -463,6 +463,9 @@ pub const App = struct {
         // its address stays put as agents (primary + lanes) borrow it.
         const manager = try gpa.create(background_mod.BackgroundManager);
         manager.* = .init(io, gpa);
+        // Completion notices enter history as `.user` messages, bypassing
+        // the executor cap — bound them by the same configured budget (#835).
+        manager.completion_cap_bytes = config.context.compaction.tool_output_cap_bytes;
         app.background = manager;
         // The primary agent's shared subsystems (this background manager
         // among them) are armed by one attach in `run` after `app` settles
