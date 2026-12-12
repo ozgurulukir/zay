@@ -185,6 +185,7 @@ pub fn turnCancelActive(app: *App) bool {
 pub fn beginSubmit(app: *App) !bool {
     app.closeAtSearch();
     app.clearBlockNav();
+    app.pickers.search.clearRetained(app.gpa);
     // An in-flight turn — including `.interrupting` and the post-idle window
     // where the async teardown is still unwinding the worker — refuses a new
     // worker: two concurrent workers would race the shared agent message

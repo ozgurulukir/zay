@@ -52,6 +52,15 @@ pub const State = struct {
     /// Owned.
     query: ?[]u8 = null,
 
+    /// Drop the retained post-accept highlight (query + hits) when a new
+    /// turn starts, so stale highlights do not paint the whole transcript
+    /// indefinitely. Implemented as a full `reset(_, false)`: it also
+    /// clears the match list, which is already spent by then (the accept
+    /// jump consumed it; n/N cycling never re-reads `matches`).
+    pub fn clearRetained(self: *State, gpa: std.mem.Allocator) void {
+        self.reset(gpa, false);
+    }
+
     /// Clear the match list. `keep_query` preserves the highlight query and
     /// hit-cycling state across the accept jump; a fresh open or close clears it.
     pub fn reset(self: *State, gpa: std.mem.Allocator, keep_query: bool) void {

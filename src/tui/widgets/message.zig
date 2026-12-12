@@ -873,3 +873,87 @@ test "copy chip draws on the hovered code header rule (issue #737)" {
     const rule_cell = surface2.readCell(col_limit - 1, 1);
     try std.testing.expectEqualStrings("─", rule_cell.char.grapheme);
 }
+
+test "unselected search-match cells stay dimmed (dim survives overlay)" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+    const index = try transcript.append(gpa, .agent, "agent", "foo and foo again");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var message_widget: MessageWidget = .{
+        .message = &transcript.messages.items[index],
+        .selected = false,
+        .loading_frame = 0,
+        .blackhole_frame = 0,
+        .search_query = "foo",
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 5 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surface = try message_widget.widget().draw(ctx);
+    const m0 = surface.readCell(ConversationLayout.left + 0, ConversationLayout.top);
+    const m1 = surface.readCell(ConversationLayout.left + 8, ConversationLayout.top);
+    const plain = surface.readCell(ConversationLayout.left + 4, ConversationLayout.top);
+    try std.testing.expect(m0.style.bold);
+    try std.testing.expect(m0.style.dim);
+    try std.testing.expect(m1.style.bold);
+    try std.testing.expect(m1.style.dim);
+    try std.testing.expect(plain.style.dim);
+    try std.testing.expect(!plain.style.bold);
+}
+
+test "unselected body-selection cells stay dimmed" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+    const index = try transcript.append(gpa, .user, "user", "select this text please");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var message_widget: MessageWidget = .{
+        .message = &transcript.messages.items[index],
+        .selected = false,
+        .loading_frame = 0,
+        .blackhole_frame = 0,
+        .selection_range = .{ 0, 6 },
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 5 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surface = try message_widget.widget().draw(ctx);
+    const sel = surface.readCell(ConversationLayout.left + 2, ConversationLayout.top);
+    try std.testing.expect(sel.style.bold);
+    try std.testing.expect(sel.style.dim);
+}
+
+test "selected search-match cells are bold without dim" {
+    const gpa = std.testing.allocator;
+    var transcript: transcript_mod.Transcript = .{};
+    defer transcript.deinit(gpa);
+    const index = try transcript.append(gpa, .agent, "agent", "foo selected");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var message_widget: MessageWidget = .{
+        .message = &transcript.messages.items[index],
+        .selected = true,
+        .loading_frame = 0,
+        .blackhole_frame = 0,
+        .search_query = "foo",
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 5 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surface = try message_widget.widget().draw(ctx);
+    const m = surface.readCell(ConversationLayout.left + 0, ConversationLayout.top);
+    try std.testing.expect(m.style.bold);
+    try std.testing.expect(!m.style.dim);
+}

@@ -4942,3 +4942,21 @@ test "help documents every slash command in tui.commands" {
         try std.testing.expect(@import("widgets/help_picker.zig").indexOfKey(slash_cmd, .global) != null);
     }
 }
+
+test "beginSubmit clears retained search highlight (query and hits)" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", "a needle here");
+    _ = try app.thread.transcript.append(gpa, .user, "you", "another needle");
+    try search_lifecycle.rebuildMatches(&app, "needle");
+    try app.acceptSearchSelection();
+    try std.testing.expect(app.pickers.search.query != null);
+    try std.testing.expect(app.pickers.search.hits.items.len > 0);
+    try app.inputs.input.insertSliceAtCursor("next prompt");
+    _ = try app.beginSubmit();
+    try std.testing.expect(app.pickers.search.query == null);
+    try std.testing.expectEqual(@as(usize, 0), app.pickers.search.hits.items.len);
+}

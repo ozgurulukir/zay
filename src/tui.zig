@@ -77,7 +77,6 @@ pub const modelsdev = @import("models/registry.zig");
 
 const ConversationLayout = tui_message.ConversationLayout;
 const MessageWidget = tui_message.MessageWidget;
-const mergedSelectedStyle = tui_style.mergedSelectedStyle;
 const messageRowsCached = tui_metrics.messageRowsCached;
 
 const loading_frame_ms = tui_message.loading_frame_ms;

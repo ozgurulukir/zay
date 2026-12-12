@@ -704,12 +704,6 @@ pub fn onSelectionBg(style: vaxis.Style, selected: bool, palette: *const Palette
     return merged;
 }
 
-pub fn mergedSelectedStyle(style: vaxis.Style, selected: bool) vaxis.Style {
-    var merged = style;
-    if (!selected) merged.dim = true;
-    return merged;
-}
-
 test "resolveTheme falls back to default for null, empty, unknown" {
     try std.testing.expectEqual(default_theme, resolveTheme(null));
     try std.testing.expectEqual(default_theme, resolveTheme(""));

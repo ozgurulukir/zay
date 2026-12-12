@@ -15,7 +15,44 @@ const tui_metrics = @import("../metrics.zig");
 
 const ConversationLayout = message_mod.ConversationLayout;
 
-const mergedSelectedStyle = tui_style.mergedSelectedStyle;
+/// The single seam for transcript cell styling: every message cell's final
+/// style is built here from (base style, optional overlay span, selected).
+/// Dim is applied LAST and always wins over span styling, so an unselected
+/// message stays muted even where search/selection overlays paint it —
+/// the overlay must never erase the "not current" cue. With a span present
+/// each attribute is only ever added, never cleared: bold/italic/reverse
+/// are OR-ed in, underline is taken only when the span sets one (a span
+/// without underline keeps the base underline, e.g. markdown headings and
+/// links), and non-default span fg/bg replace the base. The span's own dim
+/// is ignored (dim comes from `selected` alone). Callers shape
+/// palette-dependent overlay styles (onSelectionBg) before passing them
+/// in, keeping this seam palette-free.
+pub fn cellStyle(base: vaxis.Style, span: ?vaxis.Style, selected: bool) vaxis.Style {
+    var merged = base;
+    if (span) |span_style| {
+        merged.bold = base.bold or span_style.bold;
+        merged.reverse = base.reverse or span_style.reverse;
+        merged.italic = base.italic or span_style.italic;
+        if (span_style.ul_style != .off) merged.ul_style = span_style.ul_style;
+        if (span_style.fg != .default) merged.fg = span_style.fg;
+        if (span_style.bg != .default) merged.bg = span_style.bg;
+    }
+    // Dim is derived from selection alone and only ever added: a style that
+    // is already dimmed (truncation footer, turn anchor) stays dimmed even
+    // on the selected message, and no span may clear the unselected dim.
+    if (!selected) merged.dim = true;
+    return merged;
+}
+
+/// Overlay span covering byte offset `offset` in `hls`, if any. The first
+/// matching span wins (overlaySpans appends active-hit before passive
+/// hits before selection, so priority is encoded by slice order).
+pub fn spanAtOffset(hls: []const StyleSpan, offset: usize) ?vaxis.Style {
+    for (hls) |range| {
+        if (offset >= range.start and offset < range.end) return range.style;
+    }
+    return null;
+}
 
 /// A byte-span into some text plus the vaxis style to draw those bytes with.
 /// Draw helpers map `parts_mod.JsonSpan` tokens to these before rendering.
@@ -132,22 +169,22 @@ pub fn writeTextWithLink(
         const width: u16 = @intCast(ctx.stringWidth(bytes));
         if (width == 0) continue;
         if (col +| width > col_limit) return;
-        var cell: vaxis.Cell = .{
-            .char = .{ .grapheme = bytes, .width = @intCast(width) },
-            .style = mergedSelectedStyle(style, selected),
-        };
         // Search-hit / selection overlay (issues #484/#487/#519): `hls` are
         // byte ranges relative to `text`; graphemes inside any range draw
-        // with the match style.
-        if (hls.len > 0) {
+        // with the match style through the shared cellStyle seam so the
+        // selected-derived dim always survives the overlay.
+        const overlay_span: ?vaxis.Style = if (hls.len > 0) blk: {
             const offset = @intFromPtr(bytes.ptr) - @intFromPtr(text.ptr);
-            for (hls) |range| {
-                if (offset >= range.start and offset < range.end) {
-                    cell.style = tui_style.onSelectionBg(.{ .bold = true, .fg = cell.style.fg, .reverse = range.style.reverse }, selected, p);
-                    break;
-                }
-            }
-        }
+            const range_style = spanAtOffset(hls, offset) orelse break :blk null;
+            // Preserve the historical plain-path overlay semantics (bold,
+            // base fg kept, palette selection bg/reverse) as the span fed
+            // to the seam; the seam then re-applies the selected dim.
+            break :blk tui_style.onSelectionBg(.{ .bold = true, .fg = style.fg, .reverse = range_style.reverse }, selected, p);
+        } else null;
+        var cell: vaxis.Cell = .{
+            .char = .{ .grapheme = bytes, .width = @intCast(width) },
+            .style = cellStyle(style, overlay_span, selected),
+        };
         if (link_url.len > 0) {
             // A stable per-URI OSC 8 `id` lets terminals treat fragments of
             // one link wrapped across rows (or split by style spans) as a
@@ -302,7 +339,7 @@ pub fn drawStyledSegment(
         const style = styleAt(text_abs + byte_pos, text_abs + byte_pos + bytes.len, spans, default_style);
         writeCellOnCard(surface, col, row.*, .{
             .char = .{ .grapheme = bytes, .width = @intCast(width) },
-            .style = mergedSelectedStyle(style, selected),
+            .style = cellStyle(style, null, selected),
         });
         col += width;
         byte_pos += bytes.len;
@@ -440,4 +477,46 @@ test "isControlGrapheme flags tab, CR, ESC and DEL but not text" {
     try std.testing.expect(!isControlGrapheme("a"));
     try std.testing.expect(!isControlGrapheme(" "));
     try std.testing.expect(!isControlGrapheme("é"));
+}
+
+test "cellStyle keeps unselected dim under an overlay span" {
+    const base: vaxis.Style = .{ .fg = .{ .rgb = .{ 200, 200, 200 } } };
+    const span: vaxis.Style = .{ .bold = true, .fg = .{ .rgb = .{ 200, 200, 200 } }, .bg = .{ .rgb = .{ 38, 38, 38 } } };
+    const un = cellStyle(base, span, false);
+    try std.testing.expect(un.dim);
+    try std.testing.expect(un.bold);
+    try std.testing.expectEqual(@as([3]u8, .{ 38, 38, 38 }), un.bg.rgb);
+    const sel = cellStyle(base, span, true);
+    try std.testing.expect(!sel.dim);
+    try std.testing.expect(sel.bold);
+}
+
+test "cellStyle span only adds attributes, never clears base styling" {
+    // A search-match span reshaped through onSelectionBg carries bold +
+    // selection bg but no italic/underline; italic/underline already on the
+    // base (emphasis, headings, links) must survive under a match.
+    const base: vaxis.Style = .{ .italic = true, .ul_style = .single, .fg = .{ .rgb = .{ 200, 200, 200 } } };
+    const span: vaxis.Style = .{ .bold = true, .bg = .{ .rgb = .{ 38, 38, 38 } } };
+    const merged = cellStyle(base, span, true);
+    try std.testing.expect(merged.bold);
+    try std.testing.expect(merged.italic);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, merged.ul_style);
+    // A span that sets its own underline adopts it.
+    const underlined: vaxis.Style = .{ .ul_style = .double };
+    try std.testing.expectEqual(vaxis.Style.Underline.double, cellStyle(base, underlined, true).ul_style);
+}
+
+test "cellStyle never clears an already-dimmed style" {
+    const base: vaxis.Style = .{ .dim = true, .fg = .{ .rgb = .{ 200, 200, 200 } } };
+    try std.testing.expect(cellStyle(base, null, true).dim);
+    try std.testing.expect(cellStyle(base, null, false).dim);
+}
+
+test "spanAtOffset returns the first covering span" {
+    const a: vaxis.Style = .{ .bold = true };
+    const b: vaxis.Style = .{ .italic = true };
+    const hls = [_]StyleSpan{ .{ .start = 2, .end = 6, .style = a }, .{ .start = 4, .end = 9, .style = b } };
+    try std.testing.expect((spanAtOffset(&hls, 5)).?.bold);
+    try std.testing.expect((spanAtOffset(&hls, 8)).?.italic);
+    try std.testing.expect(spanAtOffset(&hls, 1) == null);
 }
