@@ -417,6 +417,41 @@ test "pwsh observation strips ANSI codes" {
     try std.testing.expect(std.mem.indexOf(u8, observation, "boom") != null);
 }
 
+test "pwsh observation collapses repeated lines with a marker (#838)" {
+    // Foreground parity with the background collapse (#835): a reprint run
+    // reaches the model as the first line plus a `[... repeated Nx ...]`
+    // marker. Windows-capable mirror of the bash collapse test (the shared
+    // `finishOutput` shaping is the SSOT for both shells).
+    if (!os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(cwd);
+
+    var output = try runToolForTest(gpa, std.testing.io, cwd, "{\"command\":\"1..4 | ForEach-Object { 'tick' }; 'done'\",\"description\":\"repeats\"}");
+    defer output.deinit(gpa);
+    const observation = try testObservationText(gpa, output);
+    defer gpa.free(observation);
+
+    // pwsh emits CRLF line endings and the collapse keeps the first line's
+    // original terminator, so compare on a CR-stripped copy; the marker itself
+    // is always LF-terminated.
+    const lf_observation = blk: {
+        const copy = try gpa.alloc(u8, observation.len - std.mem.count(u8, observation, "\r"));
+        var write_at: usize = 0;
+        for (observation) |c| {
+            if (c != '\r') {
+                copy[write_at] = c;
+                write_at += 1;
+            }
+        }
+        break :blk copy;
+    };
+    defer gpa.free(lf_observation);
+
+    try std.testing.expect(std.mem.indexOf(u8, lf_observation, "tick\n[... repeated 3x ...]\ndone") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lf_observation, "tick\ntick\ntick") == null);
+}
+
 test "pwsh tool accepts null for optional fields under strict schema" {
     if (!os.is_windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;

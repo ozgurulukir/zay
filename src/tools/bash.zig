@@ -489,6 +489,49 @@ test "bash observation strips ANSI codes" {
     try std.testing.expect(std.mem.indexOf(u8, observation, "boom") != null);
 }
 
+test "bash observation collapses repeated lines with a marker (#838)" {
+    // Foreground parity with the background collapse (#835): a watch-style
+    // reprint run must reach the model as the first line plus a
+    // `[... repeated Nx ...]` marker instead of the full byte cost. Mirror of
+    // the pwsh collapse test; skipped on Windows like every bash spawn test (#27).
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(cwd);
+
+    var output = try runToolForTest(gpa, std.testing.io, cwd, "{\"command\":\"printf 'tick\\\\ntick\\\\ntick\\\\ntick\\\\ndone\\\\n'\",\"description\":\"repeats\"}");
+    defer output.deinit(gpa);
+    const observation = try testObservationText(gpa, output);
+    defer gpa.free(observation);
+
+    try std.testing.expectEqual(@as(u8, 0), output.code);
+    try std.testing.expect(std.mem.indexOf(u8, observation, "tick\n[... repeated 3x ...]\ndone") != null);
+    // The raw run must not survive verbatim into the model-facing text.
+    try std.testing.expect(std.mem.indexOf(u8, observation, "tick\ntick\ntick") == null);
+}
+
+test "bash collapse precedes the tail budget so a collapsed flood survives truncation (#838)" {
+    // 2500 identical lines trip the sink's spill (lines_max 2000) and the
+    // observation-level truncation test (raw totals), but the whole run fits
+    // the rolling tail, so collapse sees all 2500 lines and reduces them to
+    // two. Pins the insertion point: collapse runs BEFORE `truncateTailBuffer`,
+    // the marker carries the full run, and the footer's shown-count reflects
+    // the collapsed text while the totals stay raw capture counters.
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(cwd);
+
+    var output = try runToolForTest(gpa, std.testing.io, cwd, "{\"command\":\"yes tick | head -n 2500\",\"description\":\"flood\"}");
+    defer output.deinit(gpa);
+    const observation = try testObservationText(gpa, output);
+    defer gpa.free(observation);
+
+    try std.testing.expectEqual(@as(u8, 0), output.code);
+    try std.testing.expect(std.mem.indexOf(u8, observation, "[... repeated 2499x ...]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, observation, "Showing last 2 of 2500 lines") != null);
+}
+
 test "bash tool reports exit code in observation" {
     if (os.is_windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;

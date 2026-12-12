@@ -553,6 +553,19 @@ pub fn Impl(comptime B: type) type {
             var extraction = extractDisplayBlocks(gpa, stripped) catch return error.OutOfMemory;
             defer extraction.deinit(gpa);
 
+            // Foreground parity with the background completion shaping (#835):
+            // watch-style commands re-render one logical observation many
+            // times, and consecutive duplicates would spend the tail budget
+            // and the downstream tool-output cap on reprints. Runs below
+            // `collapse_min_run` stay verbatim, so short or non-repetitive
+            // output keeps its exact bytes. Display blocks are exempt - a
+            // diff body is structured text, not a log. Collapsing before
+            // `truncateTailBuffer` keeps the shown-lines accounting
+            // consistent with the text the observation actually carries.
+            const collapsed = common.collapseRepeatedLines(gpa, extraction.remainder) catch return error.OutOfMemory;
+            gpa.free(extraction.remainder);
+            extraction.remainder = collapsed;
+
             var snapshot = truncateTailBuffer(gpa, extraction.remainder, captured.total_lines, captured.total_bytes) catch return error.OutOfMemory;
             defer snapshotDeinit(gpa, &snapshot);
 
