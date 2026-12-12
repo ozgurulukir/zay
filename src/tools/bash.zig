@@ -719,6 +719,14 @@ test "contained bash refuses cd to a directory outside the workspace root" {
 }
 
 test "contained bash refuses cd via a symlink that leaves the root" {
+    // POSIX-only like every other bash spawn test (#27). On Windows the
+    // fixture premise breaks on symlink-privileged boxes (developer mode):
+    // the `/etc` link target resolves to `C:\etc`, which does not exist, so
+    // `builtin cd` fails plainly and the guard returns 1 without ever
+    // printing the refusal message the assertion wants. Boxes without
+    // symlink privilege used to skip this naturally via the `symLink`
+    // failure below, which let the deterministic failure go unnoticed.
+    if (os.is_windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
