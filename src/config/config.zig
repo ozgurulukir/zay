@@ -323,6 +323,14 @@ pub const TuiSettings = struct {
     /// Render a dim turn separator/timestamp above user messages.
     show_turn_timestamps: bool = false,
     show_turn_timestamps_is_set: bool = false,
+    /// Retained-message cap for the in-memory transcript mirror (#823,
+    /// knobbed in #832): past this many rows the oldest display rows are
+    /// evicted (agent history, compaction, and session persistence keep
+    /// the full record). `0` disables eviction (unbounded mirror).
+    /// Applied at lane construction and preserved across transcript
+    /// rebuilds; takes effect on the next append/rebuild after a change.
+    max_retained_messages: u32 = 2000,
+    max_retained_messages_is_set: bool = false,
 
     pub fn effectiveLightTheme(self: *const TuiSettings) []const u8 {
         return self.light_theme orelse "catppuccin_latte";

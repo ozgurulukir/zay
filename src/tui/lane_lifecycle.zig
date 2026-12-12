@@ -817,6 +817,9 @@ pub fn registerLaneRuntime(
         runtime,
     );
     _ = app.assignLaneGeneration(lane);
+    // New lanes inherit the configured retained-row cap at birth (#832);
+    // `syncPresentationConfig` only re-seats lanes that already exist.
+    lane.transcript.max_messages = app.cached_config.tui.max_retained_messages;
     app.threads.append(lane) catch |err| {
         // The lane adopted context/branch/dest via initLive. Remove the
         // worktree while those strings are still valid, before lane.deinit
@@ -929,6 +932,8 @@ fn createLane(app: *App, req: *const lane_bridge.Request) ?Resp {
     };
     lane.* = .{ .engine = .{ .idle = .{ .working = .{ .branch = wt.branch, .path = wt.dest } } } };
     _ = app.assignLaneGeneration(lane);
+    // New lanes inherit the configured retained-row cap at birth (#832).
+    lane.transcript.max_messages = app.cached_config.tui.max_retained_messages;
     // An idle lane has no runtime to name itself — `purpose` becomes its
     // visible title instead, so the split grid reads as the task, not
     // "untitled".

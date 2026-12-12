@@ -488,6 +488,10 @@ pub const App = struct {
     /// Apply `cached_config`'s `no_color`, `tui_metrics`, and `theme` to the
     /// active presentation state and invalidate all lane row caches if metrics
     /// changed. Called on startup (`initRuntime`) and cross-project resume.
+    /// Also re-seats every lane's transcript retained-row cap from
+    /// `tui.maxRetainedMessages` (#832) — lanes created before any config
+    /// existed (App.init) and transcripts reset by rebuilds pick the knob
+    /// up here; eviction itself stays lazy (next append/rebuild).
     pub fn syncPresentationConfig(self: *App) void {
         self.presentation.no_color = tui_style.isNoColorActive(self.cached_config.tui.no_color, self.environ_map);
         settings_lifecycle.syncLiveTranscriptMetrics(
@@ -496,8 +500,19 @@ pub const App = struct {
             self.cached_config.tui.density,
             self.cached_config.tui.show_turn_timestamps,
         );
+        self.applyTranscriptRetainedCap();
         const active_theme = self.resolveTheme(self.cached_config.theme);
         self.setActiveTheme(active_theme);
+    }
+
+    /// Push `tui.maxRetainedMessages` onto every lane's transcript (#832).
+    /// Display state only: agent history, compaction, and persistence are
+    /// untouched, exactly as with the hardcoded default it replaces.
+    pub fn applyTranscriptRetainedCap(self: *App) void {
+        const cap: usize = self.cached_config.tui.max_retained_messages;
+        for (self.threads.slice()) |lane| {
+            lane.transcript.max_messages = cap;
+        }
     }
 
     pub fn resolveTheme(self: *const App, name: ?[]const u8) tui_style.Theme {
