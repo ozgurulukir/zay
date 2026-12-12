@@ -80,10 +80,14 @@ pub fn clearConversation(app: *App) !void {
     // uses. Nothing ever read the retired list (it was append-only and only
     // freed at exit), so retiring on every /clear, /new, and /resume rebuild
     // kept every dropped conversation alive for the whole process.
+    // The fresh transcript must inherit the configured retained-row cap
+    // (#832) — `= .{}` would silently restore the hardcoded default.
+    const retained_cap = app.thread.transcript.max_messages;
     if (app.thread.transcript.messages.items.len > 0) {
         app.thread.transcript.deinit(app.gpa);
         app.thread.transcript = .{};
     }
+    app.thread.transcript.max_messages = retained_cap;
     app.thread.transcript_list.scroll = .{};
 }
 
@@ -125,11 +129,16 @@ pub fn rebuildTranscriptRows(app: *App, lane: *Thread) !void {
     // Rebuild clears into a FRESH transcript below (`deinit` + `= .{}`), so
     // `base_index` resets to 0; if the rebuilt rows exceed the cap, natural
     // eviction re-advances it (#823). Agent history itself is untouched.
+    // The configured retained-row cap (#832) is captured BEFORE the reset
+    // and restored after, so a rebuild never silently reverts to the
+    // hardcoded default.
+    const retained_cap = lane.transcript.max_messages;
     if (lane.transcript.messages.items.len > 0) {
         lane.transcript.deinit(app.gpa);
         lane.transcript = .{};
         lane.transcript_list.scroll = .{};
     }
+    lane.transcript.max_messages = retained_cap;
     for (agent.messages()) |message| {
         if (message.role() == .system) continue;
         const text = message.text();
@@ -231,4 +240,47 @@ test "clearConversation empties the transcript in place" {
     // drained shell.
     _ = try app.thread.transcript.append(gpa, .user, "you", "second prompt");
     try std.testing.expectEqual(@as(usize, 1), app.thread.transcript.messages.items.len);
+}
+
+test "clearConversation and rebuild preserve the configured retained cap (#832)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_helpers = @import("test_helpers.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    try test_helpers.addIdleFocusedLane(gpa, &app, "cc-cap");
+    app.thread.transcript.max_messages = 500;
+    _ = try app.thread.transcript.append(gpa, .user, "you", "kept cap prompt");
+
+    // /clear path: the fresh transcript must not revert to the default.
+    try app.clearConversation();
+    try std.testing.expectEqual(@as(usize, 500), app.thread.transcript.max_messages);
+
+    // Rebuild path: same preservation when rows are rebuilt from history.
+    _ = try app.thread.transcript.append(gpa, .user, "you", "rebuild me");
+    try rebuildTranscriptRows(&app, app.thread);
+    try std.testing.expectEqual(@as(usize, 500), app.thread.transcript.max_messages);
+}
+
+test "applyTranscriptRetainedCap pushes the config knob onto every lane (#832)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_helpers = @import("test_helpers.zig");
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    try test_helpers.addIdleFocusedLane(gpa, &app, "cc-knob");
+    app.cached_config.tui.max_retained_messages = 750;
+    app.applyTranscriptRetainedCap();
+    try std.testing.expectEqual(@as(usize, 750), app.thread.transcript.max_messages);
+
+    // 0 keeps the unbounded escape hatch end to end.
+    app.cached_config.tui.max_retained_messages = 0;
+    app.applyTranscriptRetainedCap();
+    try std.testing.expectEqual(@as(usize, 0), app.thread.transcript.max_messages);
 }

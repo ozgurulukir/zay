@@ -400,6 +400,8 @@ fn buildIdleThread(app: *App, item: *const RecoveredLane) !*Thread {
     const path = try app.gpa.dupe(u8, item.path);
     errdefer app.gpa.free(path);
     lane.* = .{ .engine = .{ .idle = .{ .working = .{ .branch = branch, .path = path } } } };
+    // Restored lanes inherit the configured retained-row cap at birth (#832).
+    lane.transcript.max_messages = app.cached_config.tui.max_retained_messages;
     if (item.title) |t| lane.title = app.gpa.dupe(u8, t) catch null;
     if (item.session_id) |sid| lane.id = session_mod.SessionId.fromSlice(sid) catch null;
     return lane;
