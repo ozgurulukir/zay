@@ -420,6 +420,10 @@ fn applyTuiOverlay(gpa: std.mem.Allocator, target: *Config, updates: TuiSettings
         target.tui.show_turn_timestamps = updates.show_turn_timestamps;
         target.tui.show_turn_timestamps_is_set = true;
     }
+    if (updates.max_retained_messages_is_set) {
+        target.tui.max_retained_messages = updates.max_retained_messages;
+        target.tui.max_retained_messages_is_set = true;
+    }
 }
 
 /// Merge context settings: optional fields apply when present; the compaction
@@ -1380,6 +1384,12 @@ fn parseTui(gpa: std.mem.Allocator, value: std.json.Value) !TuiSettings {
     if (boolField(value, "showTurnTimestamps")) |b| {
         tui.show_turn_timestamps = b;
         tui.show_turn_timestamps_is_set = true;
+    }
+    // Retained-row cap (#832): any u32 is accepted — 0 keeps the unbounded
+    // escape hatch, small values suit constrained-memory sessions.
+    if (u32field(value, "maxRetainedMessages")) |v| {
+        tui.max_retained_messages = v;
+        tui.max_retained_messages_is_set = true;
     }
     return tui;
 }
@@ -2450,6 +2460,7 @@ fn hasNonDefaultTui(tui: TuiSettings) bool {
     if (tui.animations_is_set) return true;
     if (tui.density_is_set) return true;
     if (tui.show_turn_timestamps_is_set) return true;
+    if (tui.max_retained_messages_is_set) return true;
     if (tui.theme_live_preview != default_tui.theme_live_preview) return true;
     if (tui.fuzzy_highlight != default_tui.fuzzy_highlight) return true;
     if (tui.fuzzy_highlight_style != default_tui.fuzzy_highlight_style) return true;
@@ -2466,6 +2477,7 @@ fn hasNonDefaultTui(tui: TuiSettings) bool {
     if (tui.animations != default_tui.animations) return true;
     if (tui.density != default_tui.density) return true;
     if (tui.show_turn_timestamps != default_tui.show_turn_timestamps) return true;
+    if (tui.max_retained_messages != default_tui.max_retained_messages) return true;
     return false;
 }
 
@@ -2556,6 +2568,10 @@ fn writeTui(writer: *std.Io.Writer, tui: TuiSettings) !void {
     if (tui.show_turn_timestamps_is_set or tui.show_turn_timestamps != default_tui.show_turn_timestamps) {
         try writeKeyNoIndent(writer, "showTurnTimestamps", &wrote_any);
         try writer.writeAll(if (tui.show_turn_timestamps) "true" else "false");
+    }
+    if (tui.max_retained_messages_is_set or tui.max_retained_messages != default_tui.max_retained_messages) {
+        try writeKeyNoIndent(writer, "maxRetainedMessages", &wrote_any);
+        try writer.print("{d}", .{tui.max_retained_messages});
     }
     try writer.writeByte('}');
 }
@@ -6647,4 +6663,76 @@ test "serializeConfig preserves tui section when only density, maxContentWidth, 
         try std.testing.expect(reparsed.tui.show_turn_timestamps);
         try std.testing.expect(reparsed.tui.show_turn_timestamps_is_set);
     }
+
+    // Case 4: only maxRetainedMessages (#832)
+    {
+        var cfg = try parseFile(gpa, "<test>",
+            \\{ "tui": { "maxRetainedMessages": 500 } }
+        , &sink);
+        defer cfg.deinit(gpa);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try serialize(gpa, &out.writer, cfg);
+        var reparsed = try parseFile(gpa, "<reparsed>", out.written(), &sink);
+        defer reparsed.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 500), reparsed.tui.max_retained_messages);
+        try std.testing.expect(reparsed.tui.max_retained_messages_is_set);
+    }
+}
+
+test "parseTui accepts maxRetainedMessages 0 as unbounded and round-trips it (#832)" {
+    const gpa = std.testing.allocator;
+
+    const zero_json =
+        \\{"maxRetainedMessages":0}
+    ;
+    var zero_parsed = try std.json.parseFromSlice(std.json.Value, gpa, zero_json, .{});
+    defer zero_parsed.deinit();
+    const zero_tui = try parseTui(gpa, zero_parsed.value);
+    try std.testing.expectEqual(@as(u32, 0), zero_tui.max_retained_messages);
+    try std.testing.expect(zero_tui.max_retained_messages_is_set);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeTui(&out.writer, zero_tui);
+    // The explicit 0 must survive a save, not collapse back to the default.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"maxRetainedMessages\":0") != null);
+}
+
+test "applyTuiOverlay preserves maxRetainedMessages across layer merges (#832)" {
+    const gpa = std.testing.allocator;
+    var sink: std.ArrayList(Diagnostic) = .empty;
+    defer {
+        for (sink.items) |*d| d.deinit(gpa);
+        sink.deinit(gpa);
+    }
+
+    var base = try parseFile(gpa, "<global>",
+        \\{ "tui": { "maxRetainedMessages": 500 } }
+    , &sink);
+    defer base.deinit(gpa);
+
+    // A higher layer that omits the key inherits the lower layer's value.
+    var project = try parseFile(gpa, "<project>",
+        \\{ "tui": { "density": "compact" } }
+    , &sink);
+    defer project.deinit(gpa);
+
+    var merged: Config = .{};
+    defer merged.deinit(gpa);
+    try applyConfigOverlay(gpa, &merged, base);
+    try applyConfigOverlay(gpa, &merged, project);
+
+    try std.testing.expectEqual(@as(u32, 500), merged.tui.max_retained_messages);
+    try std.testing.expect(merged.tui.max_retained_messages_is_set);
+
+    // An explicit value in a higher layer (including the unbounded 0)
+    // overrides the inherited one.
+    var override = try parseFile(gpa, "<override>",
+        \\{ "tui": { "maxRetainedMessages": 0 } }
+    , &sink);
+    defer override.deinit(gpa);
+    try applyConfigOverlay(gpa, &merged, override);
+    try std.testing.expectEqual(@as(u32, 0), merged.tui.max_retained_messages);
+    try std.testing.expect(merged.tui.max_retained_messages_is_set);
 }

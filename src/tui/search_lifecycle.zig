@@ -113,6 +113,19 @@ fn scrollMatchIntoView(app: *App, match: search_widget.Match) void {
 /// scale; if a session ever grows past ~10k messages, move this scan behind the
 /// same background-job pattern as `model_loader_job.zig` — noted, not built
 /// (YAGNI).
+///
+/// Retained-window contract (#833, decided): this scan — and therefore
+/// Ctrl+F search — covers only the retained transcript slice
+/// (`transcript.messages`). Rows evicted by the retained-row cap are
+/// unreachable here by design, matching #823's "display history is allowed
+/// to forget" model: agent history and session persistence keep the full
+/// record, and `rebuildTranscriptRows` can rebuild the display from it.
+/// Matches carry absolute indices (`base_index` + slice), so a hit on an
+/// evicted row would be a safe no-op jump anyway; we simply never mint
+/// one. Full-history search would mean searching agent history on demand
+/// and materializing/restoring the row — deferred unless the product call
+/// flips; raising `tui.maxRetainedMessages` (including `0` = unbounded)
+/// widens this scan's window.
 pub fn rebuildMatches(app: *App, filter: []const u8) !void {
     const state = &app.pickers.search;
     // `reset` frees the previous rebuild's owned snippets before clearing.
@@ -245,4 +258,32 @@ test "search matches are absolute after eviction; evicted jump is a safe no-op (
     app.pickers.search.active_hit = app.pickers.search.hits.items.len - 1;
     _ = cycleSearchMatch(&app, true);
     try std.testing.expectEqual(@as(?u32, 5), app.thread.transcript.selected);
+}
+
+test "search covers only the retained window after eviction (#833 contract)" {
+    const agent_mod = @import("../agent.zig");
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    // Two needles, far apart: the first must be evicted by the cap, the
+    // second retained. The retained-only contract (#833) says the scan
+    // mints a match for the second only — the evicted row is unreachable
+    // by design (agent history keeps the full record regardless).
+    app.thread.transcript.max_messages = 8;
+    _ = try app.thread.transcript.append(gpa, .user, "you", "needle evicted soon");
+    for (0..12) |i| {
+        var buf: [24]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "filler{d}", .{i});
+        _ = try app.thread.transcript.append(gpa, .agent, "agent", body);
+    }
+    _ = try app.thread.transcript.append(gpa, .agent, "agent", "needle retained");
+    try std.testing.expect(app.thread.transcript.base_index > 0);
+
+    try rebuildMatches(&app, "needle");
+    try std.testing.expectEqual(@as(usize, 1), app.pickers.search.matches.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, app.pickers.search.matches.items[0].snippet, "retained") != null);
+    try std.testing.expectEqual(@as(usize, 1), app.pickers.search.hits.items.len);
 }
