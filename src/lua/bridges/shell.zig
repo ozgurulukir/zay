@@ -523,7 +523,10 @@ test "sanitizePath still rejects .. traversal and resolves an in-workspace path 
     const resolved = try sanitizePath(io, "sub/file.txt", root);
     defer std.heap.page_allocator.free(resolved);
     try std.testing.expect(std.mem.startsWith(u8, resolved, root));
-    try std.testing.expect(std.mem.endsWith(u8, resolved, "sub/file.txt"));
+    // `std.fs.path.resolve` emits native separators (backslashes on Windows),
+    // so the leaf assertion must be separator-native too; the POSIX-style
+    // inputs above stay legal because `resolveWindows` tokenizes on both.
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "sub" ++ std.fs.path.sep_str ++ "file.txt"));
 
     // A `.`-carrying path inside the workspace is normalized, not rejected.
     const dotted = try sanitizePath(io, ".//sub/./file.txt", root);

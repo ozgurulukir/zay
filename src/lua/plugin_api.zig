@@ -1953,10 +1953,14 @@ test "plugin_api: sanitizePath honors the dispatch context cwd" {
     defer std.Io.Dir.cwd().deleteTree(io, fake_worktree) catch {};
 
     // A dispatch cwd is absolute, so build the fixture from the process cwd
-    // rather than a bare relative path; the assertion below pins that.
+    // rather than a bare relative path; the assertion below pins that. Join
+    // native components instead of reusing the `/`-carrying `fake_worktree`:
+    // `sanitizePath` re-resolves a non-normalized cwd into native separators,
+    // so a mixed-separator fixture would make the byte-exact `startsWith`
+    // compare against a form `resolve` never emits.
     const root = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(root);
-    const abs_worktree = try std.fs.path.join(gpa, &.{ root, fake_worktree });
+    const abs_worktree = try std.fs.path.join(gpa, &.{ root, ".zig-cache", "test_fake_worktree" });
     defer gpa.free(abs_worktree);
     try std.testing.expect(std.fs.path.isAbsolute(abs_worktree));
 
