@@ -77,8 +77,9 @@ pub const BackgroundManager = struct {
     /// collapse, and head+tail pruning). The notice enters history as a
     /// `.user` message, so neither the executor cap nor historical pruning
     /// ever shrinks it later — this bound IS the long-term bound (#835).
-    /// Defaults to the shared tool-output cap; the TUI re-seats it from
-    /// `context.compaction.toolOutputCapBytes` at manager creation.
+    /// Defaults to the shared tool-output cap; the TUI seats it from
+    /// `context.compaction.toolOutputCapBytes` at manager creation and
+    /// re-seats it on config sync (cross-project resume).
     completion_cap_bytes: u32 = output_policy.default_tool_output_cap_bytes,
 
     pub const StartOptions = struct {
