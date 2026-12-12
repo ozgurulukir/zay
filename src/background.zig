@@ -25,6 +25,8 @@ const std = @import("std");
 const bash = @import("tools/bash_exec.zig");
 const pws = @import("tools/pwsh_exec.zig");
 const temp_files = @import("tools/temp_files.zig");
+const tools_common = @import("tools/common.zig");
+const output_policy = @import("tools/output_policy.zig");
 const os = @import("os.zig");
 const platform = @import("platform");
 const paths = @import("paths.zig");
@@ -71,6 +73,13 @@ pub const BackgroundManager = struct {
     /// job can never be appended after teardown has begun (on refusal its
     /// spawn is killed, joined, and freed on the error path).
     shutting_down: bool = false,
+    /// Hard cap on the completion-notice body (after ANSI strip, repeat
+    /// collapse, and head+tail pruning). The notice enters history as a
+    /// `.user` message, so neither the executor cap nor historical pruning
+    /// ever shrinks it later — this bound IS the long-term bound (#835).
+    /// Defaults to the shared tool-output cap; the TUI re-seats it from
+    /// `context.compaction.toolOutputCapBytes` at manager creation.
+    completion_cap_bytes: u32 = output_policy.default_tool_output_cap_bytes,
 
     pub const StartOptions = struct {
         command: []const u8,
@@ -492,12 +501,26 @@ pub const BackgroundManager = struct {
         const elapsed = formatElapsed(&elapsed_buf, secs);
 
         const tail = std.mem.trimEnd(u8, job.tail.items, "\n");
-        const body = if (tail.len == 0) "(no output)" else tail;
+        // Shape the body for the model (#835): strip ANSI like the foreground
+        // shells, collapse reprinted status lines (`gh pr checks --watch`
+        // re-renders its table every 20s), then hard-prune to the manager's
+        // cap so the raw tail's 2x hysteresis peak can never reach history.
+        // The `[Full log: ...]` footer stays OUTSIDE the cap — the on-disk
+        // log remains the raw, authoritative record.
+        const shaped = blk: {
+            if (tail.len == 0) break :blk try gpa.dupe(u8, "(no output)");
+            const stripped = try tools_common.stripAnsi(gpa, tail);
+            defer gpa.free(stripped);
+            const collapsed = try tools_common.collapseRepeatedLines(gpa, stripped);
+            defer gpa.free(collapsed);
+            break :blk try tools_common.pruneToolText(gpa, collapsed, job.manager.completion_cap_bytes);
+        };
+        defer gpa.free(shaped);
         return std.fmt.allocPrint(
             gpa,
             "Background command {s} (`{s}`) finished after {s} with exit code {d}.\n\n" ++
                 "{s}\n\n[Full log: {s}]",
-            .{ job.label, job.command, elapsed, job.exit_code, body, job.log_path },
+            .{ job.label, job.command, elapsed, job.exit_code, shaped, job.log_path },
         );
     }
 
@@ -1452,4 +1475,108 @@ test "BackgroundManager.shutdownAll terminates active jobs cleanly" {
 
     try std.testing.expectEqual(@as(usize, 0), manager.activeCount());
     try std.testing.expectEqual(@as(usize, 0), manager.runningCount());
+}
+
+test "completion message strips ANSI, collapses repeats, hard-caps body, keeps footer (#835)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var manager = BackgroundManager.init(io, gpa);
+    defer manager.shutdownAll();
+    // Tight cap so the head+tail prune path is exercised deterministically.
+    manager.completion_cap_bytes = 512;
+
+    var job: BackgroundManager.Job = .{
+        .manager = &manager,
+        .id = 1,
+        .label = try gpa.dupe(u8, "bg_1"),
+        .command = try gpa.dupe(u8, "gh pr checks --watch"),
+        .cwd = try gpa.dupe(u8, "."),
+        .log_path = try gpa.dupe(u8, "/tmp/zay-bg_1-test.log"),
+        .pid = 0,
+        .started = std.Io.Timestamp.now(io, .awake),
+        .child = undefined,
+        .log_file = undefined,
+        .exit_code = 0,
+    };
+    defer gpa.free(job.label);
+    defer gpa.free(job.command);
+    defer gpa.free(job.cwd);
+    defer gpa.free(job.log_path);
+    defer job.tail.deinit(gpa);
+
+    // Watch-style reprint: same 30-byte status line 300 times (9 KB raw,
+    // past the 8 KiB tail_bytes_max) wrapped in ANSI color. Collapse must
+    // bring this to one line + marker, well inside the 512-byte cap.
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        try job.tail.appendSlice(gpa, "\x1b[36mchecks pending (12 running)\x1b[0m\n");
+    }
+    try job.tail.appendSlice(gpa, "all checks passed\n");
+
+    const message = try BackgroundManager.buildCompletionMessage(&job, gpa);
+    defer gpa.free(message);
+
+    // ANSI never reaches the model.
+    try std.testing.expect(std.mem.indexOf(u8, message, "\x1b") == null);
+    // The reprint run collapsed to one line plus an explicit marker; the
+    // unique conclusion survives verbatim.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, message, "checks pending"));
+    try std.testing.expect(std.mem.indexOf(u8, message, "[... repeated 299x ...]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "all checks passed") != null);
+    // Footer is present and outside the cap; the body between the header
+    // blank line and the footer respects the cap.
+    try std.testing.expect(std.mem.endsWith(u8, message, "[Full log: /tmp/zay-bg_1-test.log]"));
+    const body_start = std.mem.indexOf(u8, message, "\n\n").?;
+    const body_end = std.mem.lastIndexOf(u8, message, "\n\n[Full log:").?;
+    try std.testing.expect(message[body_start + 2 .. body_end].len <= manager.completion_cap_bytes);
+}
+
+test "completion message prunes oversized unique output to the cap (#835)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var manager = BackgroundManager.init(io, gpa);
+    defer manager.shutdownAll();
+    manager.completion_cap_bytes = 512;
+
+    var job: BackgroundManager.Job = .{
+        .manager = &manager,
+        .id = 2,
+        .label = try gpa.dupe(u8, "bg_2"),
+        .command = try gpa.dupe(u8, "noisy"),
+        .cwd = try gpa.dupe(u8, "."),
+        .log_path = try gpa.dupe(u8, "/tmp/zay-bg_2-test.log"),
+        .pid = 0,
+        .started = std.Io.Timestamp.now(io, .awake),
+        .child = undefined,
+        .log_file = undefined,
+        .exit_code = 1,
+    };
+    defer gpa.free(job.label);
+    defer gpa.free(job.command);
+    defer gpa.free(job.cwd);
+    defer gpa.free(job.log_path);
+    defer job.tail.deinit(gpa);
+
+    // 4 KB of unique lines: nothing collapsible, so the head+tail prune
+    // must bound the body while keeping head and conclusion.
+    var n: usize = 0;
+    while (n < 200) : (n += 1) {
+        const line = try std.fmt.allocPrint(gpa, "unique line {d} with some padding\n", .{n});
+        defer gpa.free(line);
+        try job.tail.appendSlice(gpa, line);
+    }
+    try job.tail.appendSlice(gpa, "FINAL CONCLUSION\n");
+
+    const message = try BackgroundManager.buildCompletionMessage(&job, gpa);
+    defer gpa.free(message);
+
+    const body_start = std.mem.indexOf(u8, message, "\n\n").?;
+    const body_end = std.mem.lastIndexOf(u8, message, "\n\n[Full log:").?;
+    const body = message[body_start + 2 .. body_end];
+    try std.testing.expect(body.len <= manager.completion_cap_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, body, "FINAL CONCLUSION") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "elided to save context") != null);
+    try std.testing.expect(std.mem.endsWith(u8, message, "[Full log: /tmp/zay-bg_2-test.log]"));
 }
