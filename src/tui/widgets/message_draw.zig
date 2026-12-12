@@ -19,18 +19,21 @@ const ConversationLayout = message_mod.ConversationLayout;
 /// style is built here from (base style, optional overlay span, selected).
 /// Dim is applied LAST and always wins over span styling, so an unselected
 /// message stays muted even where search/selection overlays paint it —
-/// the overlay must never erase the "not current" cue. When a span is
-/// present its bold/italic/underline/reverse and non-default fg/bg carry;
-/// the span's own dim is ignored (dim comes from `selected` alone). Callers
-/// shape palette-dependent overlay styles (onSelectionBg) before passing
-/// them in, keeping this seam palette-free.
+/// the overlay must never erase the "not current" cue. With a span present
+/// each attribute is only ever added, never cleared: bold/italic/reverse
+/// are OR-ed in, underline is taken only when the span sets one (a span
+/// without underline keeps the base underline, e.g. markdown headings and
+/// links), and non-default span fg/bg replace the base. The span's own dim
+/// is ignored (dim comes from `selected` alone). Callers shape
+/// palette-dependent overlay styles (onSelectionBg) before passing them
+/// in, keeping this seam palette-free.
 pub fn cellStyle(base: vaxis.Style, span: ?vaxis.Style, selected: bool) vaxis.Style {
     var merged = base;
     if (span) |span_style| {
-        merged.bold = span_style.bold;
-        merged.reverse = span_style.reverse;
-        merged.italic = span_style.italic;
-        merged.ul_style = span_style.ul_style;
+        merged.bold = base.bold or span_style.bold;
+        merged.reverse = base.reverse or span_style.reverse;
+        merged.italic = base.italic or span_style.italic;
+        if (span_style.ul_style != .off) merged.ul_style = span_style.ul_style;
         if (span_style.fg != .default) merged.fg = span_style.fg;
         if (span_style.bg != .default) merged.bg = span_style.bg;
     }
@@ -486,6 +489,21 @@ test "cellStyle keeps unselected dim under an overlay span" {
     const sel = cellStyle(base, span, true);
     try std.testing.expect(!sel.dim);
     try std.testing.expect(sel.bold);
+}
+
+test "cellStyle span only adds attributes, never clears base styling" {
+    // A search-match span reshaped through onSelectionBg carries bold +
+    // selection bg but no italic/underline; italic/underline already on the
+    // base (emphasis, headings, links) must survive under a match.
+    const base: vaxis.Style = .{ .italic = true, .ul_style = .single, .fg = .{ .rgb = .{ 200, 200, 200 } } };
+    const span: vaxis.Style = .{ .bold = true, .bg = .{ .rgb = .{ 38, 38, 38 } } };
+    const merged = cellStyle(base, span, true);
+    try std.testing.expect(merged.bold);
+    try std.testing.expect(merged.italic);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, merged.ul_style);
+    // A span that sets its own underline adopts it.
+    const underlined: vaxis.Style = .{ .ul_style = .double };
+    try std.testing.expectEqual(vaxis.Style.Underline.double, cellStyle(base, underlined, true).ul_style);
 }
 
 test "cellStyle never clears an already-dimmed style" {

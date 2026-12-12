@@ -52,9 +52,11 @@ pub const State = struct {
     /// Owned.
     query: ?[]u8 = null,
 
-    /// Drop the retained post-accept highlight (query + hits) without
-    /// touching the match list. Called when a new turn starts so stale
-    /// highlights do not paint the whole transcript indefinitely.
+    /// Drop the retained post-accept highlight (query + hits) when a new
+    /// turn starts, so stale highlights do not paint the whole transcript
+    /// indefinitely. Implemented as a full `reset(_, false)`: it also
+    /// clears the match list, which is already spent by then (the accept
+    /// jump consumed it; n/N cycling never re-reads `matches`).
     pub fn clearRetained(self: *State, gpa: std.mem.Allocator) void {
         self.reset(gpa, false);
     }
