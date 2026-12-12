@@ -463,6 +463,9 @@ pub const App = struct {
         // its address stays put as agents (primary + lanes) borrow it.
         const manager = try gpa.create(background_mod.BackgroundManager);
         manager.* = .init(io, gpa);
+        // Completion notices enter history as `.user` messages, bypassing
+        // the executor cap — bound them by the same configured budget (#835).
+        manager.completion_cap_bytes = config.context.compaction.tool_output_cap_bytes;
         app.background = manager;
         // The primary agent's shared subsystems (this background manager
         // among them) are armed by one attach in `run` after `app` settles
@@ -495,6 +498,12 @@ pub const App = struct {
         );
         const active_theme = self.resolveTheme(self.cached_config.theme);
         self.setActiveTheme(active_theme);
+        // The manager outlives config swaps, so a cross-project resume would
+        // otherwise leave completion notices bounded by the STARTUP cap while
+        // the executor cap tracks the live config (#835). Keep them in lockstep.
+        if (self.background) |bg| {
+            bg.completion_cap_bytes = self.cached_config.context.compaction.tool_output_cap_bytes;
+        }
     }
 
     pub fn resolveTheme(self: *const App, name: ?[]const u8) tui_style.Theme {

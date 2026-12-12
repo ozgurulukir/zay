@@ -221,10 +221,14 @@ pub fn handleStatus(
 
     for (views) |v| {
         if (v.id == id) {
-            const tail_content = readLogTailBounded(io, gpa, v.log_path, 20) catch |err| switch (err) {
+            const raw_tail = readLogTailBounded(io, gpa, v.log_path, 20) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => try std.fmt.allocPrint(gpa, "(unable to read log tail: {s})\n", .{@errorName(err)}),
             };
+            defer gpa.free(raw_tail);
+            // Same shaping as the completion notice (#835): repeated polling
+            // must not re-deliver identical bytes as fresh tool turns.
+            const tail_content = shapeLogTail(gpa, raw_tail) catch return error.OutOfMemory;
             defer gpa.free(tail_content);
 
             const text = try std.fmt.allocPrint(
@@ -272,13 +276,25 @@ pub fn handleTail(
     }
 
     const log_path = target_log orelse return common.failFmt(gpa, 1, "background: no running job found with id {d}\n", .{id});
-    const content = readLogTailBounded(io, gpa, log_path, lines) catch |err| switch (err) {
+    const raw_content = readLogTailBounded(io, gpa, log_path, lines) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return common.failFmt(gpa, 1, "background: failed to read log file '{s}': {s}\n", .{ log_path, @errorName(err) }),
     };
+    defer gpa.free(raw_content);
+    const content = shapeLogTail(gpa, raw_content) catch return error.OutOfMemory;
     defer gpa.free(content);
 
     return common.ok(gpa, try std.fmt.allocPrint(gpa, "Log tail for job {d} (last {d} lines):\n{s}", .{ id, lines, content }));
+}
+
+/// Shape raw log bytes for the model (#835): strip ANSI escapes (parity
+/// with the foreground shells) and collapse reprinted status lines, so a
+/// polling agent does not re-ingest identical blocks as new tool turns.
+/// The on-disk log stays raw; this is render-time only.
+pub fn shapeLogTail(gpa: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]u8 {
+    const stripped = try common.stripAnsi(gpa, raw);
+    defer gpa.free(stripped);
+    return common.collapseRepeatedLines(gpa, stripped);
 }
 
 pub fn runTool(
@@ -498,4 +514,12 @@ test "background tool executes list, status, cancel, and tail with active manage
         try std.testing.expectEqual(@as(u8, 1), output.code);
         try std.testing.expect(std.mem.indexOf(u8, output.stderr, "no running job found with id 99") != null);
     }
+}
+
+test "shapeLogTail strips ANSI and collapses reprinted lines (#835)" {
+    const gpa = std.testing.allocator;
+    const shaped = try shapeLogTail(gpa, "\x1b[31mtick\x1b[0m\n\x1b[31mtick\x1b[0m\n\x1b[31mtick\x1b[0m\ndone\n");
+    defer gpa.free(shaped);
+    try std.testing.expectEqualStrings("tick\n[... repeated 2x ...]\ndone\n", shaped);
+    try std.testing.expect(std.mem.indexOf(u8, shaped, "\x1b") == null);
 }

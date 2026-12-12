@@ -437,6 +437,127 @@ test "stripAnsi empty input returns empty output without a slice panic" {
     try std.testing.expectEqualStrings("", stripped);
 }
 
+/// Minimum run of identical consecutive lines that earns a collapse marker.
+/// A single duplicate pair stays verbatim: one repeat is cheap, and spelling
+/// it out keeps short outputs exactly as the command printed them.
+pub const collapse_min_run: usize = 3;
+
+/// Collapse runs of identical consecutive lines into the first line plus a
+/// `[... repeated Nx ...]` marker reporting how many lines the run dropped.
+/// Watch-style tools (`gh pr checks --watch`) re-render near-identical
+/// blocks for minutes; without this pass the completion tail spends its
+/// whole byte budget on one logical observation (#835). Only CONSECUTIVE
+/// duplicates collapse — a line that recurs after different lines is new
+/// information (a repeated header around fresh rows) and stays verbatim.
+/// Lines are compared without their `\n` terminator, so a CRLF line and its
+/// LF twin still match; the kept first line still carries its original
+/// terminator. A trailing partial line (no `\n`) participates like any
+/// other line. The caller owns the result; always a fresh buffer.
+pub fn collapseRepeatedLines(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        const newline_at = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const line_end = newline_at; // excludes the '\n'; may end in '\r' (CRLF)
+        const next_start = if (newline_at < text.len) newline_at + 1 else text.len;
+        const line = trimTrailingCr(text[line_start..line_end]);
+
+        // Count the run of lines identical to this one. Blank lines are
+        // exempt: a run of empty separators is structure, not a reprint,
+        // and collapsing it would merge visually distinct blocks.
+        var run_lines: usize = 1;
+        var scan_start = next_start;
+        if (line.len > 0) {
+            while (scan_start < text.len) {
+                const scan_newline = std.mem.indexOfScalarPos(u8, text, scan_start, '\n') orelse text.len;
+                const scan_line = trimTrailingCr(text[scan_start..scan_newline]);
+                if (!std.mem.eql(u8, scan_line, line)) break;
+                run_lines += 1;
+                scan_start = if (scan_newline < text.len) scan_newline + 1 else text.len;
+            }
+        }
+
+        try out.appendSlice(gpa, text[line_start..next_start]);
+        if (run_lines >= collapse_min_run) {
+            const marker = try std.fmt.allocPrint(gpa, "[... repeated {d}x ...]\n", .{run_lines - 1});
+            defer gpa.free(marker);
+            try out.appendSlice(gpa, marker);
+            line_start = scan_start;
+        } else {
+            line_start = next_start;
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn trimTrailingCr(line: []const u8) []const u8 {
+    if (line.len > 0 and line[line.len - 1] == '\r') return line[0 .. line.len - 1];
+    return line;
+}
+
+test "collapseRepeatedLines collapses a run of identical lines with a marker" {
+    const gpa = std.testing.allocator;
+    const collapsed = try collapseRepeatedLines(gpa, "tick\ntick\ntick\ntick\ndone\n");
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings("tick\n[... repeated 3x ...]\ndone\n", collapsed);
+}
+
+test "collapseRepeatedLines keeps a single duplicate pair verbatim" {
+    const gpa = std.testing.allocator;
+    const collapsed = try collapseRepeatedLines(gpa, "tick\ntick\ndone\n");
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings("tick\ntick\ndone\n", collapsed);
+    try std.testing.expect(collapsed.ptr != "tick\ntick\ndone\n".ptr);
+}
+
+test "collapseRepeatedLines preserves interspersed unique lines and non-consecutive repeats" {
+    const gpa = std.testing.allocator;
+    const input = "head\na\nb\na\nb\na\ntail\n";
+    const collapsed = try collapseRepeatedLines(gpa, input);
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings(input, collapsed);
+}
+
+test "collapseRepeatedLines collapses each distinct run separately" {
+    const gpa = std.testing.allocator;
+    const collapsed = try collapseRepeatedLines(gpa, "a\na\na\nb\nb\nb\nb\nc\n");
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings("a\n[... repeated 2x ...]\nb\n[... repeated 3x ...]\nc\n", collapsed);
+}
+
+test "collapseRepeatedLines handles empty and whitespace-only-line input" {
+    const gpa = std.testing.allocator;
+    const empty = try collapseRepeatedLines(gpa, "");
+    defer gpa.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+
+    // Blank separator lines are structure, not reprints: never collapsed.
+    const blanks = try collapseRepeatedLines(gpa, "\n\n\n\nx\n");
+    defer gpa.free(blanks);
+    try std.testing.expectEqualStrings("\n\n\n\nx\n", blanks);
+
+    const spaces = try collapseRepeatedLines(gpa, " \n \n \n");
+    defer gpa.free(spaces);
+    try std.testing.expectEqualStrings(" \n[... repeated 2x ...]\n", spaces);
+}
+
+test "collapseRepeatedLines is UTF-8 safe and handles a trailing partial line" {
+    const gpa = std.testing.allocator;
+    const collapsed = try collapseRepeatedLines(gpa, "caf\xc3\xa9\ncaf\xc3\xa9\ncaf\xc3\xa9\nfin");
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings("caf\xc3\xa9\n[... repeated 2x ...]\nfin", collapsed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(collapsed));
+}
+
+test "collapseRepeatedLines matches CRLF lines against LF twins" {
+    const gpa = std.testing.allocator;
+    const collapsed = try collapseRepeatedLines(gpa, "row\r\nrow\nrow\r\nend\n");
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings("row\r\n[... repeated 2x ...]\nend\n", collapsed);
+}
+
 pub const ToolDisplay = struct {
     /// Human-facing summary shown while the tool is collapsed.
     label: []u8,
