@@ -76,18 +76,24 @@ pub const Backend = struct {
         _ = env_map.swapRemove("BASH_ENV");
         // `ENV` is the POSIX-mode (sh) equivalent bash also honors.
         _ = env_map.swapRemove("ENV");
-        // Function exports use a computed key, so they are collected first:
-        // mutating while iterating an ArrayHashMap invalidates the iterator.
-        var exported: [32][]const u8 = undefined;
-        var exported_count: usize = 0;
+        // Function exports use a computed key. Removing while iterating an
+        // ArrayHashMap invalidates the iterator, and there is no allocator
+        // here to collect the keys first, so count them and then remove the
+        // first match that many times. No fixed cap: an export past it would
+        // reach the shell intact.
+        var remaining: usize = 0;
         var it = env_map.iterator();
         while (it.next()) |entry| {
-            if (!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) continue;
-            if (exported_count == exported.len) break;
-            exported[exported_count] = entry.key_ptr.*;
-            exported_count += 1;
+            if (std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) remaining += 1;
         }
-        for (exported[0..exported_count]) |key| _ = env_map.swapRemove(key);
+        while (remaining > 0) : (remaining -= 1) {
+            var search = env_map.iterator();
+            while (search.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) continue;
+                _ = env_map.swapRemove(entry.key_ptr.*);
+                break;
+            }
+        }
     }
 
     /// Reject `builtin`/`command`/`unset`/`enable`-prefixed `cd`/`pushd`/`popd`
@@ -1081,6 +1087,27 @@ test "sanitizeContainedEnv removes BASH_ENV, ENV, and exported functions (#788)"
     try std.testing.expect(map.get("BASH_FUNC_cd%%") == null);
     // Unrelated variables survive.
     try std.testing.expectEqualStrings("/usr/bin", map.get("PATH").?);
+}
+
+test "sanitizeContainedEnv strips every exported function, not just the first 32" {
+    // The removal loop used to stop at a fixed 32-entry buffer, so an export
+    // past it reached the shell intact.
+    const gpa = std.testing.allocator;
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    for (0..40) |i| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "BASH_FUNC_f{d}%%", .{i});
+        try map.put(key, "() { :; }");
+    }
+
+    Backend.sanitizeContainedEnv(&map);
+
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_"));
+    }
+    try std.testing.expectEqual(@as(usize, 0), map.count());
 }
 
 test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {
