@@ -76,18 +76,24 @@ pub const Backend = struct {
         _ = env_map.swapRemove("BASH_ENV");
         // `ENV` is the POSIX-mode (sh) equivalent bash also honors.
         _ = env_map.swapRemove("ENV");
-        // Function exports use a computed key, so they are collected first:
-        // mutating while iterating an ArrayHashMap invalidates the iterator.
-        var exported: [32][]const u8 = undefined;
-        var exported_count: usize = 0;
+        // Function exports use a computed key. Removing while iterating an
+        // ArrayHashMap invalidates the iterator, and there is no allocator
+        // here to collect the keys first, so count them and then remove the
+        // first match that many times. No fixed cap: an export past it would
+        // reach the shell intact.
+        var remaining: usize = 0;
         var it = env_map.iterator();
         while (it.next()) |entry| {
-            if (!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) continue;
-            if (exported_count == exported.len) break;
-            exported[exported_count] = entry.key_ptr.*;
-            exported_count += 1;
+            if (std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) remaining += 1;
         }
-        for (exported[0..exported_count]) |key| _ = env_map.swapRemove(key);
+        while (remaining > 0) : (remaining -= 1) {
+            var search = env_map.iterator();
+            while (search.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_")) continue;
+                _ = env_map.swapRemove(entry.key_ptr.*);
+                break;
+            }
+        }
     }
 
     /// Reject `builtin`/`command`/`unset`/`enable`-prefixed `cd`/`pushd`/`popd`
@@ -156,17 +162,39 @@ pub const Backend = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, "_zay_root=\"");
-        for (project_root) |c| switch (c) {
+        try appendShellEscaped(gpa, &out, project_root);
+        try out.appendSlice(gpa, "\";\n");
+        // On Windows the root arrives in native form (`C:\proj`) but Git Bash
+        // (msys) reports `builtin pwd -P` in POSIX form (`/c/proj`), so the
+        // guard's prefix compare would flag every `cd` — in-root ones included
+        // — as an escape (#842). Let the shell restate the root in the same
+        // form it will compare against: `cd` there in a subshell and keep its
+        // physical `pwd`. A root the shell cannot enter is refused loudly here:
+        // keeping the literal would silently reinstall the deny-all compare.
+        //
+        // The subshell leaves the command's start cwd untouched, and a forged
+        // `builtin` cannot turn this into a weaker root: `sanitizeContainedEnv`
+        // strips the vectors that install one, and the integrity probe below
+        // still exits 70 before the model's command runs.
+        if (os.is_windows) {
+            try out.appendSlice(gpa, "_zay_root=\"$(builtin cd -- \"");
+            try appendShellEscaped(gpa, &out, project_root);
+            try out.appendSlice(gpa, "\" && builtin pwd -P)\" || { printf 'zay: cannot enter the workspace root; refusing to run\\n' >&2; exit 70; };\n");
+        }
+        try out.appendSlice(gpa, cd_guard_functions);
+        try out.appendSlice(gpa, command);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Append `text` as the body of a double-quoted shell string.
+    fn appendShellEscaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {
+        for (text) |c| switch (c) {
             '\\' => try out.appendSlice(gpa, "\\\\"),
             '"' => try out.appendSlice(gpa, "\\\""),
             '$' => try out.appendSlice(gpa, "\\$"),
             '`' => try out.appendSlice(gpa, "\\`"),
             else => try out.append(gpa, c),
         };
-        try out.appendSlice(gpa, "\";\n");
-        try out.appendSlice(gpa, cd_guard_functions);
-        try out.appendSlice(gpa, command);
-        return out.toOwnedSlice(gpa);
     }
 
     /// Validate that `resolved_cwd` stays within the project root. `project_root`
@@ -811,6 +839,75 @@ test "contained bash allows cd within the workspace root" {
     try std.testing.expect(std.mem.endsWith(u8, output.stdout, "/sub"));
 }
 
+test "contained bash cd guard preamble restates the root in the shell's own path form on Windows (#842)" {
+    if (!os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const guarded = try Backend.prependCdGuard(gpa, "C:\\pr$oj", "true");
+    defer gpa.free(guarded);
+
+    // Both the literal and the restatement carry the same shell-escaped root.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        guarded,
+        "_zay_root=\"C:\\\\pr\\$oj\";\n" ++
+            "_zay_root=\"$(builtin cd -- \"C:\\\\pr\\$oj\" && builtin pwd -P)\" || { printf 'zay: cannot enter the workspace root; refusing to run\\n' >&2; exit 70; };\n" ++
+            "readonly _zay_root;\n",
+    ));
+    try std.testing.expect(std.mem.endsWith(u8, guarded, "true"));
+}
+
+test "contained bash cd guard allows an in-root cd on every platform (#842)" {
+    // Unlike the other bash spawn tests this one is not POSIX-gated: the
+    // Windows defect it pins lives on the allow path. Git Bash reports
+    // `pwd -P` in msys form (`/c/proj`) while the root arrived in native form
+    // (`C:\proj`), so the guard read every `cd` — in-root ones included — as
+    // an escape, and the refusal-only tests stayed green on it.
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(test_cwd);
+    const fixture = try std.fs.path.join(gpa, &.{ test_cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(fixture);
+    const root_abs = try std.fs.path.join(gpa, &.{ fixture, "root" });
+    defer gpa.free(root_abs);
+    const sub_abs = try std.fs.path.join(gpa, &.{ root_abs, "sub" });
+    defer gpa.free(sub_abs);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, sub_abs);
+
+    var output = try runContained(gpa, std.testing.io, root_abs, "{\"command\":\"cd sub && printf ok && cd .. && printf done\",\"description\":\"read\"}", null, bash_safety.mintClassified("containment-fixture"));
+    defer output.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u8, 0), output.code);
+    // The observation is prefixed with the echoed command; only the output
+    // tail is asserted.
+    try std.testing.expect(std.mem.endsWith(u8, output.stdout, "okdone"));
+}
+
+test "contained bash cd guard refuses a cd to a sibling directory on every platform (#842)" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(test_cwd);
+    const fixture = try std.fs.path.join(gpa, &.{ test_cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(fixture);
+    const root_abs = try std.fs.path.join(gpa, &.{ fixture, "root" });
+    defer gpa.free(root_abs);
+    const outside_abs = try std.fs.path.join(gpa, &.{ fixture, "outside" });
+    defer gpa.free(outside_abs);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, root_abs);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, outside_abs);
+
+    // The target exists on both platforms (no `/etc`), so the refusal is the
+    // guard's and not a failed `cd`.
+    var output = try runContained(gpa, std.testing.io, root_abs, "{\"command\":\"cd ../outside && printf reached\",\"description\":\"escape\"}", null, bash_safety.mintClassified("containment-fixture"));
+    defer output.deinit(gpa);
+
+    try std.testing.expect(output.code != 0);
+    try std.testing.expect(std.mem.indexOf(u8, output.stdout, "escapes the workspace root") != null);
+}
+
 test "contained bash refuses pushd outright" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -990,6 +1087,27 @@ test "sanitizeContainedEnv removes BASH_ENV, ENV, and exported functions (#788)"
     try std.testing.expect(map.get("BASH_FUNC_cd%%") == null);
     // Unrelated variables survive.
     try std.testing.expectEqualStrings("/usr/bin", map.get("PATH").?);
+}
+
+test "sanitizeContainedEnv strips every exported function, not just the first 32" {
+    // The removal loop used to stop at a fixed 32-entry buffer, so an export
+    // past it reached the shell intact.
+    const gpa = std.testing.allocator;
+    var map = std.process.Environ.Map.init(gpa);
+    defer map.deinit();
+    for (0..40) |i| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "BASH_FUNC_f{d}%%", .{i});
+        try map.put(key, "() { :; }");
+    }
+
+    Backend.sanitizeContainedEnv(&map);
+
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.key_ptr.*, "BASH_FUNC_"));
+    }
+    try std.testing.expectEqual(@as(usize, 0), map.count());
 }
 
 test "hasCdGuardBypass flags quoted and escaped builtin spellings (#439)" {

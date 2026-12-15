@@ -191,13 +191,15 @@ jobs:
 
       # The Linux `test` job skips every Windows-gated suite, so until this
       # step the pwsh containment tests and the rule-file lock branches ran on
-      # no machine at all. Three substring filters cover them: the pwsh
+      # no machine at all. Four substring filters cover them: the pwsh
       # containment suite (src/tools/pwsh*.zig), the rule-file lock
       # branches (all three live in rules.zig tests named "refresh snapshot
-      # ..."), and the lua path-confinement tests (`sanitizePath`) — Windows
+      # ..."), the lua path-confinement tests (`sanitizePath`) — Windows
       # confinement is lexical by design (the realpath leg is POSIX-only), so
       # those assertions are exactly the Windows production surface, and a
-      # separator regression in them compiles into no other Windows run.
+      # separator regression in them compiles into no other Windows run — and
+      # the bash cd-guard spawn tests (`contained bash cd guard`), the one
+      # bash spawn suite that is not POSIX-gated.
       # The full suite is intentionally not run here: known Windows
       # load flakes are documented in docs/BUILDING.md, and filtered runs
       # keep this gate deterministic.
@@ -207,6 +209,9 @@ jobs:
           zig build test -Dtest-filter=pwsh
           zig build test -Dtest-filter="refresh snapshot"
           zig build test -Dtest-filter=sanitizePath
+          # The one bash spawn suite that is not POSIX-gated: it pins the
+          # Windows cd-guard allow path (#842).
+          zig build test -Dtest-filter="contained bash cd guard"
 
       # -SkipBuild: the suites already run in the `test` job above; this job
       # exists to prove the PowerShell gate itself executes correctly.

@@ -12,6 +12,7 @@ const bash_exec = @import("../../tools/bash_exec.zig");
 const pwsh_exec = @import("../../tools/pwsh_exec.zig");
 const bash_safety = @import("../../tools/bash_safety.zig");
 const os = @import("../../os.zig");
+const paths = @import("../../paths.zig");
 const git_bridge = @import("git.zig");
 const sandbox_mod = @import("../sandbox.zig");
 
@@ -94,7 +95,7 @@ pub fn sanitizePath(io: std.Io, path: []const u8, ctx_cwd: ?[]const u8) ![]u8 {
     // The executor normally hands over an already-normalized absolute cwd, so
     // re-running `resolve` on it buys nothing. Only a non-normalized (or
     // relative) cwd needs the normalization leg. Keeping `cwd` normalized
-    // keeps the boundary check below byte-exact with `resolved` (#772 item 3).
+    // keeps the boundary check below aligned with `resolved` (#772 item 3).
     //
     // No assertion on absoluteness: a relative dispatch cwd is a caller bug,
     // not a reason to panic the host, and `resolve` already anchors a relative
@@ -105,8 +106,15 @@ pub fn sanitizePath(io: std.Io, path: []const u8, ctx_cwd: ?[]const u8) ![]u8 {
 
     const resolved = try std.fs.path.resolve(std.heap.page_allocator, &.{ cwd, path });
     errdefer std.heap.page_allocator.free(resolved);
-    if (!std.mem.startsWith(u8, resolved, cwd)) return error.PathTraversal;
-    if (resolved.len > cwd.len and resolved[cwd.len] != std.fs.path.sep) return error.PathTraversal;
+    // Boundary via the shared comparator: byte-exact on POSIX, ASCII
+    // case-insensitive on Windows, where NTFS/Win32 treat `C:\Repo` and
+    // `C:\repo` as the same directory. A byte-exact prefix rejected the
+    // case-variant spelling of an in-workspace path (#845).
+    if (!paths.isSubpathOrEqual(resolved, cwd)) return error.PathTraversal;
+    // A case-variant prefix was accepted on identity, not on spelling: hand
+    // back the workspace's own casing so the result does not depend on how
+    // the caller happened to write the drive letter or a directory name.
+    if (resolved.len >= cwd.len and !std.mem.eql(u8, resolved[0..cwd.len], cwd)) @memcpy(resolved[0..cwd.len], cwd);
 
     // The realpath leg, up to the deepest existing ancestor so a symlink
     // escaping the workspace cannot hide behind a nonexistent leaf (#415).
@@ -532,6 +540,61 @@ test "sanitizePath still rejects .. traversal and resolves an in-workspace path 
     const dotted = try sanitizePath(io, ".//sub/./file.txt", root);
     defer std.heap.page_allocator.free(dotted);
     try std.testing.expectEqualStrings(resolved, dotted);
+}
+
+test "sanitizePath accepts a case-variant in-workspace path and restates the workspace casing (#845)" {
+    if (!os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // Drive-letter and directory casing: NTFS/Win32 treat these as the same
+    // directory, so they are in-workspace. The result carries the cwd's
+    // spelling, whatever the caller wrote.
+    for ([_][3][]const u8{
+        .{ "C:\\repo", "c:\\REPO\\src\\main.zig", "C:\\repo\\src\\main.zig" },
+        .{ "c:\\repo", "C:\\repo\\src\\main.zig", "c:\\repo\\src\\main.zig" },
+        .{ "C:\\repo", "sub\\..\\..\\REPO\\src", "C:\\repo\\src" },
+        .{ "C:\\repo", "C:/REPO/src", "C:\\repo\\src" },
+    }) |row| {
+        const resolved = try sanitizePath(io, row[1], row[0]);
+        defer std.heap.page_allocator.free(resolved);
+        try std.testing.expectEqualStrings(row[2], resolved);
+    }
+
+    // Exact and drive-root cwds: the boundary check must not reject the root's
+    // own children (the separator after a bare root sits at `cwd.len - 1`).
+    const at_root = try sanitizePath(io, "x\\y", "C:\\");
+    defer std.heap.page_allocator.free(at_root);
+    try std.testing.expectEqualStrings("C:\\x\\y", at_root);
+    const itself = try sanitizePath(io, ".", "C:\\repo");
+    defer std.heap.page_allocator.free(itself);
+    try std.testing.expectEqualStrings("C:\\repo", itself);
+}
+
+test "sanitizePath fails closed on case-fold near-misses (#845)" {
+    if (!os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // Sibling-prefix escapes keep failing whatever their casing.
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "..\\Repo2\\x", "C:\\repo"));
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "C:\\REPO\\..\\repo-other\\x", "C:\\repo"));
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "D:\\repo\\x", "C:\\repo"));
+
+    // Accepted only on identity, never on a looser match: an 8.3 short name or
+    // a non-ASCII case variant is not folded, so it is refused rather than
+    // guessed at. Both spell the same directory on NTFS; callers that need
+    // them should pass the long form.
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "..\\REPO~1\\x", "C:\\repo"));
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "C:\\R\u{00c9}PO\\x", "C:\\repo"));
+}
+
+test "sanitizePath keeps the boundary byte-exact on POSIX (#845)" {
+    if (os.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "/REPO/src", "/repo"));
+    try std.testing.expectError(error.PathTraversal, sanitizePath(io, "../repo2/x", "/repo"));
+    const at_root = try sanitizePath(io, "x/y", "/");
+    defer std.heap.page_allocator.free(at_root);
+    try std.testing.expectEqualStrings("/x/y", at_root);
 }
 
 test "isNormalizedAbsolute distinguishes already-resolved forms" {
