@@ -85,6 +85,12 @@ pub const AgentRuntime = struct {
     /// runtime with `session_writer = undefined`; gates session-DB writes so
     /// those harnesses can still exercise the picker without touching sqlite.
     session_writer_started: bool = false,
+    /// True once a real `SessionManager` backs `session_writer`. Broader than
+    /// `session_writer_started`: test fixtures may init a writer synchronously
+    /// without a thread. Lane-manifest writes consult this so a partial test
+    /// runtime (session_writer = undefined) degrades to a logged no-op instead
+    /// of reading garbage from an uninitialized manager.
+    session_store_ready: bool = false,
 
     // Connection-concern types live in `runtime/connection.zig`; these
     // aliases keep the field decls above and external consumers reading as

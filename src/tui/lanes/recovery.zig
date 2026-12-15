@@ -19,6 +19,7 @@ const vcs = @import("../../vcs.zig");
 const paths = @import("../../paths.zig");
 const db = @import("../../db.zig");
 const session_mod = @import("../../session.zig");
+const backend_mod = @import("../../session/backend.zig");
 const lane_manifest = @import("../../session/lane_manifest.zig");
 
 const log = std.log.scoped(.lane_recovery);
@@ -117,21 +118,24 @@ fn nowMs(io: std.Io) i64 {
     return std.Io.Clock.now(.real, io).toMilliseconds();
 }
 
-fn laneManifestHome(app: *const App) ?[]const u8 {
-    if (app.liveRuntime()) |rt| return rt.home_dir;
-    if (app.templateRuntime()) |rt| return rt.home_dir;
+/// The manifest I/O surface for UI-thread callers: the runtime's configured
+/// session backend, never the App's local-only SQLite cache. `session_store_ready`
+/// guards test runtimes built without a writer (INV-BACKEND + best-effort).
+pub fn targetForApp(app: *const App) ?lane_manifest.Target(*backend_mod.SessionBackend) {
+    if (app.liveRuntime()) |rt| {
+        if (rt.session_store_ready) return lane_manifest.managerTarget(&rt.session_writer.manager);
+    }
+    if (app.templateRuntime()) |rt| {
+        if (rt.session_store_ready) return lane_manifest.managerTarget(&rt.session_writer.manager);
+    }
     return null;
 }
 
 fn syncLaneUpsert(app: *App, lane: *Thread) void {
     const working = lanes_util.workingLaneOf(lane) orelse return;
-    const home = laneManifestHome(app) orelse return;
     const repo_key = app.repoRoot() orelse return;
-    const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.upsertLane.failed err={s}", .{@errorName(err)});
-        return;
-    };
-    lane_manifest.upsertLane(app.gpa, conn, .{
+    var target = targetForApp(app) orelse return;
+    lane_manifest.upsertLane(app.gpa, &target, .{
         .worktree_path = working.path,
         .repo_key = repo_key,
         .session_id = if (lane.id) |*sid| sid.slice() else null,
@@ -157,12 +161,8 @@ pub fn syncLaneUpdated(app: *App, lane: *Thread) void {
 /// The lane's worktree was torn down (merge, delete, failed-spawn rollback —
 /// every removal funnels through `cleanupLaneWorktreeAndBranch`). Best-effort.
 pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
-    const home = laneManifestHome(app) orelse return;
-    const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.deleteLane.failed err={s}", .{@errorName(err)});
-        return;
-    };
-    lane_manifest.deleteLane(app.gpa, conn, worktree_path) catch |err| {
+    var target = targetForApp(app) orelse return;
+    lane_manifest.deleteLane(app.gpa, &target, worktree_path) catch |err| {
         log.warn("lane_manifest.deleteLane.failed err={s}", .{@errorName(err)});
     };
 }
@@ -171,12 +171,8 @@ pub fn syncLaneDeletedByPath(app: *App, worktree_path: []const u8) void {
 /// flipped to parked, so recovery never resurrects a deliberately closed
 /// lane. Best-effort.
 pub fn syncLaneParked(app: *App, worktree_path: []const u8) void {
-    const home = laneManifestHome(app) orelse return;
-    const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane_manifest.markLaneState.failed err={s}", .{@errorName(err)});
-        return;
-    };
-    lane_manifest.markLaneState(app.gpa, conn, worktree_path, lane_manifest.state_parked, nowMs(app.io)) catch |err| {
+    var target = targetForApp(app) orelse return;
+    lane_manifest.markLaneState(app.gpa, &target, worktree_path, lane_manifest.state_parked, nowMs(app.io)) catch |err| {
         log.warn("lane_manifest.markLaneState.failed err={s}", .{@errorName(err)});
     };
 }
@@ -189,12 +185,10 @@ pub fn syncDriverPin(app: *App) void {
     if (app.threads.len() == 0) return;
     if (app.thread != app.threads.slice()[0]) return;
     const rt = app.liveRuntime() orelse return;
+    if (!rt.session_store_ready) return;
     const repo_key = app.repoRoot() orelse return;
-    const conn = app.localLaneConnection(rt.home_dir) catch |err| {
-        log.warn("lane_manifest.upsertDriverPin.failed err={s}", .{@errorName(err)});
-        return;
-    };
-    lane_manifest.upsertDriverPin(conn, repo_key, rt.session_writer.session.id.slice(), nowMs(app.io)) catch |err| {
+    var target = lane_manifest.managerTarget(&rt.session_writer.manager);
+    lane_manifest.upsertDriverPin(&target, repo_key, rt.session_writer.session.id.slice(), nowMs(app.io)) catch |err| {
         log.warn("lane_manifest.upsertDriverPin.failed err={s}", .{@errorName(err)});
     };
 }
@@ -202,8 +196,16 @@ pub fn syncDriverPin(app: *App) void {
 /// Startup half of the driver pin: `root.run` holds the driver runtime
 /// before the TUI exists, and its session row is already inserted
 /// synchronously by `initSession`. Best-effort.
-pub fn recordStartupDriverPin(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, repo_key: []const u8, writer: *session_mod.SessionWriter) void {
-    lane_manifest.recordDriverPin(gpa, io, home_dir, repo_key, writer.session.id.slice());
+pub fn recordStartupDriverPin(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store: session_mod.SessionStore,
+    home_dir: []const u8,
+    host_id: []const u8,
+    repo_key: []const u8,
+    writer: *session_mod.SessionWriter,
+) void {
+    lane_manifest.recordDriverPin(gpa, io, store, home_dir, host_id, repo_key, writer.session.id.slice());
 }
 
 // ---------------------------------------------------------------------------
@@ -236,18 +238,38 @@ pub fn freeRecovered(gpa: std.mem.Allocator, lanes: []RecoveredLane) void {
 /// longer lists are DELETED here; a `worktreeList` failure aborts BEFORE any
 /// deletion, because git being unreachable is not evidence a worktree is
 /// gone.
-pub fn claimRecoveredLanes(gpa: std.mem.Allocator, io: std.Io, home_dir: []const u8, repo_key: []const u8) ?[]RecoveredLane {
+pub fn claimRecoveredLanes(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home_dir: []const u8,
+    repo_key: []const u8,
+    store: session_mod.SessionStore,
+    host_id: []const u8,
+    env_map: ?*const std.process.Environ.Map,
+) ?[]RecoveredLane {
     std.debug.assert(home_dir.len > 0);
     std.debug.assert(repo_key.len > 0);
-    var manager = session_mod.SessionManager.initDefault(gpa, io, home_dir) catch |err| {
+
+    // Review cleanup is a separate local-only feature (review_runs takes a raw
+    // `*db.Connection`) and is intentionally left on the local store; only the
+    // lanes/driver_pins manifest follows the configured backend (INV-BACKEND).
+    var local = session_mod.SessionManager.initDefault(gpa, io, home_dir) catch |err| {
+        log.warn("lane.recovery.review_store_unavailable err={s}", .{@errorName(err)});
+        return null;
+    };
+    defer local.deinit();
+    session_mod.review_runs.recoverRepo(&local.connection, repo_key, nowMs(io)) catch |err| {
+        log.warn("lane.review.recovery_failed err={s}", .{@errorName(err)});
+    };
+
+    var manager = session_mod.SessionManager.initStore(gpa, io, home_dir, store, host_id, true) catch |err| {
         log.warn("lane.recovery.manifest_unavailable err={s}", .{@errorName(err)});
         return null;
     };
     defer manager.deinit();
-    session_mod.review_runs.recoverRepo(&manager.connection, repo_key, nowMs(io)) catch |err| {
-        log.warn("lane.review.recovery_failed err={s}", .{@errorName(err)});
-    };
-    const rows = lane_manifest.loadOpenRows(gpa, &manager.connection, repo_key) catch |err| {
+    manager.addHostAliasesFromEnv(env_map) catch {};
+    var target = lane_manifest.managerTarget(&manager);
+    const rows = lane_manifest.loadOpenRows(gpa, &target, repo_key) catch |err| {
         log.warn("lane.recovery.manifest_read_failed err={s}", .{@errorName(err)});
         return null;
     };
@@ -260,7 +282,7 @@ pub fn claimRecoveredLanes(gpa: std.mem.Allocator, io: std.Io, home_dir: []const
     };
     defer vcs.freeWorktreeList(gpa, entries);
 
-    return claimFromRows(gpa, &manager.connection, rows, entries, nowMs(io));
+    return claimFromRows(gpa, &target, rows, entries, nowMs(io));
 }
 
 /// Classification core of `claimRecoveredLanes`, split out so the
@@ -268,7 +290,7 @@ pub fn claimRecoveredLanes(gpa: std.mem.Allocator, io: std.Io, home_dir: []const
 /// must already be ordered `updated_at_ms desc` (the SQL guarantees it).
 fn claimFromRows(
     gpa: std.mem.Allocator,
-    conn: *db.Connection,
+    target: anytype,
     rows: []const lane_manifest.LaneRow,
     entries: []const vcs.WorktreeEntry,
     now_ms: i64,
@@ -278,12 +300,12 @@ fn claimFromRows(
         const entry = matchEntry(row.worktree_path, entries) orelse {
             // Worktree gone (merged/deleted externally, GC'd, or never
             // finished materializing at crash time): the row is stale.
-            lane_manifest.deleteLane(gpa, conn, row.worktree_path) catch |err|
+            lane_manifest.deleteLane(gpa, target, row.worktree_path) catch |err|
                 log.warn("lane.recovery.reconcile_failed err={s}", .{@errorName(err)});
             continue;
         };
         if (out.items.len >= restore_lane_cap) {
-            parkRow(gpa, conn, row.worktree_path, now_ms, "lane.recovery.overflow_park_failed");
+            parkRow(gpa, target, row.worktree_path, now_ms, "lane.recovery.overflow_park_failed");
             continue;
         }
         const claimed = buildRecovered(gpa, row, entry) catch |err| {
@@ -334,8 +356,8 @@ fn freeOne(gpa: std.mem.Allocator, item: *RecoveredLane) void {
     item.* = undefined;
 }
 
-fn parkRow(gpa: std.mem.Allocator, conn: *db.Connection, worktree_path: []const u8, now_ms: i64, comptime warn_label: []const u8) void {
-    lane_manifest.markLaneState(gpa, conn, worktree_path, lane_manifest.state_parked, now_ms) catch |err| {
+fn parkRow(gpa: std.mem.Allocator, target: anytype, worktree_path: []const u8, now_ms: i64, comptime warn_label: []const u8) void {
+    lane_manifest.markLaneState(gpa, target, worktree_path, lane_manifest.state_parked, now_ms) catch |err| {
         log.warn("{s} err={s}", .{ warn_label, @errorName(err) });
     };
 }
@@ -425,16 +447,38 @@ fn appendRestoredNotice(app: *App, restored: u32) void {
 /// roaming startup choose a bound project's newest session before falling back
 /// to the legacy exact-cwd query.
 pub fn resolveStartupDriverPin(gpa: std.mem.Allocator, manager: *session_mod.SessionManager, repo_key: []const u8) !?[]u8 {
-    if (lane_manifest.loadDriverPin(gpa, &manager.connection, repo_key) catch null) |pin| {
+    var target = lane_manifest.managerTarget(manager);
+    if (lane_manifest.loadDriverPin(gpa, &target, repo_key) catch null) |pin| {
         defer gpa.free(pin);
-        // Belt-and-braces: the FK set-null normally keeps pins valid, but a
-        // pin from an older build or a tampered DB may dangle — `resume()`
-        // is the existence check.
+        // Belt-and-braces: the local FK set-null normally keeps pins valid,
+        // but a remote pin (FK-less schema) or an older build's row may
+        // dangle — `resume()` is the existence check against the SAME store.
         if (manager.@"resume"(pin)) |_| {
-            return try gpa.dupe(u8, pin);
+            // `driver_pins` has no host_id column: a foreign machine with the
+            // same repo key can overwrite the pin in a shared remote DB.
+            // The resumed session's host is the ownership proof (INV-HOST-ID).
+            if (pinSessionIsLocal(manager, pin)) return try gpa.dupe(u8, pin);
         } else |_| {}
     }
     return null;
+}
+
+/// True when the pinned session belongs to this physical machine. Local
+/// stores cannot hold foreign sessions by construction; remote rows are
+/// checked against the bounded alias set so one machine never auto-resumes
+/// another machine's driver session from a shared pin.
+fn pinSessionIsLocal(manager: *session_mod.SessionManager, session_id: []const u8) bool {
+    if (manager.backend.kind == .local_sqlite) return true;
+    var result = manager.backend.query(manager.io, "select host_id from sessions where id = ?", &.{.{ .text = session_id }}) catch return false;
+    defer result.deinit();
+    if (result.rows.len == 0) return false;
+    const value = result.get(0, 0) orelse return false;
+    return switch (value) {
+        .text => |host| backend_mod.isHostAlias(host, manager.host_aliases.items),
+        // A legacy NULL host cannot be attributed to this machine.
+        .null => false,
+        else => false,
+    };
 }
 
 /// The legacy startup selection: the driver pin when it still resolves, else
@@ -577,15 +621,11 @@ const RowFetch = enum { loaded, absent, failed };
 fn fetchRow(app: *App, worktree_path: []const u8, session_id: *?[]u8, title: *?[]u8) RowFetch {
     session_id.* = null;
     title.* = null;
-    const home = laneManifestHome(app) orelse {
+    var target = targetForApp(app) orelse {
         log.warn("lane.open.row_read_failed path={s} err=NoActiveRuntime", .{worktree_path});
         return .failed;
     };
-    const conn = app.localLaneConnection(home) catch |err| {
-        log.warn("lane.open.row_read_failed path={s} err={s}", .{ worktree_path, @errorName(err) });
-        return .failed;
-    };
-    var row = (lane_manifest.lookupLane(app.gpa, conn, worktree_path) catch |err| {
+    var row = (lane_manifest.lookupLane(app.gpa, &target, worktree_path) catch |err| {
         log.warn("lane.open.row_read_failed path={s} err={s}", .{ worktree_path, @errorName(err) });
         return .failed;
     }) orelse return .absent;
@@ -640,7 +680,7 @@ test "claim reconciles stale rows, caps restores at the grid capacity, and parks
     const gpa = std.testing.allocator;
     var manager = try session_mod.SessionManager.init(gpa, std.testing.io, ":memory:");
     defer manager.deinit();
-    const conn = &manager.connection;
+    const target = lane_manifest.managerTarget(&manager);
 
     // Four valid rows (newest first: d > c > b > a) + one stale row whose
     // worktree git no longer lists.
@@ -653,7 +693,7 @@ test "claim reconciles stale rows, caps restores at the grid capacity, and parks
         .{ .path = "/wt/gone", .updated = 5000 },
     };
     for (specs) |spec| {
-        try lane_manifest.upsertLane(gpa, conn, .{
+        try lane_manifest.upsertLane(gpa, &target, .{
             .worktree_path = spec.path,
             .repo_key = "/repo",
             .session_id = null,
@@ -671,11 +711,11 @@ test "claim reconciles stale rows, caps restores at the grid capacity, and parks
         try entries.append(gpa, .{ .path = try gpa.dupe(u8, p), .branch = try gpa.dupe(u8, "zay/hex") });
     }
 
-    const rows = try lane_manifest.loadOpenRows(gpa, conn, "/repo");
+    const rows = try lane_manifest.loadOpenRows(gpa, &target, "/repo");
     defer lane_manifest.freeRows(gpa, rows);
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
-    const claimed = claimFromRows(gpa, conn, rows, entries.items, 9000) orelse return error.TestFailed;
+    const claimed = claimFromRows(gpa, &target, rows, entries.items, 9000) orelse return error.TestFailed;
     defer freeRecovered(gpa, claimed);
 
     // Cap is driver + 3 → exactly the three newest restored, newest first.
@@ -686,19 +726,19 @@ test "claim reconciles stale rows, caps restores at the grid capacity, and parks
 
     // Overflow row parked, stale row reconciled away.
     {
-        var overflow = (try lane_manifest.lookupLane(gpa, conn, "/wt/a")).?;
+        var overflow = (try lane_manifest.lookupLane(gpa, &target, "/wt/a")).?;
         defer overflow.deinit(gpa);
         try std.testing.expectEqualStrings(lane_manifest.state_parked, overflow.state);
     }
-    try std.testing.expect((try lane_manifest.lookupLane(gpa, conn, "/wt/gone")) == null);
+    try std.testing.expect((try lane_manifest.lookupLane(gpa, &target, "/wt/gone")) == null);
 }
 
 test "claim refuses to delete rows when git is unavailable" {
     const gpa = std.testing.allocator;
     var manager = try session_mod.SessionManager.init(gpa, std.testing.io, ":memory:");
     defer manager.deinit();
-    const conn = &manager.connection;
-    try lane_manifest.upsertLane(gpa, conn, .{
+    const target = lane_manifest.managerTarget(&manager);
+    try lane_manifest.upsertLane(gpa, &target, .{
         .worktree_path = "/wt/a",
         .repo_key = "/repo",
         .session_id = null,
@@ -716,11 +756,11 @@ test "claim refuses to delete rows when git is unavailable" {
         for (entries.items) |*e| e.deinit(gpa);
         entries.deinit(gpa);
     }
-    const rows = try lane_manifest.loadOpenRows(gpa, conn, "/repo");
+    const rows = try lane_manifest.loadOpenRows(gpa, &target, "/repo");
     defer lane_manifest.freeRows(gpa, rows);
-    const claimed = claimFromRows(gpa, conn, rows, entries.items, 9000);
+    const claimed = claimFromRows(gpa, &target, rows, entries.items, 9000);
     try std.testing.expect(claimed == null);
-    try std.testing.expect((try lane_manifest.lookupLane(gpa, conn, "/wt/a")) == null);
+    try std.testing.expect((try lane_manifest.lookupLane(gpa, &target, "/wt/a")) == null);
 }
 
 test "restoreIntoApp builds idle threads with titles, session ids, and one notice" {
@@ -818,4 +858,40 @@ test "openSelectedLane wakes an idle lane with a fresh session and lands on it" 
     } else {
         try std.testing.expect(app.thread == lane);
     }
+}
+
+test "startup driver pin is read from the configured backend and dangling pins fall back" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var manager = try session_mod.SessionManager.init(gpa, io, ":memory:");
+    defer manager.deinit();
+
+    // Remote managers keep a throwaway `:memory:` `connection` placeholder.
+    // Model that shape: backend.local still points at the real DB while the
+    // manager's public connection is an unrelated one. Reading through
+    // `manager.connection` (main's behavior) would miss the pin entirely.
+    var throwaway = try db.Connection.open(":memory:", .{});
+    defer throwaway.close();
+    manager.connection = throwaway;
+
+    const session = try manager.create("/tmp/zay", .{});
+    const sid = try gpa.dupe(u8, session.id.slice());
+    defer gpa.free(sid);
+    var target = lane_manifest.managerTarget(&manager);
+    try lane_manifest.upsertDriverPin(&target, "/repo", sid, 1000);
+
+    const resolved = (try resolveStartupDriverPin(gpa, &manager, "/repo")) orelse return error.TestFailed;
+    defer gpa.free(resolved);
+    try std.testing.expectEqualStrings(sid, resolved);
+
+    // A dangling pin (the FK-less remote case, or a tampered row) must be
+    // rejected by `resume()` validation instead of being returned.
+    try manager.backend.exec(io, "pragma foreign_keys = off", &.{});
+    try manager.backend.exec(io, "insert or replace into driver_pins(repo_key, session_id, updated_at_ms) values (?, ?, ?)", &.{
+        .{ .text = "/repo" },
+        .{ .text = "f" ** 32 },
+        .{ .int = 2000 },
+    });
+    try manager.backend.exec(io, "pragma foreign_keys = on", &.{});
+    try std.testing.expect((try resolveStartupDriverPin(gpa, &manager, "/repo")) == null);
 }

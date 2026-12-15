@@ -55,6 +55,7 @@ pub fn makeParkTestRuntime(gpa: std.mem.Allocator, home_abs: []const u8) !*@impo
     runtime.naming_client = .none;
     runtime.agent = @import("../agent.zig").Agent.init(gpa, std.testing.io, ".", .none);
     try session_mod.SessionWriter.initDefault(&runtime.session_writer, gpa, std.testing.io, home_abs, ".");
+    runtime.session_store_ready = true;
     return runtime;
 }
 

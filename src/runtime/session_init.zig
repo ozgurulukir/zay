@@ -134,6 +134,7 @@ pub fn initSession(target: *AgentRuntime, genesis: AgentRuntime.Genesis) !void {
         try target.session_writer.initFromStoreWithEnv(gpa, io, home_dir, session_dir, store, genesis.host_id, genesis.environ_map);
     }
     target.session_writer_started = true;
+    target.session_store_ready = true;
     errdefer target.session_writer.deinit();
 
     // The agent must share the runtime's owned cwd, NOT the borrowed

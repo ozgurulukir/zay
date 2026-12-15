@@ -174,6 +174,23 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // the hygiene join defer, so the claimed lanes/keep-names it guards are
     // freed only AFTER the hygiene thread is joined (LIFO discipline, same
     // class as the borrowed `home_dir`/`cwd` buffers).
+    // Store + host identity are resolved ONCE at the process boundary and
+    // carried through the manifest claim, auto-resume, runtime creation, and
+    // shutdown sweep (INV-BACKEND / INV-HOST-ID). The store's string slices
+    // borrow `load_result.config`, so it stays live until that arena is freed.
+    const db_store = session.SessionStore.fromDatabase(
+        load_result.config.effectiveDatabaseBackend(),
+        load_result.config.effectiveDatabaseUrl(),
+        load_result.config.effectiveDatabaseAuthToken(),
+        load_result.config.effectiveDatabasePath(),
+    ).withTimeout(load_result.config.effectiveDatabaseTimeoutSeconds());
+    const resolved_host: ?[]u8 = session.resolveHostId(runtime_gpa, init.io, init.environ_map) catch blk: {
+        log.warn("session.host_id.resolve_failed; using default-host", .{});
+        break :blk null;
+    };
+    defer if (resolved_host) |h| runtime_gpa.free(h);
+    const host_id: []const u8 = resolved_host orelse "default-host";
+
     const crashed_before = lane_recovery.markStartup(runtime_gpa, init.io, home_dir, cwd);
     defer lane_recovery.removeStartupMarker(runtime_gpa, init.io, home_dir, cwd);
 
@@ -189,7 +206,7 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     var gc_keep_names: [lane_recovery.restore_lane_cap][]const u8 = undefined;
     var gc_keep_count: usize = 0;
     if (crashed_before) {
-        recovered = lane_recovery.claimRecoveredLanes(runtime_gpa, init.io, home_dir, cwd);
+        recovered = lane_recovery.claimRecoveredLanes(runtime_gpa, init.io, home_dir, cwd, db_store, host_id, init.environ_map);
         if (recovered) |lanes| {
             for (lanes) |lane| {
                 if (gc_keep_count == gc_keep_names.len) break;
@@ -219,18 +236,6 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     };
     defer if (hygiene_thread) |t| t.join();
 
-    // Host identity: resolved ONCE at the process boundary and carried
-    // through every runtime below (INV-HOST-ID) — never re-derived from a
-    // null env_map deeper in the stack, which used to record "default-host".
-    const resolved_host: ?[]u8 = session.resolveHostId(runtime_gpa, init.io, init.environ_map) catch blk: {
-        // Only allocation failure lands here; the sentinel merges this host
-        // into the shared "default-host" bucket, so say so in the log.
-        log.warn("session.host_id.resolve_failed; using default-host", .{});
-        break :blk null;
-    };
-    defer if (resolved_host) |h| runtime_gpa.free(h);
-    const host_id: []const u8 = resolved_host orelse "default-host";
-
     // Auto-resume: the driver's pinned session when it still resolves, then
     // the newest session of an already-bound launch project across hosts, and
     // finally the legacy exact-cwd query when no project binding exists (or
@@ -239,17 +244,11 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // lookup logs — "no resume" must stay distinguishable from "resume
     // lookup failed" in zay.log.
     const resume_session_id = blk: {
-        const store = session.SessionStore.fromDatabase(
-            load_result.config.effectiveDatabaseBackend(),
-            load_result.config.effectiveDatabaseUrl(),
-            load_result.config.effectiveDatabaseAuthToken(),
-            load_result.config.effectiveDatabasePath(),
-        ).withTimeout(load_result.config.effectiveDatabaseTimeoutSeconds());
         var manager = session.SessionManager.initStore(
             runtime_gpa,
             init.io,
             home_dir,
-            store,
+            db_store,
             host_id,
             true,
         ) catch |err| {
@@ -355,16 +354,17 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
         // Record this run's driver session so the NEXT launch resumes it. The
         // session row is already inserted synchronously by initSession; the pin
         // is kept fresh mid-run by installRuntime (via recovery.syncDriverPin).
-        lane_recovery.recordStartupDriverPin(runtime_gpa, init.io, home_dir, cwd, &agent_runtime.session_writer);
+        lane_recovery.recordStartupDriverPin(runtime_gpa, init.io, db_store, home_dir, host_id, cwd, &agent_runtime.session_writer);
 
         try tui.run(init, agent_runtime, load_result.config, load_result.arena_state, tui_gpa, host_id, recovered);
     }
-    load_result.deinit(gpa);
 
     // Clean exit: park every still-'open' manifest row, so `state='open'`
     // later can only mean "open when the crash hit" — never a lane from an
-    // older, cleanly-finished run. Best-effort.
-    session.lane_manifest.parkAllOpenBestEffort(runtime_gpa, init.io, home_dir, cwd);
+    // older, cleanly-finished run. Best-effort. Must run while `db_store`'s
+    // config-backed strings are still alive (before load_result.deinit).
+    session.lane_manifest.parkAllOpenBestEffort(runtime_gpa, init.io, db_store, home_dir, host_id, cwd);
+    load_result.deinit(gpa);
 
     // Data loss outranks a tidy exit: if session teardown could not persist
     // queued entries, the toast told the human and this error tells the
