@@ -445,38 +445,66 @@ fn appendRestoredNotice(app: *App, restored: u32) void {
 
 /// Resolve only the validated driver pin. Keeping the pin lookup separate lets
 /// roaming startup choose a bound project's newest session before falling back
-/// to the legacy exact-cwd query.
+/// to the legacy exact-cwd query. An absent or dangling pin is a normal miss
+/// (null); a backend/query FAILURE propagates so `root.run` logs
+/// `session.autoresume.pin_lookup_failed` and still continues the fallback
+/// chain (`findLatestByProject` → `findLatest`) — review P2-2.
 pub fn resolveStartupDriverPin(gpa: std.mem.Allocator, manager: *session_mod.SessionManager, repo_key: []const u8) !?[]u8 {
-    var target = lane_manifest.managerTarget(manager);
-    if (lane_manifest.loadDriverPin(gpa, &target, repo_key) catch null) |pin| {
-        defer gpa.free(pin);
-        // Belt-and-braces: the local FK set-null normally keeps pins valid,
-        // but a remote pin (FK-less schema) or an older build's row may
-        // dangle — `resume()` is the existence check against the SAME store.
-        if (manager.@"resume"(pin)) |_| {
-            // `driver_pins` has no host_id column: a foreign machine with the
-            // same repo key can overwrite the pin in a shared remote DB.
-            // The resumed session's host is the ownership proof (INV-HOST-ID).
-            if (pinSessionIsLocal(manager, pin)) return try gpa.dupe(u8, pin);
-        } else |_| {}
+    const target = lane_manifest.managerTarget(manager);
+    return resolveDriverPinWithTarget(gpa, manager, &target, repo_key, manager.backend.kind != .local_sqlite);
+}
+
+/// Testable core of the pin lookup. `target` is the manifest/host read surface
+/// (production passes the manager's configured backend); `check_host` is true
+/// on remote stores, where a shared `repo_key` pin may belong to another
+/// machine. Errors from either read propagate to the caller.
+fn resolveDriverPinWithTarget(
+    gpa: std.mem.Allocator,
+    manager: *session_mod.SessionManager,
+    target: anytype,
+    repo_key: []const u8,
+    check_host: bool,
+) !?[]u8 {
+    const pin = (try lane_manifest.loadDriverPin(gpa, target, repo_key)) orelse return null;
+    defer gpa.free(pin);
+
+    // Belt-and-braces: the local FK set-null normally keeps pins valid, but a
+    // remote pin (FK-less schema) or an older build's row may dangle —
+    // `resume()` is the existence check against the SAME configured store.
+    // Only a genuinely missing/corrupt session is a normal miss; transport
+    // and store errors must not be mistaken for "no pin".
+    _ = manager.@"resume"(pin) catch |err| switch (err) {
+        error.MissingSession, error.BadSessionId => {
+            log.warn("lane.recovery.pin_dangling err={s}", .{@errorName(err)});
+            return null;
+        },
+        else => return err,
+    };
+
+    // `driver_pins` has no host_id column: a foreign machine with the same
+    // repo key can overwrite the pin in a shared remote DB. The resumed
+    // session's host is the ownership proof (INV-HOST-ID).
+    if (check_host and !(try pinSessionIsLocal(manager, target, pin))) {
+        log.warn("lane.recovery.pin_foreign_host", .{});
+        return null;
     }
-    return null;
+    return try gpa.dupe(u8, pin);
 }
 
 /// True when the pinned session belongs to this physical machine. Local
-/// stores cannot hold foreign sessions by construction; remote rows are
-/// checked against the bounded alias set so one machine never auto-resumes
-/// another machine's driver session from a shared pin.
-fn pinSessionIsLocal(manager: *session_mod.SessionManager, session_id: []const u8) bool {
-    if (manager.backend.kind == .local_sqlite) return true;
-    var result = manager.backend.query(manager.io, "select host_id from sessions where id = ?", &.{.{ .text = session_id }}) catch return false;
+/// stores cannot hold foreign sessions by construction, so the production
+/// caller skips this query there. Remote rows are checked against the bounded
+/// alias set; a legacy NULL `host_id` (pre-v8 writer) is treated as local,
+/// matching the `lanes` read filter. A query failure is an ERROR, not false,
+/// so a broken remote store can never be read as "no pin" (review P2-2/P3).
+fn pinSessionIsLocal(manager: *session_mod.SessionManager, target: anytype, session_id: []const u8) !bool {
+    var result = try target.query("select host_id from sessions where id = ?", &.{.{ .text = session_id }});
     defer result.deinit();
     if (result.rows.len == 0) return false;
     const value = result.get(0, 0) orelse return false;
     return switch (value) {
         .text => |host| backend_mod.isHostAlias(host, manager.host_aliases.items),
-        // A legacy NULL host cannot be attributed to this machine.
-        .null => false,
+        .null => true,
         else => false,
     };
 }
@@ -894,4 +922,86 @@ test "startup driver pin is read from the configured backend and dangling pins f
     });
     try manager.backend.exec(io, "pragma foreign_keys = on", &.{});
     try std.testing.expect((try resolveStartupDriverPin(gpa, &manager, "/repo")) == null);
+}
+
+/// Fake read surface for the pin lookup: the first query is the driver_pins
+/// row, the second is the pinned session's host_id. Socket-free, and lets the
+/// failure path be forced without a live remote backend.
+const FakePinTarget = struct {
+    pin: ?[]const u8, // null = no driver_pins row
+    host: ?[]const u8 = null, // null cell means SQL NULL (legacy pre-v8 row)
+    fail: bool = false,
+
+    pub fn query(self: *const @This(), sql: []const u8, params: []const backend_mod.SqlParam) !backend_mod.QueryResult {
+        _ = params;
+        if (self.fail) return error.QueryFailed;
+        const is_host = std.mem.indexOf(u8, sql, "host_id") != null;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const columns = try aa.alloc([]const u8, 1);
+        const types = try aa.alloc(db.ColumnType, 1);
+        columns[0] = if (is_host) "host_id" else "session_id";
+        types[0] = .text;
+        if (!is_host and self.pin == null) {
+            return .{ .arena = arena, .columns = columns, .types = types, .rows = try aa.alloc([]db.Value, 0), .count = 0 };
+        }
+        const cells = try aa.alloc(db.Value, 1);
+        cells[0] = if (is_host) blk: {
+            if (self.host) |host| break :blk .{ .text = try aa.dupe(u8, host) };
+            break :blk .null;
+        } else .{ .text = try aa.dupe(u8, self.pin.?) };
+        const rows = try aa.alloc([]db.Value, 1);
+        rows[0] = cells;
+        return .{ .arena = arena, .columns = columns, .types = types, .rows = rows, .count = 1 };
+    }
+};
+
+// Review P2-2: a transport/query failure must be distinguishable from "no
+// pin" so root.run's `session.autoresume.pin_lookup_failed` warning fires and
+// the fallback chain still runs.
+test "driver pin lookup propagates backend failures instead of returning null" {
+    const gpa = std.testing.allocator;
+    var manager = try session_mod.SessionManager.init(gpa, std.testing.io, ":memory:");
+    defer manager.deinit();
+    const failing = FakePinTarget{ .pin = "a" ** 32, .fail = true };
+
+    var warned = false;
+    _ = resolveDriverPinWithTarget(gpa, &manager, &failing, "/repo", true) catch |err| {
+        try std.testing.expectEqual(error.QueryFailed, err);
+        warned = true;
+    };
+    try std.testing.expect(warned);
+}
+
+// Review P3: the host check is the only guard stopping machine B from
+// auto-resuming machine A's driver session through a shared repo_key pin.
+test "driver pin host ownership rejects foreign sessions and accepts legacy NULL" {
+    const gpa = std.testing.allocator;
+    var manager = try session_mod.SessionManager.init(gpa, std.testing.io, ":memory:");
+    defer manager.deinit();
+    try manager.addHostAlias("this-host");
+
+    const session = try manager.create("/tmp/zay", .{});
+    const sid = try gpa.dupe(u8, session.id.slice());
+    defer gpa.free(sid);
+
+    const foreign = FakePinTarget{ .pin = sid, .host = "other-host" };
+    try std.testing.expect((try resolveDriverPinWithTarget(gpa, &manager, &foreign, "/repo", true)) == null);
+
+    const owned = FakePinTarget{ .pin = sid, .host = "this-host" };
+    {
+        const resolved = (try resolveDriverPinWithTarget(gpa, &manager, &owned, "/repo", true)) orelse return error.TestFailed;
+        defer gpa.free(resolved);
+        try std.testing.expectEqualStrings(sid, resolved);
+    }
+
+    // Pre-v8 remote rows carry NULL host_id; like the lanes read filter, they
+    // are treated as local rather than silently dropping a valid pin.
+    const legacy = FakePinTarget{ .pin = sid, .host = null };
+    {
+        const resolved = (try resolveDriverPinWithTarget(gpa, &manager, &legacy, "/repo", true)) orelse return error.TestFailed;
+        defer gpa.free(resolved);
+        try std.testing.expectEqualStrings(sid, resolved);
+    }
 }

@@ -204,6 +204,9 @@ pub fn upsertLane(gpa: std.mem.Allocator, target: anytype, input: LaneInput) Err
 
 /// Remove one lane row. Matching no rows is fine — teardown cleanup is
 /// idempotent by contract (a previous crash may have deleted it already).
+/// Keyed by `worktree_path` (the PK), so no host predicate is needed: callers
+/// pass only paths they own — the live lane being torn down or a row already
+/// returned by the host-filtered `loadOpenRows`/`lookupLane`.
 pub fn deleteLane(gpa: std.mem.Allocator, target: anytype, worktree_path: []const u8) Error!void {
     const key = try pathKey(gpa, worktree_path);
     defer releaseKey(gpa, key);
@@ -211,7 +214,9 @@ pub fn deleteLane(gpa: std.mem.Allocator, target: anytype, worktree_path: []cons
 }
 
 /// Flip one lane's lifecycle state (open <-> parked) and bump its
-/// `updated_at_ms`. A no-op when the row is absent.
+/// `updated_at_ms`. A no-op when the row is absent. Like `deleteLane`, this
+/// addresses one PK the caller already owns, so it needs no host predicate —
+/// unlike the bulk `parkAllOpen` sweep below, which selects by `repo_key`.
 pub fn markLaneState(gpa: std.mem.Allocator, target: anytype, worktree_path: []const u8, state: []const u8, now_ms: i64) Error!void {
     assert(isValidState(state));
     const key = try pathKey(gpa, worktree_path);
@@ -223,16 +228,28 @@ pub fn markLaneState(gpa: std.mem.Allocator, target: anytype, worktree_path: []c
     });
 }
 
-/// Park every still-open lane of `repo_key` — the shutdown sweep. A clean
-/// exit parks all open lanes, so an "open" row found later means a crash,
-/// not a normal exit.
-pub fn parkAllOpen(target: anytype, repo_key: []const u8, now_ms: i64) Error!void {
-    try target.exec("update lanes set state = ?, updated_at_ms = ? where repo_key = ? and state = ?", &.{
-        .{ .text = state_parked },
-        .{ .int = now_ms },
-        .{ .text = repo_key },
-        .{ .text = state_open },
-    });
+/// Park every still-open lane of `repo_key` owned by this host — the shutdown
+/// sweep. A clean exit parks all of THIS machine's open lanes, so an "open"
+/// row found later means a crash, not a normal exit. The host predicate is
+/// load-bearing on shared remote stores: without it, a clean exit on machine B
+/// would durably park machine A's still-open lanes and defeat A's crash
+/// recovery (review P2-1). Legacy NULL `host_id` rows stay local.
+pub fn parkAllOpen(gpa: std.mem.Allocator, target: anytype, repo_key: []const u8, now_ms: i64) Error!void {
+    var params: std.ArrayList(backend_mod.SqlParam) = .empty;
+    defer params.deinit(gpa);
+    try params.append(gpa, .{ .text = state_parked });
+    try params.append(gpa, .{ .int = now_ms });
+    try params.append(gpa, .{ .text = repo_key });
+    try params.append(gpa, .{ .text = state_open });
+    const host = try hostFilter(gpa, target, &params);
+    defer gpa.free(host);
+    const sql = try std.fmt.allocPrint(
+        gpa,
+        "update lanes set state = ?, updated_at_ms = ? where repo_key = ? and state = ? and {s}",
+        .{host},
+    );
+    defer gpa.free(sql);
+    try target.exec(sql, params.items);
 }
 
 /// Load the repo's open lane rows, newest activity first — the
@@ -429,7 +446,7 @@ pub fn parkAllOpenBestEffort(
     var manager = openManager(gpa, io, home_dir, store, host_id, "parkAllOpenBestEffort") orelse return;
     defer manager.deinit();
     const target = managerTarget(&manager);
-    parkAllOpen(&target, repo_key, nowMs(io)) catch |err| {
+    parkAllOpen(gpa, &target, repo_key, nowMs(io)) catch |err| {
         log.warn("lane_manifest.parkAllOpenBestEffort.failed err={s}", .{@errorName(err)});
     };
 }
@@ -550,7 +567,7 @@ test "markLaneState and parkAllOpen flip only the targeted rows" {
         try std.testing.expectEqual(@as(i64, 1000), row.updated_at_ms);
     }
 
-    try parkAllOpen(&target, "/repo", 3000);
+    try parkAllOpen(gpa, &target, "/repo", 3000);
     {
         var row = (try lookupLane(gpa, &target, "/repo/wt/b")) orelse return error.TestFailed;
         defer row.deinit(gpa);
@@ -829,6 +846,38 @@ test "host filter hides another machine's manifest rows in a shared store" {
         var row = (try lookupLane(gpa, &aliased, "/repo/wt/a")) orelse return error.TestFailed;
         defer row.deinit(gpa);
         try std.testing.expectEqualStrings("/repo/wt/a", row.worktree_path);
+    }
+}
+
+// Review P2-1: the shutdown sweep selects by repo_key, so without a host
+// predicate a clean exit on host B would park host A's open lanes and break
+// A's crash recovery on the next launch.
+test "parkAllOpen leaves another machine's open lane open" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var conn = try db.Connection.open(":memory:", .{});
+    defer conn.close();
+    try createRemoteStyleManifest(&conn);
+    const local = SqliteTarget{ .conn = &conn, .io = io, .host_id = "host-a", .host_aliases = &.{"host-a"} };
+    const foreign = SqliteTarget{ .conn = &conn, .io = io, .host_id = "host-b", .host_aliases = &.{"host-b"} };
+
+    try upsertLane(gpa, &local, .{ .worktree_path = "/repo/wt/a", .repo_key = "/repo", .session_id = null, .title = null, .state = state_open, .now_ms = 1000 });
+    try upsertLane(gpa, &foreign, .{ .worktree_path = "/repo/wt/b", .repo_key = "/repo", .session_id = null, .title = null, .state = state_open, .now_ms = 2000 });
+    try parkAllOpen(gpa, &local, "/repo", 3000);
+
+    {
+        var row = (try lookupLane(gpa, &local, "/repo/wt/a")) orelse return error.TestFailed;
+        defer row.deinit(gpa);
+        try std.testing.expectEqualStrings(state_parked, row.state);
+        try std.testing.expectEqual(@as(i64, 3000), row.updated_at_ms);
+    }
+    // Host B's row is still 'open': this machine's clean exit must not
+    // consume the crash signal the other machine needs.
+    {
+        var row = (try lookupLane(gpa, &foreign, "/repo/wt/b")) orelse return error.TestFailed;
+        defer row.deinit(gpa);
+        try std.testing.expectEqualStrings(state_open, row.state);
+        try std.testing.expectEqual(@as(i64, 2000), row.updated_at_ms);
     }
 }
 
