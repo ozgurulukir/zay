@@ -169,8 +169,8 @@ pub const Backend = struct {
         // guard's prefix compare would flag every `cd` — in-root ones included
         // — as an escape (#842). Let the shell restate the root in the same
         // form it will compare against: `cd` there in a subshell and keep its
-        // physical `pwd`. A root that cannot be entered keeps the literal, and
-        // the spawn then fails on the missing cwd as before.
+        // physical `pwd`. A root the shell cannot enter is refused loudly here:
+        // keeping the literal would silently reinstall the deny-all compare.
         //
         // The subshell leaves the command's start cwd untouched, and a forged
         // `builtin` cannot turn this into a weaker root: `sanitizeContainedEnv`
@@ -179,7 +179,7 @@ pub const Backend = struct {
         if (os.is_windows) {
             try out.appendSlice(gpa, "_zay_root=\"$(builtin cd -- \"");
             try appendShellEscaped(gpa, &out, project_root);
-            try out.appendSlice(gpa, "\" 2>/dev/null && builtin pwd -P || printf '%s' \"$_zay_root\")\";\n");
+            try out.appendSlice(gpa, "\" && builtin pwd -P)\" || { printf 'zay: cannot enter the workspace root; refusing to run\\n' >&2; exit 70; };\n");
         }
         try out.appendSlice(gpa, cd_guard_functions);
         try out.appendSlice(gpa, command);
@@ -850,7 +850,7 @@ test "contained bash cd guard preamble restates the root in the shell's own path
         u8,
         guarded,
         "_zay_root=\"C:\\\\pr\\$oj\";\n" ++
-            "_zay_root=\"$(builtin cd -- \"C:\\\\pr\\$oj\" 2>/dev/null && builtin pwd -P || printf '%s' \"$_zay_root\")\";\n" ++
+            "_zay_root=\"$(builtin cd -- \"C:\\\\pr\\$oj\" && builtin pwd -P)\" || { printf 'zay: cannot enter the workspace root; refusing to run\\n' >&2; exit 70; };\n" ++
             "readonly _zay_root;\n",
     ));
     try std.testing.expect(std.mem.endsWith(u8, guarded, "true"));
