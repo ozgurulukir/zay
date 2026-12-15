@@ -1610,19 +1610,17 @@ test "parseStreamChunk rejects a choices array closed by a brace instead of pani
 
 test "readStream rejects the fuzz crash input without panicking" {
     const gpa = std.testing.allocator;
-    // The exact crashing bytes are pinned in tests/fuzz/corpus/stream_parser/
-    // (replayed by the fuzz target). The essential frame is the malformed
-    // `choices` array closed by `}` instead of `]`; the fuzzer reached the
-    // panic through readStream → parseStreamChunk → parseChoicesArray →
-    // skipValue on these SSE bytes.
+    // The crashing frame is pinned in tests/fuzz/corpus/stream_parser/ as the
+    // minimal text form (replayed by the fuzz target): a malformed `choices`
+    // array closed by `}` instead of `]`. The fuzzer reached the panic
+    // through readStream → parseStreamChunk → parseChoicesArray → skipValue
+    // on these SSE bytes.
     var reader: std.Io.Reader = .fixed("data: {\"choices\":[{}}\n\n");
     var sequence: u64 = 0;
-    if (readStream(gpa, &reader, ai.streamNoop(), .{ .id_seq = &sequence })) |turn_value| {
-        var turn = turn_value;
-        turn.deinit(gpa);
-    } else |err| {
-        try std.testing.expect(err != error.OutOfMemory);
-    }
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        readStream(gpa, &reader, ai.streamNoop(), .{ .id_seq = &sequence }),
+    );
 }
 
 test "parseStreamChunk keeps valid choices and neighbouring malformed shapes panic-free" {
