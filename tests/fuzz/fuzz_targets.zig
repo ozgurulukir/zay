@@ -47,6 +47,9 @@ fn encodeSeed(comptime raw: []const u8) [4 + raw.len]u8 {
 // not at a comptime temporary.
 const stream_parser_seed = encodeSeed(@embedFile("corpus/stream_parser/seed.txt"));
 const stream_parser_chunk_seed = encodeSeed(@embedFile("corpus/stream_parser/chunk.json"));
+// Regression seed from the scheduled fuzz crash (issue 844): a choices array
+// closed by `}` instead of `]` reached std.json.Scanner.skipValue's unreachable.
+const stream_parser_crash_seed = encodeSeed(@embedFile("corpus/stream_parser/crash_object_end.txt"));
 const responses_events_seed = encodeSeed(@embedFile("corpus/responses_events/seed.txt"));
 const responses_events_name_seed = encodeSeed(@embedFile("corpus/responses_events/event_name.txt"));
 const responses_events_usage_seed = encodeSeed(@embedFile("corpus/responses_events/usage_event.json"));
@@ -62,6 +65,7 @@ const session_serialize_blocks_seed = encodeSeed(@embedFile("corpus/session_seri
 const stream_parser_corpus = [_][]const u8{
     &stream_parser_seed,
     &stream_parser_chunk_seed,
+    &stream_parser_crash_seed,
 };
 const responses_events_corpus = [_][]const u8{
     &responses_events_seed,

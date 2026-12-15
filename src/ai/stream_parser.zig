@@ -351,7 +351,7 @@ pub fn parseStreamChunk(
         } else if (std.mem.eql(u8, key, "usage")) {
             try parseUsageValue(&scanner, &change.usage);
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(&scanner);
         }
     }
     return change;
@@ -391,7 +391,7 @@ fn parseUsageObject(scanner: *Scanner) !ai.Usage {
         } else if (std.mem.eql(u8, key, "completion_tokens_details")) {
             reasoning_tokens = try parseNestedInteger(scanner, "reasoning_tokens");
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
         }
     }
     return .{
@@ -411,7 +411,7 @@ fn parseUsageObject(scanner: *Scanner) !ai.Usage {
 fn parseNestedInteger(scanner: *Scanner, field_name: []const u8) !i64 {
     const peeked = try scanner.peekNextTokenType();
     if (peeked != .object_begin) {
-        try scanner.skipValue();
+        try skipScannerValue(scanner);
         return 0;
     }
     try expectObjectBegin(scanner);
@@ -420,7 +420,7 @@ fn parseNestedInteger(scanner: *Scanner, field_name: []const u8) !i64 {
         if (std.mem.eql(u8, key, field_name)) {
             value = try nextInteger(scanner);
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
         }
     }
     return value;
@@ -443,7 +443,7 @@ fn parseChoicesArray(
             return;
         }
         if (saw_first) {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
             continue;
         }
         try expectObjectBegin(scanner);
@@ -466,7 +466,7 @@ fn parseChoiceObject(
         } else if (std.mem.eql(u8, key, "finish_reason")) {
             try parseFinishReasonValue(gpa, scanner, change);
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
         }
     }
 }
@@ -479,7 +479,7 @@ fn parseChoiceObject(
 fn parseFinishReasonValue(gpa: std.mem.Allocator, scanner: *Scanner, change: *ChunkChange) !void {
     const peeked = try scanner.peekNextTokenType();
     if (peeked != .string and peeked != .null) {
-        try scanner.skipValue();
+        try skipScannerValue(scanner);
         return;
     }
     var buf: std.ArrayList(u8) = .empty;
@@ -513,7 +513,7 @@ fn parseDeltaObject(
             switch (stream.response_policy.fieldKind(key)) {
                 .text => try parseTextValue(gpa, scanner, key, .text, content, reasoning, stream, change),
                 .reasoning => try parseTextValue(gpa, scanner, key, .reasoning, content, reasoning, stream, change),
-                .ignore => try scanner.skipValue(),
+                .ignore => try skipScannerValue(scanner),
             }
         }
     }
@@ -654,7 +654,7 @@ fn parseToolCallObject(
         } else if (std.mem.eql(u8, key, "function")) {
             try parseToolCallFunction(gpa, scanner, &pending, &has_pending_name, &has_pending_arguments);
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
         }
     }
 
@@ -785,9 +785,24 @@ fn parseToolCallFunction(
                 has_pending_arguments.* = true;
             }
         } else {
-            try scanner.skipValue();
+            try skipScannerValue(scanner);
         }
     }
+}
+
+/// Skip one JSON value without ever reaching `std.json.Scanner.skipValue`'s
+/// `unreachable` arm. Malformed upstream bytes can leave the scanner peeking a
+/// non-value token (`.object_end`, `.array_end`, `.end_of_document`) where a
+/// value belongs, e.g. a `choices` array closed by `}` instead of `]`; std
+/// treats that as an impossible caller error and panics. The parser's own
+/// vocabulary is `error.UnexpectedToken`, so fail closed with it instead.
+fn skipScannerValue(scanner: *Scanner) !void {
+    const token_type = try scanner.peekNextTokenType();
+    switch (token_type) {
+        .object_end, .array_end, .end_of_document => return error.UnexpectedToken,
+        else => {},
+    }
+    try scanner.skipValue();
 }
 
 fn expectObjectBegin(scanner: *Scanner) !void {
@@ -1573,4 +1588,74 @@ test "parseStreamChunk rejects >64 collided tool-call IDs instead of panicking" 
         error.TooManyToolCalls,
         parseStreamChunk(gpa, overflow_chunk, &content, &reasoning, &stream),
     );
+}
+
+test "parseStreamChunk rejects a choices array closed by a brace instead of panicking in skipValue" {
+    const gpa = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(gpa);
+    var reasoning: std.ArrayList(u8) = .empty;
+    defer reasoning.deinit(gpa);
+    var stream: ToolCallStream = .{};
+    defer stream.deinit(gpa);
+
+    // The array is still open when `}` closes the outer object. The scanner
+    // peeks `.object_end` at the next value slot; skipValue rejects non-value
+    // tokens in std.json instead of reaching its `unreachable` arm.
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        parseStreamChunk(gpa, "{\"choices\":[{}}", &content, &reasoning, &stream),
+    );
+}
+
+test "readStream rejects the fuzz crash input without panicking" {
+    const gpa = std.testing.allocator;
+    // The crashing frame is pinned in tests/fuzz/corpus/stream_parser/ as the
+    // minimal text form (replayed by the fuzz target): a malformed `choices`
+    // array closed by `}` instead of `]`. The fuzzer reached the panic
+    // through readStream → parseStreamChunk → parseChoicesArray → skipValue
+    // on these SSE bytes.
+    var reader: std.Io.Reader = .fixed("data: {\"choices\":[{}}\n\n");
+    var sequence: u64 = 0;
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        readStream(gpa, &reader, ai.streamNoop(), .{ .id_seq = &sequence }),
+    );
+}
+
+test "parseStreamChunk keeps valid choices and neighbouring malformed shapes panic-free" {
+    const gpa = std.testing.allocator;
+    const valid = [_][]const u8{
+        "{\"choices\":[{}]}",
+        "{\"choices\":[{\"delta\":{}},{}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"x\"}},42]}",
+    };
+    for (valid) |input| {
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(gpa);
+        var reasoning: std.ArrayList(u8) = .empty;
+        defer reasoning.deinit(gpa);
+        var stream: ToolCallStream = .{};
+        defer stream.deinit(gpa);
+        _ = try parseStreamChunk(gpa, input, &content, &reasoning, &stream);
+    }
+
+    const malformed = [_][]const u8{
+        "{\"choices\":[{}}",
+        "{\"choices\":[{\"delta\":{}}",
+        "{\"choices\":[{\"delta\":{}}]}",
+        "{\"choices\":[{\"x\":{}}]",
+    };
+    for (malformed) |input| {
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(gpa);
+        var reasoning: std.ArrayList(u8) = .empty;
+        defer reasoning.deinit(gpa);
+        var stream: ToolCallStream = .{};
+        defer stream.deinit(gpa);
+        _ = parseStreamChunk(gpa, input, &content, &reasoning, &stream) catch |err| {
+            try std.testing.expect(err != error.OutOfMemory);
+            continue;
+        };
+    }
 }
