@@ -394,9 +394,11 @@ fn nowMs(io: std.Io) i64 {
 // Startup/shutdown surfaces that lack a live runtime. Each opens a short-lived
 // manager through the CONFIGURED store (INV-BACKEND) and turns every failure
 // into a `warn` — enrichment must never fail its caller, so none of these
-// propagate errors. `fallback_ok = true` mirrors session creation: if a
-// configured remote store is unreachable at startup/shutdown, the session
-// itself was created in the local fallback DB, so the pin belongs there too.
+// propagate errors. `fallback_ok` mirrors session creation: it must be true
+// only when the session itself landed in the local fallback DB. A run whose
+// session is remote must not degrade to local SQLite — sweeping a store that
+// holds none of this run's rows would leave the remote `open` rows behind and
+// manufacture a false crash-recovery signal on the next launch.
 
 fn openManager(
     gpa: std.mem.Allocator,
@@ -404,13 +406,14 @@ fn openManager(
     home_dir: []const u8,
     store: session_mod.SessionStore,
     host_id: []const u8,
+    fallback_ok: bool,
     comptime op_name: []const u8,
 ) ?session_mod.SessionManager {
     if (home_dir.len == 0) {
         log.warn("lane_manifest." ++ op_name ++ ".failed err=NoHomeDir", .{});
         return null;
     }
-    return session_mod.SessionManager.initStore(gpa, io, home_dir, store, host_id, true) catch |err| {
+    return session_mod.SessionManager.initStore(gpa, io, home_dir, store, host_id, fallback_ok) catch |err| {
         log.warn("lane_manifest." ++ op_name ++ ".failed err={s}", .{@errorName(err)});
         return null;
     };
@@ -425,8 +428,9 @@ pub fn recordDriverPin(
     host_id: []const u8,
     repo_key: []const u8,
     session_id: []const u8,
+    fallback_ok: bool,
 ) void {
-    var manager = openManager(gpa, io, home_dir, store, host_id, "recordDriverPin") orelse return;
+    var manager = openManager(gpa, io, home_dir, store, host_id, fallback_ok, "recordDriverPin") orelse return;
     defer manager.deinit();
     const target = managerTarget(&manager);
     upsertDriverPin(&target, repo_key, session_id, nowMs(io)) catch |err| {
@@ -442,8 +446,22 @@ pub fn parkAllOpenBestEffort(
     home_dir: []const u8,
     host_id: []const u8,
     repo_key: []const u8,
+    fallback_ok: bool,
 ) void {
-    var manager = openManager(gpa, io, home_dir, store, host_id, "parkAllOpenBestEffort") orelse return;
+    var manager = openManager(gpa, io, home_dir, store, host_id, fallback_ok, "parkAllOpenBestEffort") orelse {
+        // Only a refused fallback leaves rows behind: say what it costs.
+        if (fallback_ok or home_dir.len == 0) return;
+        log.warn("lane_manifest.parkAllOpenBestEffort.skipped this run's open lanes stay 'open'; a later crash in this repo may offer them as recovery", .{});
+        // A session store switched mid-run to a local-backed project still
+        // wrote its rows to local SQLite; park those as before.
+        var local = openManager(gpa, io, home_dir, store, host_id, true, "parkAllOpenBestEffort.local") orelse return;
+        defer local.deinit();
+        const local_target = managerTarget(&local);
+        parkAllOpen(gpa, &local_target, repo_key, nowMs(io)) catch |err| {
+            log.warn("lane_manifest.parkAllOpenBestEffort.failed err={s}", .{@errorName(err)});
+        };
+        return;
+    };
     defer manager.deinit();
     const target = managerTarget(&manager);
     parkAllOpen(gpa, &target, repo_key, nowMs(io)) catch |err| {

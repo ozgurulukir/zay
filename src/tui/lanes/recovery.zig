@@ -204,8 +204,9 @@ pub fn recordStartupDriverPin(
     host_id: []const u8,
     repo_key: []const u8,
     writer: *session_mod.SessionWriter,
+    fallback_ok: bool,
 ) void {
-    lane_manifest.recordDriverPin(gpa, io, store, home_dir, host_id, repo_key, writer.session.id.slice());
+    lane_manifest.recordDriverPin(gpa, io, store, home_dir, host_id, repo_key, writer.session.id.slice(), fallback_ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +268,8 @@ pub fn claimRecoveredLanes(
         return null;
     };
     defer manager.deinit();
-    manager.addHostAliasesFromEnv(env_map) catch {};
+    manager.addHostAliasesFromEnv(env_map) catch |err|
+        log.warn("lane.recovery.host_aliases_failed err={s}", .{@errorName(err)});
     var target = lane_manifest.managerTarget(&manager);
     const rows = lane_manifest.loadOpenRows(gpa, &target, repo_key) catch |err| {
         log.warn("lane.recovery.manifest_read_failed err={s}", .{@errorName(err)});
@@ -484,28 +486,41 @@ fn resolveDriverPinWithTarget(
     // `driver_pins` has no host_id column: a foreign machine with the same
     // repo key can overwrite the pin in a shared remote DB. The resumed
     // session's host is the ownership proof (INV-HOST-ID).
-    if (check_host and !(try pinSessionIsLocal(manager, target, pin))) {
-        log.warn("lane.recovery.pin_foreign_host", .{});
-        return null;
+    if (check_host) {
+        const host = try pinSessionHost(manager, target, pin);
+        if (host == .foreign) {
+            log.warn("lane.recovery.pin_foreign_host session={s}", .{pin});
+            return null;
+        }
+        if (host == .unreadable) {
+            // Not a well-formed ownership answer: say so instead of blaming
+            // another machine.
+            log.warn("lane.recovery.pin_host_unreadable session={s}", .{pin});
+            return null;
+        }
     }
     return try gpa.dupe(u8, pin);
 }
 
-/// True when the pinned session belongs to this physical machine. Local
+const PinSessionHost = enum { local, foreign, unreadable };
+
+/// Whether the pinned session belongs to this physical machine. Local
 /// stores cannot hold foreign sessions by construction, so the production
 /// caller skips this query there. Remote rows are checked against the bounded
 /// alias set; a legacy NULL `host_id` (pre-v8 writer) is treated as local,
-/// matching the `lanes` read filter. A query failure is an ERROR, not false,
-/// so a broken remote store can never be read as "no pin" (review P2-2/P3).
-fn pinSessionIsLocal(manager: *session_mod.SessionManager, target: anytype, session_id: []const u8) !bool {
+/// matching the `lanes` read filter. A query failure is an ERROR, not a
+/// verdict, so a broken remote store can never be read as "no pin" (review
+/// P2-2/P3); a structurally unexpected result (no row, missing cell,
+/// non-text column) is `.unreadable` so the caller logs the real cause.
+fn pinSessionHost(manager: *session_mod.SessionManager, target: anytype, session_id: []const u8) !PinSessionHost {
     var result = try target.query("select host_id from sessions where id = ?", &.{.{ .text = session_id }});
     defer result.deinit();
-    if (result.rows.len == 0) return false;
-    const value = result.get(0, 0) orelse return false;
+    if (result.rows.len == 0) return .unreadable;
+    const value = result.get(0, 0) orelse return .unreadable;
     return switch (value) {
-        .text => |host| backend_mod.isHostAlias(host, manager.host_aliases.items),
-        .null => true,
-        else => false,
+        .text => |host| if (backend_mod.isHostAlias(host, manager.host_aliases.items)) .local else .foreign,
+        .null => .local,
+        else => .unreadable,
     };
 }
 

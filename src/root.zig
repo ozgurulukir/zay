@@ -348,13 +348,18 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // parse.zig loadInto). takeDiagnostics above already detached the
     // gpa-owned diagnostics, so this only tears down the arena. Ordering is
     // pinned by the tui arena-hand-off regression test.
+    //
+    // The manifest must follow the store the session actually landed in. A
+    // remote session that silently degrades to the local fallback would park
+    // (and pin) in a store that holds none of this run's rows.
+    const manifest_fallback_ok = agent_runtime.session_writer.manager.backend.kind == .local_sqlite;
     {
         errdefer load_result.deinit(gpa);
 
         // Record this run's driver session so the NEXT launch resumes it. The
         // session row is already inserted synchronously by initSession; the pin
         // is kept fresh mid-run by installRuntime (via recovery.syncDriverPin).
-        lane_recovery.recordStartupDriverPin(runtime_gpa, init.io, db_store, home_dir, host_id, cwd, &agent_runtime.session_writer);
+        lane_recovery.recordStartupDriverPin(runtime_gpa, init.io, db_store, home_dir, host_id, cwd, &agent_runtime.session_writer, manifest_fallback_ok);
 
         try tui.run(init, agent_runtime, load_result.config, load_result.arena_state, tui_gpa, host_id, recovered);
     }
@@ -363,7 +368,7 @@ pub fn run(init: std.process.Init, gpa: std.mem.Allocator) !void {
     // later can only mean "open when the crash hit" — never a lane from an
     // older, cleanly-finished run. Best-effort. Must run while `db_store`'s
     // config-backed strings are still alive (before load_result.deinit).
-    session.lane_manifest.parkAllOpenBestEffort(runtime_gpa, init.io, db_store, home_dir, host_id, cwd);
+    session.lane_manifest.parkAllOpenBestEffort(runtime_gpa, init.io, db_store, home_dir, host_id, cwd, manifest_fallback_ok);
     load_result.deinit(gpa);
 
     // Data loss outranks a tidy exit: if session teardown could not persist
