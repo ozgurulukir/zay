@@ -1,0 +1,6 @@
+:{"content":"Hello","reasoning":"check"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"command\":\"echo 1\"}"}}]}}]}
+
+data: {"choices":[{}}M ë UÄa¥SbR¾m«bKÙ-Š}3,›üåzã@4L«‹
+á«°G€Éeq«‹øoRZÀwÉéŒ…/£‚v*ÄjÜt+5šïL6&<fÍÓù­A„q4¼SWğjIÉÏi„¾Î°İòXI¬fİ[ˆàOXBPCá
