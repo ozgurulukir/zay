@@ -6,8 +6,20 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-16
+
+### Added
+- TUI: cap transcript growth at a configurable retained-row limit (default 2000, `max_messages = 0` disables) with stable `base_index` addressing, so selection, search, hover, and streaming patches never shift under the user (#823, #830). A new config knob sets the cap; retained-only search is documented (#832, #833, #837).
+- Tools: collapse repeated lines in foreground shell observations so duplicate reprints do not flood the transcript (#841).
+
 ### Fixed
-- Security/TUI: drop `file://` from the links picker's open-scheme allow-list so it enforces the same `http:`/`https:`/`mailto:` policy as OSC 8 hyperlink emission (#814). A transcript is untrusted content (LLM/tool output); opening a `file://` link reached OS file associations that can execute with no confirmation. Local files remain openable directly from the terminal.
+- Session: route the lane crash-recovery manifest through the configured backend instead of always writing the local `sessions.sqlite` (#846, #848). With `turso_http`, `d1_http`, or `zay_service`, session rows live remotely while local FKs rejected remote session ids, so driver-pin writes failed with `lane_manifest.upsertDriverPin.failed err=ConstraintFailed` on every session switch and startup never saw the pin. `lanes.host_id` is now stamped on writes and filtered on reads (legacy NULL host reads as local); the best-effort contract, git-as-authority claim, and shutdown sweep semantics are preserved, and the sweep stays on the store the run actually wrote to.
+- Security/TUI: drop `file://` from the links picker's open-scheme allow-list so it enforces the same `http:`/`https:`/`mailto:` policy as OSC 8 hyperlink emission (#814, #820). A transcript is untrusted content (LLM/tool output); opening a `file://` link reached OS file associations that can execute with no confirmation. Local files remain openable directly from the terminal.
+- Tools: make Windows path confinement form- and case-aware: restate the cd-guard root in the shell's own path form, compare `sanitizePath` boundaries case-insensitively, and refuse to run when the guard root cannot be restated (#847). Exported shell functions are stripped from contained environments (#847).
+- AI: fail closed on close tokens in the stream parser's `skipValue`, so malformed chunk tails cannot skip past frame boundaries (#849).
+- Search: never index Zay's own `.zay` state directory in `@`-search file indexing (#831).
+- Background completions: strip ANSI, collapse reprints, and hard-cap completion notices so busy output cannot flood the transcript (#835, #836).
+- TUI: keep the selected-message dim cue under search/selection overlays via one cell-style seam, and clear retained search highlights on new turns (#834).
 
 ## [0.13.0] - 2026-12-09
 
@@ -285,7 +297,8 @@ See the [GitHub releases](https://github.com/ozgurulukir/zay/releases) and git
 history for prior changes. Older entries are not yet backfilled in this file
 (TODO: backfill from release notes).
 
-[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ozgurulukir/zay/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/ozgurulukir/zay/releases/tag/v0.13.1
 [0.13.0]: https://github.com/ozgurulukir/zay/releases/tag/v0.13.0
 [0.12.5]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.5
 [0.12.4]: https://github.com/ozgurulukir/zay/releases/tag/v0.12.4
