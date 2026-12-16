@@ -74,7 +74,7 @@ fn beginTurnCancel(app: *App) bool {
         log.warn("interrupt: async cancel job unavailable (OOM); converging synchronously", .{});
         return false;
     };
-    job.* = .{ .io = app.getIo(), .future = future };
+    job.* = .{ .io = app.io, .future = future };
     thread.cancel_job = job;
     if (app.io.concurrent(turn_cancel.TurnCancelJob.run, .{job})) |task| {
         job.task = task;
@@ -98,7 +98,7 @@ pub fn discardAbandonedTurn(app: *App, lane: *Thread) void {
         // this is near-instant; on a hung connection it forces the OS
         // read to abort. Only reached from synchronous callers (spawn
         // fallback, `lane cancel`, model switch) — ESC uses the async job.
-        _ = future.cancel(app.getIo());
+        _ = future.cancel(app.io);
         lane.turn_future = null;
     }
     discardStrandedEvents(app, lane);
@@ -308,7 +308,7 @@ pub fn formatNoProviderMessage(app: *App) ![]u8 {
 }
 
 pub fn resetTurnState(app: *App, lane: *Thread) void {
-    lane.turn_view.reset(app.getIo());
+    lane.turn_view.reset(app.io);
     app.metrics.loading_frame = 0;
     // A fresh turn invalidates the previous turn's failure record.
     if (lane.turn_failed) |old| {
@@ -319,7 +319,7 @@ pub fn resetTurnState(app: *App, lane: *Thread) void {
     // has made no progress yet, so anchor the activity clock now (a worker
     // is legitimately silent while its first model request is in flight)
     // and reset the tool-call tally + stall-warning latch.
-    lane.last_activity_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+    lane.last_activity_ms = std.Io.Clock.now(.awake, app.io).toMilliseconds();
     lane.turn_tool_calls = 0;
     lane.stall_warned = false;
     lane.last_stall_warn_ms = 0;
@@ -373,13 +373,13 @@ fn spawnTurn(app: *App, lane: *Thread, opts: SpawnOpts) !void {
     // active turn with no worker future to converge it.
     errdefer {
         lane.turn.reset();
-        lane.turn_view.reset(app.getIo());
+        lane.turn_view.reset(app.io);
     }
     if (opts.prompt) |prompt| lane.worker_context.?.pending_prompt.set(prompt);
     // Drop the slot's claim WITHOUT freeing on spawn failure: the bytes are
     // still the caller's, and its errdefer frees them exactly once.
     errdefer lane.worker_context.?.pending_prompt.slot = null;
-    lane.turn_future = try app.getIo().concurrent(agent_worker.runAgentTurn, .{
+    lane.turn_future = try app.io.concurrent(agent_worker.runAgentTurn, .{
         lane.agent.?,
         lane.liveRuntime(),
         &lane.worker_context.?,
@@ -496,7 +496,7 @@ pub fn applyAgentEvent(app: *App, lane: *Thread, event: agent_mod.Agent.Event) !
     // clock `lane read`/`await`/`list` use to detect a stalled worker (one
     // blocked in a hung read emits nothing), clear the stall-warning latch
     // (progress resumed), and tally tool calls.
-    lane.last_activity_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+    lane.last_activity_ms = std.Io.Clock.now(.awake, app.io).toMilliseconds();
     lane.stall_warned = false;
     lane.last_stall_warn_ms = 0;
     const now_ms = lane.last_activity_ms;
@@ -663,7 +663,7 @@ test "resetTurnState clears the failure record and turn counters" {
     try std.testing.expectEqual(@as(u32, 0), lane.turn_tool_calls);
     try std.testing.expect(!lane.stall_warned);
     // The activity clock re-anchored to now, not to the stale 0.
-    const now_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+    const now_ms = std.Io.Clock.now(.awake, app.io).toMilliseconds();
     try std.testing.expect(lane.last_activity_ms <= now_ms);
 }
 

@@ -300,7 +300,7 @@ pub fn startModelLoad(self: *App, catalog: ModelCatalog, merge: bool) !void {
         },
         .configured = configured,
         .include_locals = catalog == .connected_provider,
-        .codex_signed_in = self.isCodexSignedIn(),
+        .codex_signed_in = self.codex_signed_in,
         .session_id = try ownedSessionId(self),
     };
     errdefer if (job.session_id.len > 0) self.gpa.free(job.session_id);
@@ -926,7 +926,7 @@ pub fn startProviderModelLoad(self: *App, provider: config_mod.Provider, key: []
         .catalog = .single_provider,
         .configured = configured,
         .include_locals = false,
-        .codex_signed_in = self.isCodexSignedIn(),
+        .codex_signed_in = self.codex_signed_in,
         .session_id = try ownedSessionId(self),
     };
     errdefer if (job.session_id.len > 0) self.gpa.free(job.session_id);
@@ -1231,12 +1231,12 @@ pub fn reloadModelCatalog(self: *App, catalog: ModelCatalog) !void {
         .connected_provider => {
             if (shouldLoadConfiguredCompatibleCatalog(self)) {
                 loadCompatibleCatalog(self) catch |err| {
-                    if (!self.isCodexSignedIn()) return err;
+                    if (!self.codex_signed_in) return err;
                     log.warn("compatible.models.failed err={s}", .{@errorName(err)});
                 };
             }
             try loadLocalCompatibleCatalogs(self);
-            if (self.isCodexSignedIn()) try loadCodexStaticCatalog(self);
+            if (self.codex_signed_in) try loadCodexStaticCatalog(self);
         },
         .openai_codex => try loadCodexStaticCatalog(self),
     }
@@ -2103,9 +2103,34 @@ test "provider setup state has a single owner behind ProviderState" {
     var app = try tui.App.init(std.testing.io, gpa, &agent);
     defer app.deinit();
 
-    // Pointer identity: the accessors must return the ProviderState-owned
-    // storage itself, so the picker/key-input fold cannot silently regress
-    // into split storage in PickerStates/InputBuffers (#828).
-    try std.testing.expectEqual(@as(*provider_picker.State, &app.provider_state.picker), app.getProviderPicker());
-    try std.testing.expectEqual(@as(*std.ArrayList(u8), &app.provider_state.key_input), app.getProviderKeyInput());
+    // #828 fold invariant, driven through the production wiring (not
+    // self-comparisons): ProviderPicker.handle feeds its FormField from
+    // &app.provider_state.key_input / &app.provider_state.picker.key_dirty
+    // and clipboard paste appends to the same key_input field, so edits
+    // must land in provider_state — never in split storage reintroduced
+    // into PickerStates/InputBuffers. PickerStates/InputBuffers hold no
+    // provider-picker/key_input fields today (app_state.zig), so the only
+    // way this regresses is a production site pointing elsewhere, which
+    // the mutations below catch: typing through handleCommandKey and
+    // pasting through pasteToFocusedInput must both be visible in
+    // provider_state.picker/key_input.
+    const command_router = @import("command_router.zig");
+    const clipboard_helper = @import("clipboard_helper.zig");
+
+    app.mode = .provider_picker;
+    app.provider_state.picker.stage = .form;
+
+    // Typing path: a printable key feeds the form field, appends to
+    // key_input and marks picker.key_dirty.
+    try std.testing.expect(try command_router.handleCommandKey(&app, .{ .codepoint = 's' }));
+    try std.testing.expectEqualStrings("s", app.provider_state.key_input.items);
+    try std.testing.expect(app.provider_state.picker.key_dirty);
+
+    // Paste path: appends to the SAME key_input storage and also marks
+    // picker.key_dirty (paste bypasses ProviderPicker.handle).
+    app.provider_state.key_input.clearRetainingCapacity();
+    app.provider_state.picker.key_dirty = false;
+    try clipboard_helper.pasteToFocusedInput(&app, "sk-proj");
+    try std.testing.expectEqualStrings("sk-proj", app.provider_state.key_input.items);
+    try std.testing.expect(app.provider_state.picker.key_dirty);
 }

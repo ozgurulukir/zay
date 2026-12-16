@@ -46,7 +46,7 @@ const nextIndex = tui.nextIndex;
 /// Top-level dispatch: routes a key to the per-mode handler for the current
 /// `App.mode`. Returns true when visible state changed (caller redraws).
 pub fn handleCommandKey(app: *App, key: vaxis.Key) !bool {
-    return switch (app.getMode()) {
+    return switch (app.mode) {
         .provider_picker => try ProviderPicker.handle(app, key),
         .model_picker => try ModelPicker.handle(app, key),
         .session_picker => try SessionPicker.handle(app, key),
@@ -78,29 +78,29 @@ pub fn handleCommandKey(app: *App, key: vaxis.Key) !bool {
 const TreePicker = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
         if (key.matches(vaxis.Key.up, .{})) {
-            app.getTreeState().moveUp();
+            app.pickers.tree.moveUp();
             return true;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            app.getTreeState().moveDown();
+            app.pickers.tree.moveDown();
             return true;
         }
         if (key.matches(vaxis.Key.left, .{})) {
             const filter = try app.peekPaletteInput();
             defer app.gpa.free(filter);
-            try app.getTreeState().cycleFilter(filter, false);
+            try app.pickers.tree.cycleFilter(filter, false);
             return true;
         }
         if (key.matches(vaxis.Key.right, .{})) {
             const filter = try app.peekPaletteInput();
             defer app.gpa.free(filter);
-            try app.getTreeState().cycleFilter(filter, true);
+            try app.pickers.tree.cycleFilter(filter, true);
             return true;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
             const filter = try app.peekPaletteInput();
             defer app.gpa.free(filter);
-            try app.getTreeState().toggleFoldSelected(filter);
+            try app.pickers.tree.toggleFoldSelected(filter);
             return true;
         }
         return false;
@@ -205,11 +205,11 @@ pub fn submitPlugins(app: *App) !bool {
 /// Provider picker mode (provider list + API-key setup form).
 const ProviderPicker = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
-        if (app.getProviderPicker().stage == .form) {
-            app.getProviderPicker().form_error = null;
+        if (app.provider_state.picker.stage == .form) {
+            app.provider_state.picker.form_error = null;
             var field = FormField{
-                .buf = app.getProviderKeyInput(),
-                .dirty = &app.getProviderPicker().key_dirty,
+                .buf = &app.provider_state.key_input,
+                .dirty = &app.provider_state.picker.key_dirty,
             };
             return switch (try field.feed(app.gpa, key)) {
                 .consumed => true,
@@ -219,7 +219,7 @@ const ProviderPicker = struct {
         }
         const filter = try app.peekPaletteInput();
         defer app.gpa.free(filter);
-        return app.getProviderPicker().handleKey(key, app.isCodexSignedIn(), filter);
+        return app.provider_state.picker.handleKey(key, app.codex_signed_in, filter);
     }
 };
 
@@ -230,7 +230,7 @@ const ProviderPicker = struct {
 /// selection through filtered entries.
 const ModelPicker = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
-        const models = app.getModels();
+        const models = &app.pickers.models;
         if (key.matches(vaxis.Key.left, .{})) {
             models.model_column = models.model_column.previous();
             return true;
@@ -289,7 +289,7 @@ const SessionPicker = struct {
 
         if (key.matches('a', .{ .ctrl = true })) {
             app.toggleResumeGroupBy();
-            app.setResumeSelection(0);
+            app.nav.resume_selection = 0;
             app.resumeClearFolds();
             try app.reloadResumeSessions();
             return true;
@@ -297,7 +297,7 @@ const SessionPicker = struct {
         if (key.matches(vaxis.Key.tab, .{})) {
             // In project mode, tab folds/unfolds the selected project.
             // In date mode, tab is a no-op (no folding by date).
-            if (app.getResumeGroupBy() == .project) try app.toggleSelectedResumeProject();
+            if (app.nav.resume_group_by == .project) try app.toggleSelectedResumeProject();
             return true;
         }
         if (key.matches('d', .{})) {
@@ -309,14 +309,14 @@ const SessionPicker = struct {
             return true;
         }
         if (key.matches(vaxis.Key.up, .{})) {
-            const next = previousIndex(app.getResumeSelection(), try app.visibleResumeCount());
-            app.setResumeSelection(next);
+            const next = previousIndex(app.nav.resume_selection, try app.visibleResumeCount());
+            app.nav.resume_selection = next;
             app.syncResumeListCursor();
             return true;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            const next = nextIndex(app.getResumeSelection(), try app.visibleResumeCount());
-            app.setResumeSelection(next);
+            const next = nextIndex(app.nav.resume_selection, try app.visibleResumeCount());
+            app.nav.resume_selection = next;
             app.syncResumeListCursor();
             return true;
         }
@@ -381,19 +381,19 @@ const SessionPicker = struct {
 const Lanes = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
         if (key.matches(vaxis.Key.up, .{})) {
-            if (app.getLanesSelection() > 0) {
-                app.setLanesSelection(app.getLanesSelection() - 1);
+            if (app.nav.lanes_selection > 0) {
+                app.nav.lanes_selection = app.nav.lanes_selection - 1;
             }
             return true;
         }
         if (key.matches(vaxis.Key.down, .{})) {
             const count = app.laneEntryCount();
-            if (count > 0 and app.getLanesSelection() + 1 < count) {
-                app.setLanesSelection(app.getLanesSelection() + 1);
+            if (count > 0 and app.nav.lanes_selection + 1 < count) {
+                app.nav.lanes_selection = app.nav.lanes_selection + 1;
             }
             return true;
         }
-        if (app.getLanesPurpose() == .manage) {
+        if (app.nav.lanes_purpose == .manage) {
             if (key.matches('m', .{}) or key.matches('m', .{ .shift = true })) {
                 app.mergeSelectedParked() catch |err| try app.reportLaneError(err);
                 return true;
@@ -421,13 +421,13 @@ const Lanes = struct {
 const CommandMenu = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
         if (key.matches(vaxis.Key.up, .{})) {
-            const next = previousIndex(app.getCommandSelection(), tui.commandMatchesCount(app));
-            app.setCommandSelection(next);
+            const next = previousIndex(app.nav.command_selection, tui.commandMatchesCount(app));
+            app.nav.command_selection = next;
             return true;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            const next = nextIndex(app.getCommandSelection(), tui.commandMatchesCount(app));
-            app.setCommandSelection(next);
+            const next = nextIndex(app.nav.command_selection, tui.commandMatchesCount(app));
+            app.nav.command_selection = next;
             return true;
         }
         return false;
@@ -466,7 +466,7 @@ const LinkPicker = struct {
         }
         if (key.matches('o', .{})) {
             if (app.pickers.links.selectedUrl()) |url| {
-                links_picker.openUrlInPlatform(app.gpa, app.getIo(), url) catch {};
+                links_picker.openUrlInPlatform(app.gpa, app.io, url) catch {};
             }
             app.pickers.links.reset(app.gpa);
             app.setMode(.normal);
@@ -573,7 +573,7 @@ pub const BlockNav = struct {
     pub fn handle(app: *App, key: vaxis.Key) !bool {
         // Copy selected message block or code block to clipboard.
         // 'c' copies first code block (falling back to message block); 'y' copies entire message block.
-        if (app.getBlockNav()) {
+        if (app.nav.block_nav) {
             if (key.matches('c', .{})) {
                 if (try clipboard_helper.copySelectedCodeBlock(app)) return true;
             } else if (key.matches('y', .{ .shift = true }) or key.matches('Y', .{})) {
@@ -654,13 +654,13 @@ pub const BlockNav = struct {
             return true;
         }
         if (key.matches(vaxis.Key.home, .{})) {
-            if (app.getBlockNav() or app.isInputEmpty()) {
+            if (app.nav.block_nav or app.isInputEmpty()) {
                 app.jumpTranscriptToTop();
                 return true;
             }
         }
         if (key.matches(vaxis.Key.end, .{})) {
-            if (app.getBlockNav() or app.isInputEmpty()) {
+            if (app.nav.block_nav or app.isInputEmpty()) {
                 app.jumpTranscriptToBottom();
                 return true;
             }
@@ -676,14 +676,14 @@ pub const BlockNav = struct {
         if (key.matches(vaxis.Key.down, .{})) {
             // Stepping down past the last block (when it can't scroll further)
             // re-enters the input and traps the cursor there again.
-            if (app.getBlockNav() and app.selectionIsLastMessage() and !app.selectedMessageCanScrollDown()) {
+            if (app.nav.block_nav and app.selectionIsLastMessage() and !app.selectedMessageCanScrollDown()) {
                 app.clearBlockNav();
-                app.setThreadAutoScroll(true);
+                app.thread.auto_scroll = true;
                 _ = try app.moveInputCursorVertical(.down);
                 return true;
             }
             const scrolled = app.navigateTranscript(.next);
-            app.setThreadAutoScroll(!scrolled and app.selectionIsLastMessage() and !app.selectedMessageIsLong());
+            app.thread.auto_scroll = !scrolled and app.selectionIsLastMessage() and !app.selectedMessageIsLong();
             return true;
         }
         return false;

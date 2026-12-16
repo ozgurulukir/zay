@@ -279,7 +279,7 @@ fn submitProviderPicker(app: *App) !bool {
         switch (action) {
             .connect_codex => provider_model.connectCodex(app) catch |err| try app.reportConnectionError(err),
             .sign_out_codex => {
-                if (app.isCodexSignedIn()) {
+                if (app.codex_signed_in) {
                     provider_model.signOutCodex(app) catch |err| try app.reportConnectionError(err);
                 } else {
                     provider_model.connectCodex(app) catch |err| try app.reportConnectionError(err);

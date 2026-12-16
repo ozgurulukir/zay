@@ -609,12 +609,36 @@ pub const App = struct {
     // --- Accessors for cross-module access (R1: event_router needs these).
     // Convention, not a language requirement: Zig puts no visibility on
     // struct fields, and direct `app.<field>` access is permitted and widely
-    // used (#298 tracks the facade's future). Pure read/write forwarding —
-    // prefer existing semantic methods when one fits. ----------
-
-    pub fn getIo(self: *const App) std.Io {
-        return self.io;
-    }
+    // used (#298 tracks the facade's future). Prefer existing semantic
+    // methods when one fits.
+    //
+    // Pass-through disposition (issue #850): a `get*`/`is*`/`set*` method
+    // that only forwards one sub-state field is deleted in favor of direct
+    // field access when the field is already the dominant access style.
+    // Deleted (direct field shown): getIo (-> io), getMode (-> mode),
+    // isPasting/setPasting (-> pasting), getTreeState (-> pickers.tree),
+    // getProviderPicker (-> provider_state.picker), getProviderKeyInput
+    // (-> provider_state.key_input), getModels (-> pickers.models),
+    // getResumeGroupBy (-> nav.resume_group_by),
+    // get/setResumeSelection, get/setLanesSelection, getLanesPurpose,
+    // get/setCommandSelection, get/setBlockNav (-> nav.*), setSplitMode
+    // (-> split_mode), getLanesChipRect (-> frame_geometry.lanes_chip_rect),
+    // getBackgroundModal (-> background_modal_state.modal), isCodexSignedIn
+    // (-> codex_signed_in), setThreadAutoScroll (-> thread.auto_scroll).
+    //
+    // Kept, because they derive, compute, or encapsulate a protocol:
+    // activePalette (returns &palette by pointer identity), drawnOverlayHeight
+    // (frame value with a help-picker fallback), inputWidget (vxfw widget()
+    // mutates its receiver), inputRealLength (method on the gap buffer),
+    // isNormalMode/isDiffViewerMode (named mode predicates), the at-search
+    // family (union-tag guards + results derivation), isInputEmpty,
+    // threadsCount, turnStateIsActive, queuedCount, transcriptHasSelection
+    // (named thread-state predicates), peekPaletteInput*/peekInput/
+    // peekCommentInput (allocation +
+    // concatenation), closeBackgroundModal/toggleResumeGroupBy (multi-field
+    // transitions), setMode/setModeKeepInput (input-pairing transitions),
+    // jumpTranscriptToTop/pageTranscript (transcript_nav operations).
+    // ----------
 
     pub fn inputWidget(self: *App) vxfw.Widget {
         return self.inputs.input.widget();
@@ -622,14 +646,6 @@ pub const App = struct {
 
     pub fn inputRealLength(self: *const App) usize {
         return self.inputs.input.buf.realLength();
-    }
-
-    pub fn isPasting(self: *const App) bool {
-        return self.pasting;
-    }
-
-    pub fn setPasting(self: *App, pasting: bool) void {
-        self.pasting = pasting;
     }
 
     pub fn isNormalMode(self: *const App) bool {
@@ -640,29 +656,9 @@ pub const App = struct {
         return self.mode == .diff_viewer;
     }
 
-    pub fn getMode(self: *const App) Mode {
-        return self.mode;
-    }
-
     pub fn drawnOverlayHeight(self: *const App) u16 {
         if (self.frame_geometry.drawn_overlay_height > 0) return self.frame_geometry.drawn_overlay_height;
         return help_picker.help_overlay_height;
-    }
-
-    pub fn getTreeState(self: *App) *tree_selector.TreeState {
-        return &self.pickers.tree;
-    }
-
-    pub fn getProviderPicker(self: *App) *provider_picker.State {
-        return &self.provider_state.picker;
-    }
-
-    pub fn getProviderKeyInput(self: *App) *std.ArrayList(u8) {
-        return &self.provider_state.key_input;
-    }
-
-    pub fn getModels(self: *App) *model_catalogue.ModelCatalogue {
-        return &self.pickers.models;
     }
 
     pub fn toggleResumeGroupBy(self: *App) void {
@@ -671,42 +667,6 @@ pub const App = struct {
             .project => .date,
             .date => .flat,
         };
-    }
-
-    pub fn getResumeGroupBy(self: *const App) app_state.NavState.ResumeGroupBy {
-        return self.nav.resume_group_by;
-    }
-
-    pub fn getResumeSelection(self: *const App) u32 {
-        return self.nav.resume_selection;
-    }
-
-    pub fn setResumeSelection(self: *App, v: u32) void {
-        self.nav.resume_selection = v;
-    }
-
-    pub fn getLanesSelection(self: *App) u32 {
-        return self.nav.lanes_selection;
-    }
-
-    pub fn setLanesSelection(self: *App, v: u32) void {
-        self.nav.lanes_selection = v;
-    }
-
-    pub fn getLanesPurpose(self: *const App) LanesPurpose {
-        return self.nav.lanes_purpose;
-    }
-
-    pub fn getCommandSelection(self: *App) u32 {
-        return self.nav.command_selection;
-    }
-
-    pub fn setCommandSelection(self: *App, v: u32) void {
-        self.nav.command_selection = v;
-    }
-
-    pub fn isCodexSignedIn(self: *const App) bool {
-        return self.codex_signed_in;
     }
 
     pub fn peekPaletteInput(self: *App) ![]u8 {
@@ -730,10 +690,6 @@ pub const App = struct {
         @memcpy(out[0..left.len], left);
         @memcpy(out[left.len..], right);
         return out;
-    }
-
-    pub fn getBackgroundModal(self: *const App) bool {
-        return self.background_modal_state.modal;
     }
 
     /// Close the background modal and drop its cached display data (the
@@ -790,29 +746,13 @@ pub const App = struct {
         return self.inputRealLength() == 0;
     }
 
-    pub fn getBlockNav(self: *const App) bool {
-        return self.nav.block_nav;
-    }
-
-    pub fn setBlockNav(self: *App, v: bool) void {
-        self.nav.block_nav = v;
-    }
-
-    pub fn setSplitMode(self: *App, mode: config_mod.SplitMode) void {
-        self.split_mode = mode;
-    }
-
     pub fn enterDual(self: *App) void {
         lane_lifecycle.enterDual(self);
     }
 
-    pub fn getLanesChipRect(self: *const App) ?ChipRect {
-        return self.frame_geometry.lanes_chip_rect;
-    }
-
     pub fn refreshClockSnapshots(self: *App) void {
-        self.frame_now_ms = std.Io.Clock.now(.awake, self.getIo()).toMilliseconds();
-        self.wall_now_ms = std.Io.Clock.now(.real, self.getIo()).toMilliseconds();
+        self.frame_now_ms = std.Io.Clock.now(.awake, self.io).toMilliseconds();
+        self.wall_now_ms = std.Io.Clock.now(.real, self.io).toMilliseconds();
     }
 
     pub fn refreshApprovalCache(self: *App) void {
@@ -854,10 +794,6 @@ pub const App = struct {
 
     pub fn transcriptHasSelection(self: *const App) bool {
         return self.thread.transcript.selected != null;
-    }
-
-    pub fn setThreadAutoScroll(self: *App, v: bool) void {
-        self.thread.auto_scroll = v;
     }
 
     pub fn deinit(self: *App) void {
