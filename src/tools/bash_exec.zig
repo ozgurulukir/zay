@@ -70,6 +70,47 @@ pub fn runWithStdin(
     });
 }
 
+/// Fire-and-forget execution of a clipboard write helper (`xclip`, `wl-copy`,
+/// `xsel`). These tools fork a background selection daemon that inherits the
+/// parent's stdout/stderr; capturing those pipes would park the drain until
+/// timeout, and the generic run path's bounded group teardown would then kill
+/// the daemon and clear the selection it was created to own. Here the pipes are
+/// discarded and only the direct child is reaped — the daemon is deliberately
+/// left running. `timeout` bounds a hung helper.
+pub fn runClipboardWrite(
+    io: std.Io,
+    cwd: []const u8,
+    command: []const u8,
+    stdin: []const u8,
+    timeout: std.Io.Timeout,
+) !u8 {
+    assert(cwd.len > 0);
+    assert(command.len > 0);
+    if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCharacter;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ bashPath(io), "-c", command },
+        .cwd = .{ .path = cwd },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var writer: ?std.Thread = null;
+    defer if (writer) |*t| t.join();
+    // Reap only the direct child. Never signal the process group: the forked
+    // selection daemon shares it and must survive this call to own the X11 or
+    // Wayland selection.
+    defer child.kill(io);
+
+    if (child.stdin) |stdin_file| {
+        writer = try std.Thread.spawn(.{}, capture_sink.writeStdinAndClose, .{ io, stdin_file, stdin });
+        child.stdin = null; // ownership moved to the writer
+    }
+
+    const deadline = timeout.toDeadline(io);
+    if (!try capture_sink.childExitedBounded(io, &child, deadline, null)) return 124;
+    return os.termCode(try child.wait(io));
+}
+
 /// Spawn `bash -c <command>` and drain stdout/stderr to completion under a
 /// TOTAL runtime deadline (TD-2). When `stdin` is non-null a writer thread
 /// feeds it concurrently (TD-7 / M5) so a child that writes before it reads
@@ -554,6 +595,22 @@ test "bash forwards stdin from buffer" {
 
     try std.testing.expectEqualStrings("piped-bytes", result.stdout);
     try std.testing.expectEqual(@as(u8, 0), result.code);
+}
+
+test "runClipboardWrite returns promptly with a daemon holding inherited fds" {
+    // Regression for #856: xclip forks a background selection daemon that keeps
+    // stdout/stderr open. A pipe-draining path waits for EOF until timeout, then
+    // group-kills the daemon. With discarded pipes and a direct-child reap this
+    // must return as soon as the foreground command exits.
+    if (os.is_windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+    defer gpa.free(cwd);
+    const start = std.Io.Timestamp.now(std.testing.io, .awake);
+    const code = try runClipboardWrite(std.testing.io, cwd, "(sleep 3 &) ; printf ok", "payload", timeoutFromSeconds(2));
+    const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake));
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(elapsed.nanoseconds < std.time.ns_per_s);
 }
 
 test "capture enforces total runtime even when output keeps flowing" {

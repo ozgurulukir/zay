@@ -31,7 +31,11 @@ pub const Result = struct {
     }
 };
 
-const stdout_bytes_limit: usize = 512 * 1024;
+/// Bounds the low-level `run`/`runWithStdin` capture path (NOT the shell tool's
+/// `capture`, which has its own `CaptureLimits`). Sized to the clipboard's
+/// 10 MB contract so a large `readFromClipboard` is not rejected as
+/// `StreamTooLong` while the in-memory result stays bounded.
+pub const stdout_bytes_limit: usize = 10 * 1024 * 1024;
 const stderr_bytes_limit: usize = 512 * 1024;
 
 /// Inline-vs-spill thresholds for `capture`.

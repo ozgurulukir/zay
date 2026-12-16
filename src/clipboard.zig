@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const bash = @import("tools/bash_exec.zig");
 const pwsh_exec = @import("tools/pwsh_exec.zig");
+const capture_sink = @import("tools/capture_sink.zig");
 const platform = @import("platform");
 
 const assert = std.debug.assert;
@@ -21,6 +22,20 @@ const log = std.log.scoped(.clipboard);
 
 // Maximum bytes allowed for clipboard copy/paste (10 MB sanity limit).
 pub const max_clipboard_bytes: usize = 10 * 1024 * 1024;
+
+/// Clipboard helpers are interactive: a missing or hung OS utility must not
+/// stall the TUI event loop for the shell tools' 30 s default.
+pub const clipboard_timeout_seconds: u32 = 2;
+
+/// OSC 52 payload cap. Terminals accept roughly 64-100 KB; base64-encoding the
+/// full 10 MB clipboard (~13 MB) risks a short write that drops the BEL
+/// terminator and leaves the terminal in an unterminated OSC state. The native
+/// OS copy still receives the full text.
+pub const osc52_text_max: usize = 64 * 1024;
+
+fn clipboardTimeout() std.Io.Timeout {
+    return bash.timeoutFromSeconds(clipboard_timeout_seconds);
+}
 
 pub const CopyResult = struct {
     copied_bytes: usize,
@@ -60,19 +75,28 @@ pub fn readFromClipboard(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
 // OSC 52 Terminal Escape Sequence
 // ---------------------------------------------------------------------------
 
+const osc52_prefix = "\x1b]52;c;";
+const osc52_suffix = "\x07";
+
+/// Build a capped OSC 52 sequence. Kept separate from the fd write so the
+/// encoding/cap behavior is unit-testable.
+fn buildOsc52(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    const Encoder = std.base64.standard.Encoder;
+    const slice = text[0..@min(text.len, osc52_text_max)];
+    const b64_len = Encoder.calcSize(slice.len);
+    const buf = try gpa.alloc(u8, osc52_prefix.len + b64_len + osc52_suffix.len);
+    errdefer gpa.free(buf);
+
+    @memcpy(buf[0..osc52_prefix.len], osc52_prefix);
+    _ = Encoder.encode(buf[osc52_prefix.len .. osc52_prefix.len + b64_len], slice);
+    buf[buf.len - osc52_suffix.len] = 0x07; // BEL terminator
+    return buf;
+}
+
 /// Send OSC 52 sequence to stdout (`\x1b]52;c;<base64>\x07`).
 fn sendOsc52(gpa: std.mem.Allocator, text: []const u8) void {
-    const Encoder = std.base64.standard.Encoder;
-    const b64_len = Encoder.calcSize(text.len);
-    const total_len = "\x1b]52;c;".len + b64_len + "\x07".len;
-
-    const buf = gpa.alloc(u8, total_len) catch return;
+    const buf = buildOsc52(gpa, text) catch return;
     defer gpa.free(buf);
-
-    @memcpy(buf[0.."\x1b]52;c;".len], "\x1b]52;c;");
-    _ = Encoder.encode(buf["\x1b]52;c;".len .. "\x1b]52;c;".len + b64_len], text);
-    buf[buf.len - 1] = 0x07; // BEL terminator
-
     platform.writeToFd(1, buf);
 }
 
@@ -157,20 +181,45 @@ fn readFromOsClipboard(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
 }
 
 fn execWithStdin(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, stdin_data: []const u8) bool {
-    var result = clipboard_exec.runWithStdin(gpa, io, ".", cmd, stdin_data) catch |err| {
+    const timeout = clipboardTimeout();
+    if (builtin.os.tag == .windows) {
+        // PowerShell's Set-Clipboard does not fork a selection daemon, so the
+        // ordinary run path with a tight timeout is sufficient here.
+        var result = pwsh_exec.runWithOptions(gpa, io, .{
+            .cwd = ".",
+            .command = cmd,
+            .stdin = stdin_data,
+            .timeout = timeout,
+        }) catch |err| {
+            log.warn("clipboard: executor failed to spawn {s} ({s})", .{ cmd, @errorName(err) });
+            return false;
+        };
+        defer result.deinit(gpa);
+        if (result.code != 0) {
+            logClipboardFailure("write", result.code, cmd);
+            return false;
+        }
+        return true;
+    }
+    // POSIX: xclip/wl-copy fork a daemon that inherits stdout/stderr. Use the
+    // dedicated path that discards those pipes and leaves the daemon alive.
+    const code = bash.runClipboardWrite(io, ".", cmd, stdin_data, timeout) catch |err| {
         log.warn("clipboard: executor failed to spawn {s} ({s})", .{ cmd, @errorName(err) });
         return false;
     };
-    defer result.deinit(gpa);
-    if (result.code != 0) {
-        logClipboardFailure("write", result.code, cmd);
+    if (code != 0) {
+        logClipboardFailure("write", code, cmd);
         return false;
     }
     return true;
 }
 
 fn runCaptureStdout(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8) ?[]u8 {
-    var result = clipboard_exec.run(gpa, io, ".", cmd) catch |err| {
+    var result = clipboard_exec.runWithOptions(gpa, io, .{
+        .cwd = ".",
+        .command = cmd,
+        .timeout = clipboardTimeout(),
+    }) catch |err| {
         log.warn("clipboard: executor failed to spawn {s} ({s})", .{ cmd, @errorName(err) });
         return null;
     };
@@ -244,4 +293,48 @@ test "clipboard executors keep an identical exec contract" {
         _ = @as(ExecStdinFn, &pwsh_exec.runWithStdin);
         _ = @as(ExecStdinFn, &bash.runWithStdin);
     }
+}
+
+test "clipboard timeout is tightly bounded below the shell default" {
+    // Regression for #856 findings 1 & 2: the 30 s shell default let a hung
+    // helper — or xclip's pipe-holding daemon — block the UI event loop.
+    try std.testing.expect(clipboard_timeout_seconds > 0);
+    try std.testing.expect(clipboard_timeout_seconds <= 2);
+    try std.testing.expect(clipboard_timeout_seconds < bash.timeout_seconds_default);
+}
+
+test "OSC 52 encoding caps the payload and keeps the BEL terminator" {
+    const gpa = std.testing.allocator;
+    const Encoder = std.base64.standard.Encoder;
+
+    // Small text: full round-trip through prefix/base64/BEL.
+    const small = "Hello Zay Clipboard!";
+    const small_buf = try buildOsc52(gpa, small);
+    defer gpa.free(small_buf);
+    try std.testing.expect(std.mem.startsWith(u8, small_buf, osc52_prefix));
+    try std.testing.expectEqual(@as(u8, 0x07), small_buf[small_buf.len - osc52_suffix.len]);
+    const small_b64 = small_buf[osc52_prefix.len .. small_buf.len - osc52_suffix.len];
+    const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(small_b64);
+    const dec = try gpa.alloc(u8, dec_len);
+    defer gpa.free(dec);
+    try std.base64.standard.Decoder.decode(dec, small_b64);
+    try std.testing.expectEqualStrings(small, dec);
+
+    // Oversized text: capped to osc52_text_max, never the full 10 MB (~13 MB
+    // of base64). The BEL terminator is still present.
+    const huge = try gpa.alloc(u8, max_clipboard_bytes);
+    defer gpa.free(huge);
+    @memset(huge, 'A');
+    const capped = try buildOsc52(gpa, huge);
+    defer gpa.free(capped);
+    const expected_b64 = Encoder.calcSize(osc52_text_max);
+    try std.testing.expectEqual(osc52_prefix.len + expected_b64 + osc52_suffix.len, capped.len);
+    try std.testing.expect(capped.len < 100 * 1024); // terminals accept ~64-100 KB
+    try std.testing.expectEqual(@as(u8, 0x07), capped[capped.len - osc52_suffix.len]);
+}
+
+test "clipboard read limit aligns with the 10 MB clipboard contract" {
+    // Regression for #856 finding 4: a 512 KB drain limit rejected larger
+    // clipboards as StreamTooLong, so paste silently appeared empty.
+    try std.testing.expect(capture_sink.stdout_bytes_limit >= max_clipboard_bytes);
 }
