@@ -61,6 +61,9 @@ pub const RunOptions = struct {
     /// inherits no stdin.
     stdin: ?[]const u8 = null,
     cancel_requested: ?*const std.atomic.Value(bool) = null,
+    /// Output bound for this run. Clipboard reads opt into the larger 10 MB
+    /// limit; all other callers keep the shell tool's 512 KB contract.
+    stdout_bytes_limit: usize = capture_sink.stdout_bytes_limit,
 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, command: []const u8) !Result {
@@ -139,7 +142,7 @@ fn runUnderPwsh(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) !Result
             child.stdin = null; // ownership moved to the writer
         }
     }
-    return capture_sink.drainChild(gpa, io, &child, options.timeout, options.cancel_requested);
+    return capture_sink.drainChild(gpa, io, &child, options.timeout, options.cancel_requested, options.stdout_bytes_limit);
 }
 
 /// Write `script` to a fresh `zay-pwsh-script-<hex>.ps1` temp file under the

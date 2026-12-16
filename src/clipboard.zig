@@ -245,6 +245,7 @@ fn runCaptureStdout(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8) ?[]u8 {
         .cwd = ".",
         .command = cmd,
         .timeout = clipboardTimeout(),
+        .stdout_bytes_limit = capture_sink.clipboard_stdout_bytes_limit,
     }) catch |err| {
         log.warn("clipboard: executor failed to spawn {s} ({s})", .{ cmd, @errorName(err) });
         return null;
@@ -362,7 +363,10 @@ test "OSC 52 encoding caps the payload and keeps the BEL terminator" {
 test "clipboard read limit aligns with the 10 MB clipboard contract" {
     // Regression for #856 finding 4: a 512 KB drain limit rejected larger
     // clipboards as StreamTooLong, so paste silently appeared empty.
-    try std.testing.expect(capture_sink.stdout_bytes_limit >= max_clipboard_bytes);
+    try std.testing.expect(capture_sink.clipboard_stdout_bytes_limit >= max_clipboard_bytes);
+    // The default shell/plugin bound must stay small so broad output still
+    // narrows; only clipboard reads opt into the larger limit.
+    try std.testing.expect(capture_sink.stdout_bytes_limit < capture_sink.clipboard_stdout_bytes_limit);
 }
 
 test "copy result reports the OSC 52 cap when the native clipboard is unavailable" {

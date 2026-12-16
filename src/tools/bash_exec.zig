@@ -32,6 +32,9 @@ pub const RunOptions = struct {
     /// commit messages (`git commit -F -`) without injection risk.
     stdin: ?[]const u8 = null,
     cancel_requested: ?*const std.atomic.Value(bool) = null,
+    /// Output bound for this run. Clipboard reads opt into the larger 10 MB
+    /// limit; all other callers keep the shell tool's 512 KB contract.
+    stdout_bytes_limit: usize = capture_sink.stdout_bytes_limit,
 };
 
 pub fn timeoutFromSeconds(seconds: u32) std.Io.Timeout {
@@ -146,7 +149,7 @@ fn runUnderBash(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) !Result
             child.stdin = null; // ownership moved to the writer
         }
     }
-    return capture_sink.drainChild(gpa, io, &child, options.timeout, options.cancel_requested);
+    return capture_sink.drainChild(gpa, io, &child, options.timeout, options.cancel_requested, options.stdout_bytes_limit);
 }
 
 /// Inline-vs-spill thresholds for `capture`.

@@ -31,11 +31,14 @@ pub const Result = struct {
     }
 };
 
-/// Bounds the low-level `run`/`runWithStdin` capture path (NOT the shell tool's
-/// `capture`, which has its own `CaptureLimits`). Sized to the clipboard's
-/// 10 MB contract so a large `readFromClipboard` is not rejected as
-/// `StreamTooLong` while the in-memory result stays bounded.
-pub const stdout_bytes_limit: usize = 10 * 1024 * 1024;
+/// Default bound for the low-level `run`/`runWithStdin` capture path (NOT the
+/// shell tool's `capture`, which has its own `CaptureLimits`). Shell consumers
+/// — including the plugin `bash` bridge — rely on this cap to narrow broad
+/// output, so it must stay at 512 KB.
+pub const stdout_bytes_limit: usize = 512 * 1024;
+/// Clipboard reads opt into a larger bound matching the 10 MB copy contract;
+/// a 512 KB cap rejected large paste content as `StreamTooLong` (#856.4).
+pub const clipboard_stdout_bytes_limit: usize = 10 * 1024 * 1024;
 const stderr_bytes_limit: usize = 512 * 1024;
 
 /// Inline-vs-spill thresholds for `capture`.
@@ -105,10 +108,11 @@ pub fn drainChild(
     child: *std.process.Child,
     timeout: std.Io.Timeout,
     cancel_requested: ?*const std.atomic.Value(bool),
+    stdout_limit: usize,
 ) !Result {
     assert(child.stdout != null);
     assert(child.stderr != null);
-    if (os.is_windows) return drainChildWindows(gpa, io, child, timeout, cancel_requested);
+    if (os.is_windows) return drainChildWindows(gpa, io, child, timeout, cancel_requested, stdout_limit);
     const deadline = timeout.toDeadline(io);
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -131,7 +135,7 @@ pub fn drainChild(
             error.Timeout => if (cancel_requested != null) continue else return err,
             else => |e| return e,
         };
-        if (stdout_reader.buffered().len > stdout_bytes_limit) return error.StreamTooLong;
+        if (stdout_reader.buffered().len > stdout_limit) return error.StreamTooLong;
         if (stderr_reader.buffered().len > stderr_bytes_limit) return error.StreamTooLong;
     }
 
@@ -211,6 +215,7 @@ fn drainChildWindows(
     child: *std.process.Child,
     timeout: std.Io.Timeout,
     cancel_requested: ?*const std.atomic.Value(bool),
+    stdout_limit: usize,
 ) !Result {
     const deadline = timeout.toDeadline(io);
     var output: [2]std.ArrayList(u8) = .{ .empty, .empty };
@@ -225,7 +230,7 @@ fn drainChildWindows(
             sleep_ms = @intCast(@min(sleep_ms, @divTrunc(remaining.raw.nanoseconds, std.time.ns_per_ms)));
         }
         for (pipes, 0..) |pipe, index| {
-            if (!ended[index]) ended[index] = try readWindowsPipe(gpa, io, pipe, &output[index]);
+            if (!ended[index]) ended[index] = try readWindowsPipe(gpa, io, pipe, &output[index], stdout_limit);
         }
         if (ended[0] and ended[1]) {
             // EOF need not mean process exit. Keep the same deadline while
@@ -246,7 +251,7 @@ fn drainChildWindows(
     return .{ .stdout = stdout_slice, .stderr = stderr_slice, .code = os.termCode(term), .signal = os.termSignal(term) };
 }
 
-fn readWindowsPipe(gpa: std.mem.Allocator, io: std.Io, pipe: std.Io.File, output: *std.ArrayList(u8)) !bool {
+fn readWindowsPipe(gpa: std.mem.Allocator, io: std.Io, pipe: std.Io.File, output: *std.ArrayList(u8), stdout_limit: usize) !bool {
     var available: u32 = 0;
     if (PeekNamedPipe(pipe.handle, null, 0, null, &available, null) == .FALSE) {
         return switch (windows.GetLastError()) {
@@ -258,7 +263,7 @@ fn readWindowsPipe(gpa: std.mem.Allocator, io: std.Io, pipe: std.Io.File, output
     var buffer: [8192]u8 = undefined;
     const count = try pipe.readStreaming(io, &.{buffer[0..@min(available, buffer.len)]});
     if (count == 0) return true;
-    if (output.items.len + count > stdout_bytes_limit) return error.StreamTooLong;
+    if (output.items.len + count > stdout_limit) return error.StreamTooLong;
     try output.appendSlice(gpa, buffer[0..count]);
     return false;
 }
@@ -346,7 +351,7 @@ test "POSIX drainChild timeout does not wait for a child that closed both pipes"
     const start = std.Io.Timestamp.now(io, .awake);
     try std.testing.expectError(error.Timeout, drainChild(std.testing.allocator, io, &child, .{
         .duration = .{ .raw = .fromSeconds(1), .clock = .awake },
-    }, null));
+    }, null, stdout_bytes_limit));
     const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
     try std.testing.expect(elapsed.nanoseconds < 3 * std.time.ns_per_s);
 }
@@ -365,7 +370,7 @@ test "Windows drainChild timeout does not wait for a silent child" {
     const start = std.Io.Timestamp.now(io, .awake);
     try std.testing.expectError(error.Timeout, drainChild(std.testing.allocator, io, &child, .{
         .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake },
-    }, &canceled));
+    }, &canceled, stdout_bytes_limit));
     const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
     try std.testing.expect(elapsed.nanoseconds < 1500 * std.time.ns_per_ms);
 }
@@ -389,7 +394,7 @@ test "Windows drainChild cancellation interrupts a silent child" {
     }.run, .{ io, &canceled });
     defer cancel_task.cancel(io);
     const start = std.Io.Timestamp.now(io, .awake);
-    try std.testing.expectError(error.Canceled, drainChild(std.testing.allocator, io, &child, .none, &canceled));
+    try std.testing.expectError(error.Canceled, drainChild(std.testing.allocator, io, &child, .none, &canceled, stdout_bytes_limit));
     try std.testing.expect(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds < 1500 * std.time.ns_per_ms);
 }
 
@@ -405,7 +410,7 @@ test "Windows drainChild preserves stdout stderr and exit status" {
     defer child.kill(io);
     var result = try drainChild(std.testing.allocator, io, &child, .{
         .duration = .{ .raw = .fromMilliseconds(3000), .clock = .awake },
-    }, null);
+    }, null, stdout_bytes_limit);
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.startsWith(u8, result.stdout, "output"));
     try std.testing.expect(std.mem.startsWith(u8, result.stderr, "problem"));
