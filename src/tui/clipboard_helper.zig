@@ -9,6 +9,7 @@ const toast = @import("toast.zig");
 const mode_lifecycle = @import("mode_lifecycle.zig");
 const paste_stash_mod = @import("paste_stash.zig");
 const tools_common = @import("../tools/common.zig");
+const terminal_markdown = @import("terminal_markdown");
 
 const App = tui.App;
 
@@ -20,48 +21,31 @@ const App = tui.App;
 /// there, paste does not).
 pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
     if (text.len == 0) return;
-    // The prompt is a multiline field: paste goes through the shared display
-    // normalizer (tools_common.normalizeDisplayText) so CRLF folds to LF,
-    // tabs expand to predictable column stops, and escape/control bytes from
-    // the clipboard never reach the input buffer — cursor math in the input
-    // widget stays correct without per-tab width handling. Every other target
-    // is single-line — trim line endings so a multiline clipboard can't leak
-    // newlines into a filter field.
-    var normalized: ?[]u8 = null;
-    const clean_text: []const u8 = if (app.mode == .normal) blk: {
-        const buf = try tools_common.normalizeDisplayText(app.gpa, text);
-        normalized = buf;
-        break :blk buf;
-    } else blk: {
-        // Single-line targets: replace interior CR/LF with spaces so a
-        // multiline clipboard can't inject newlines into a filter, key, URL,
-        // or rename buffer (#778). Trim only the line endings at the edges —
-        // trimming spaces would silently drop intentional leading/trailing
-        // spaces in rename and provider-key values.
+    // Both branches use the shared display normalizer: CRLF folds to LF, tabs
+    // expand to column stops, and ANSI escapes / C0 / DEL bytes from the
+    // clipboard never reach an input buffer (#857.3). Single-line targets then
+    // trim edge newlines and fold interior ones to spaces so a multiline
+    // clipboard can't submit or inject newlines into a filter/key/URL/rename
+    // buffer, while intentional leading/trailing spaces survive.
+    const normalized = try tools_common.normalizeDisplayText(app.gpa, text);
+    defer app.gpa.free(normalized);
+    var folded: ?[]u8 = null;
+    defer if (folded) |buf| app.gpa.free(buf);
+    const clean_text: []const u8 = if (app.mode == .normal) normalized else blk: {
         var first: usize = 0;
-        while (first < text.len and (text[first] == '\r' or text[first] == '\n')) : (first += 1) {}
-        var last: usize = text.len;
-        while (last > first and (text[last - 1] == '\r' or text[last - 1] == '\n')) : (last -= 1) {}
-        const body = text[first..last];
-        if (std.mem.indexOfAny(u8, body, "\r\n") == null) break :blk body;
+        while (first < normalized.len and normalized[first] == '\n') : (first += 1) {}
+        var last: usize = normalized.len;
+        while (last > first and normalized[last - 1] == '\n') : (last -= 1) {}
+        const body = normalized[first..last];
+        if (std.mem.indexOfScalar(u8, body, '\n') == null) break :blk body;
         const buf = try app.gpa.alloc(u8, body.len);
-        normalized = buf;
-        var i: usize = 0;
-        var j: usize = 0;
-        while (i < body.len) {
-            if (body[i] == '\r' and i + 1 < body.len and body[i + 1] == '\n') {
-                buf[j] = ' ';
-                j += 1;
-                i += 2;
-                continue;
-            }
-            buf[j] = if (body[i] == '\r' or body[i] == '\n') ' ' else body[i];
-            j += 1;
-            i += 1;
+        folded = buf;
+        @memcpy(buf, body);
+        for (buf) |*byte| {
+            if (byte.* == '\n') byte.* = ' ';
         }
-        break :blk buf[0..j];
+        break :blk buf;
     };
-    defer if (normalized) |buf| app.gpa.free(buf);
     if (clean_text.len == 0) return;
 
     switch (mode_lifecycle.modeTextInputSlot(app)) {
@@ -121,11 +105,14 @@ pub fn copyTextWithNotice(app: *App, text: []const u8, notice: []const u8) !void
     }
 }
 
-/// Copy the text of the selected transcript block (or last agent response) to clipboard.
-pub fn copySelectedTranscriptBlock(app: *App) !bool {
+/// The transcript bytes both copy commands operate on: the selected message
+/// (falling back to the last agent response), narrowed to a within-body
+/// selection when one is active (issues #487, #514). Both `y` and `Y` copy the
+/// original source bytes — for agent messages that is Markdown — so the two
+/// commands no longer report contradictory formats for identical output.
+fn selectedTranscriptSource(app: *App) ?struct { kind: []const u8, body: []const u8 } {
     const selected_idx = app.thread.transcript.selected orelse blk: {
-        // Fall back to last agent response if no block is selected.
-        if (app.thread.transcript.messages.items.len == 0) return false;
+        if (app.thread.transcript.messages.items.len == 0) return null;
         var i = app.thread.transcript.messages.items.len;
         while (i > 0) {
             i -= 1;
@@ -134,50 +121,41 @@ pub fn copySelectedTranscriptBlock(app: *App) !bool {
         }
         break :blk @as(u32, @intCast(app.thread.transcript.messages.items.len - 1));
     };
+    if (selected_idx >= app.thread.transcript.messages.items.len) return null;
+    const mirror = app.thread.transcript.messages.items[selected_idx].mirror();
+    if (mirror.body.len == 0) return null;
 
-    if (selected_idx >= app.thread.transcript.messages.items.len) return false;
-    const msg = &app.thread.transcript.messages.items[selected_idx];
-    const mirror = msg.mirror();
-    const text = mirror.body;
-    if (text.len == 0) return false;
-
-    // A within-body selection (issue #487) copies just the selected logical
-    // bytes — unwrapped source text, no card margins or bar glyphs.
+    var body = mirror.body;
     if (app.thread.transcript.body_selection) |selection| {
         if (selection.message_index == app.thread.transcript.absoluteIndex(selected_idx)) {
             const range = selection.range();
-            if (range[1] > range[0] and range[1] <= text.len) {
-                const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text[range[0]..range[1]]);
-                var notice_buf: [160]u8 = undefined;
-                const notice = std.fmt.bufPrint(&notice_buf, "Copied {d} selected bytes{s}", .{ res.copied_bytes, formatTruncSuffix(res) }) catch "Copied selection";
-                _ = try app.thread.transcript.append(app.gpa, .info, "clipboard", notice);
-                return true;
-            }
+            if (range[1] > range[0] and range[1] <= body.len) body = body[range[0]..range[1]];
         }
     }
+    return .{ .kind = @tagName(mirror.kind), .body = body };
+}
 
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text);
-
+fn copyTranscriptSource(app: *App, as_markdown: bool) !bool {
+    const source = selectedTranscriptSource(app) orelse return false;
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, source.body);
     var notice_buf: [256]u8 = undefined;
-    const kind_name = @tagName(mirror.kind);
-    const notice_text = try std.fmt.bufPrint(&notice_buf, "Copied {s} message as plain text ({d} bytes{s}).", .{ kind_name, res.copied_bytes, formatTruncSuffix(res) });
+    const suffix = formatTruncSuffix(res);
+    const notice_text = if (as_markdown)
+        std.fmt.bufPrint(&notice_buf, "Copied {s} message as Markdown ({d} bytes{s}).", .{ source.kind, res.copied_bytes, suffix }) catch "Copied message as Markdown"
+    else
+        std.fmt.bufPrint(&notice_buf, "Copied {s} message source ({d} bytes{s}).", .{ source.kind, res.copied_bytes, suffix }) catch "Copied message source";
     _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
     return true;
 }
 
-/// Copy the selected transcript message's original Markdown source bytes and
-/// announce the format in a notice (issue #514).
-pub fn copySelectedTranscriptBlockAsMarkdown(app: *App) !bool {
-    const selected_idx = app.thread.transcript.selected orelse return false;
-    if (selected_idx >= app.thread.transcript.messages.items.len) return false;
-    const mirror = app.thread.transcript.messages.items[selected_idx].mirror();
-    if (mirror.body.len == 0) return false;
+/// Copy the selected transcript block (or last agent response) to clipboard.
+pub fn copySelectedTranscriptBlock(app: *App) !bool {
+    return copyTranscriptSource(app, false);
+}
 
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, mirror.body);
-    var notice_buf: [256]u8 = undefined;
-    const notice_text = try std.fmt.bufPrint(&notice_buf, "Copied {s} message as Markdown ({d} bytes{s}).", .{ @tagName(mirror.kind), res.copied_bytes, formatTruncSuffix(res) });
-    _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
-    return true;
+/// Copy the selected transcript message's original Markdown source bytes.
+pub fn copySelectedTranscriptBlockAsMarkdown(app: *App) !bool {
+    return copyTranscriptSource(app, true);
 }
 
 /// Copy the first `path[:line[:col]]` token in the active selection (when
@@ -224,37 +202,12 @@ pub fn copyFirstPathToken(app: *App) !bool {
     return true;
 }
 
-/// Extract the first fenced code block content from a markdown body.
-/// Extract the fenced code block at 0-based `block_index` (issue #737), or
-/// null when the body has fewer fenced blocks. Mirrors
-/// `extractFirstCodeBlock`'s fence scanning (opening ``` line closes at the
-/// next ``` line).
+/// Extract the fenced code block at 0-based `block_index` (issue #737). The
+/// fence rules live in `terminal_markdown.nthCodeBlock`, the same state machine
+/// the renderer uses to paint copy chips — so `~~~`, long backtick fences and
+/// unclosed blocks index identically for hover and copy (#859.1).
 pub fn extractNthCodeBlock(text: []const u8, block_index: u32) ?[]const u8 {
-    var seen: u32 = 0;
-    var line_start: usize = 0;
-    var fence_start: ?usize = null;
-    while (line_start < text.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
-        const line = std.mem.trim(u8, text[line_start..line_end], " \t\r");
-        if (std.mem.startsWith(u8, line, "```")) {
-            if (fence_start) |start| {
-                if (seen == block_index) return text[start..line_start];
-                seen += 1;
-                fence_start = null;
-            } else {
-                // Open unconditionally: closes can only be recognized when
-                // their fence was opened, regardless of the target index.
-                fence_start = if (line_end < text.len) line_end + 1 else text.len;
-            }
-        }
-        if (line_end == text.len) break;
-        line_start = line_end + 1;
-    }
-    // An unclosed final block still counts once its fence opened at the index.
-    if (fence_start) |start| {
-        if (seen == block_index) return text[start..text.len];
-    }
-    return null;
+    return terminal_markdown.nthCodeBlock(text, block_index);
 }
 
 /// Copy the hovered code block (issue #737) with a toast confirmation.
@@ -275,24 +228,7 @@ pub fn copyCodeBlockFromMessage(app: *App, message_index: u64, block_index: u32)
 }
 
 pub fn extractFirstCodeBlock(text: []const u8) ?[]const u8 {
-    var line_start: usize = 0;
-    var fence_start: ?usize = null;
-    while (line_start < text.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
-        const line = std.mem.trim(u8, text[line_start..line_end], " \t\r");
-        if (std.mem.startsWith(u8, line, "```")) {
-            if (fence_start) |start| {
-                // Closing fence: content is text[start..line_start].
-                return text[start..line_start];
-            } else {
-                // Opening fence: content starts after the line_end newline.
-                fence_start = if (line_end < text.len) line_end + 1 else text.len;
-            }
-        }
-        if (line_end == text.len) break;
-        line_start = line_end + 1;
-    }
-    return null;
+    return extractNthCodeBlock(text, 0);
 }
 
 /// Copy the first code block of the selected transcript message (falling back
@@ -326,21 +262,6 @@ pub fn copySelectedCodeBlock(app: *App) !bool {
     }
 
     return copySelectedTranscriptBlock(app);
-}
-
-/// Copy current diff file patch or review text to clipboard.
-pub fn copyDiffToClipboard(app: *App) !bool {
-    if (!app.isDiffViewerMode()) return false;
-    const composed = try app.diff.composeMessage(app.gpa);
-    if (composed) |msg| {
-        defer app.gpa.free(msg);
-        const res = clipboard_mod.copyToClipboard(app.gpa, app.io, msg);
-        var notice_buf: [128]u8 = undefined;
-        const notice_text = std.fmt.bufPrint(&notice_buf, "Copied diff review comments to clipboard{s}.", .{formatTruncSuffix(res)}) catch "Copied diff review comments to clipboard.";
-        _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
-        return true;
-    }
-    return false;
 }
 
 const agent_mod = @import("../agent.zig");
@@ -462,4 +383,33 @@ test "extractNthCodeBlock indexes fenced blocks" {
     // An unclosed trailing block is still extractable at its index.
     const unclosed = "a\n```\nopen\nno close";
     try std.testing.expectEqualStrings("open\nno close", extractNthCodeBlock(unclosed, 0).?);
+    try std.testing.expectEqualStrings(extractNthCodeBlock(unclosed, 0).?, extractFirstCodeBlock(unclosed).?);
+}
+
+test "code block extraction follows the renderer's CommonMark fences (#859.1)" {
+    // A ~~~ block gets a copy chip too; it must be index 0, not skipped.
+    const tilde = "intro\n~~~\ntilde code\n~~~\ntext\n```zig\nbacktick code\n```\n";
+    try std.testing.expectEqualStrings("tilde code\n", extractNthCodeBlock(tilde, 0).?);
+    try std.testing.expectEqualStrings("backtick code\n", extractNthCodeBlock(tilde, 1).?);
+
+    // A 4-backtick fence closes only on another 4-backtick run; the inner
+    // 3-backtick example stays part of block 0.
+    const long_fence = "````markdown\nexample:\n```zig\ninner\n```\n````\nafter\n```\nlast\n```\n";
+    try std.testing.expectEqualStrings("example:\n```zig\ninner\n```\n", extractNthCodeBlock(long_fence, 0).?);
+    try std.testing.expectEqualStrings("last\n", extractNthCodeBlock(long_fence, 1).?);
+}
+
+test "pasteToFocusedInput strips ANSI and control bytes in single-line targets (#857.3)" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+
+    app.mode = .model_picker;
+    try pasteToFocusedInput(&app, "\x1b[31mfilter\x1b[0m\t\x01end\x7f");
+
+    const val = try app.peekPaletteInput();
+    defer gpa.free(val);
+    try std.testing.expectEqualStrings("filter  ?end?", val);
 }

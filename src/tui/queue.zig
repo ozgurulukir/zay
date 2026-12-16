@@ -16,9 +16,12 @@ fn appendMessageQueueFullNotice(app: *App) !void {
 
 pub fn enqueueSubmit(app: *App) !bool {
     const raw_prompt = try app.inputs.input.buf.dupe();
+    // Expand without clearing: a full queue leaves the draft (and its paste
+    // stash) intact for a retry, so the placeholder must not become literal
+    // text (#858.3). The stash is cleared only after the enqueue commits.
     const prompt = if (app.inputs.paste_stash.entries.items.len > 0) blk: {
         defer app.gpa.free(raw_prompt);
-        break :blk try app.inputs.paste_stash.expandAndClear(app.gpa, raw_prompt);
+        break :blk try app.inputs.paste_stash.expand(app.gpa, raw_prompt);
     } else raw_prompt;
     errdefer app.gpa.free(prompt);
     if (prompt.len == 0) {
@@ -35,6 +38,7 @@ pub fn enqueueSubmit(app: *App) !bool {
     };
     try app.thread.queued.append(app.gpa, .{ .text = prompt, .seq = seq });
     app.nav.queued_selection = app.thread.queued.items.len - 1;
+    app.inputs.paste_stash.clear(app.gpa);
     app.clearInput();
     return false;
 }

@@ -333,6 +333,33 @@ fn applyFence(line: []const u8, state: *BlockState) FenceAction {
     return .opened;
 }
 
+/// Content of the 0-based `block_index`-th fenced code block in a Markdown
+/// body, or null when there are fewer blocks. Uses the same `applyFence`
+/// state machine as rendering, so the copy chip's block index (which counts
+/// rendered code headers) and the extracted bytes can never diverge (#859.1).
+/// An unclosed trailing block still counts and yields its text to EOF.
+pub fn nthCodeBlock(text: []const u8, block_index: u32) ?[]const u8 {
+    var state: BlockState = .{};
+    var seen: u32 = 0;
+    var line_start: usize = 0;
+    var content_start: usize = 0;
+    while (line_start < text.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const was_open = state.in_code;
+        const action = applyFence(text[line_start..line_end], &state);
+        if (!was_open and action == .opened) {
+            content_start = if (line_end < text.len) line_end + 1 else text.len;
+        } else if (was_open and action == .closed) {
+            if (seen == block_index) return text[content_start..line_start];
+            seen += 1;
+        }
+        if (line_end == text.len) break;
+        line_start = line_end + 1;
+    }
+    if (state.in_code and seen == block_index) return text[content_start..text.len];
+    return null;
+}
+
 /// Block boundary for append-only incremental rendering: the byte offset just
 /// after the most recent blank line that is not inside a ``` code fence.
 /// Everything before it is immutable as more text is appended (a markdown

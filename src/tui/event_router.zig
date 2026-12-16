@@ -189,6 +189,10 @@ pub fn captureEvent(
             if (isPendingQuitKeyRelease(key)) app.quit_gate.markKeyReleased();
         },
         .paste => |text| {
+            // vxfw owns OSC 52 paste payloads and hands the allocation to the
+            // caller. Synthetic test events use string literals and have no
+            // fw_app, so only free when the real vxfw app is attached (#857.4).
+            defer if (app.fw_app) |fw| fw.allocator.free(text);
             app.quit_gate.cancelPending();
             try clipboard_helper.pasteToFocusedInput(app, text);
             ctx.consumeAndRedraw();
@@ -741,6 +745,11 @@ fn routeKey(
         return;
     }
     if (lifecycle.decideShouldTick(root)) try root.ensureTick(ctx);
+    // Bracketed paste bytes are inert content: they must not reach global
+    // chords, quit, escape, overlay toggles, or permission approval (#857.1).
+    // Handle them before every other key route; non-newline bytes are left
+    // unconsumed so vxfw's focused input still receives them.
+    if (try routeKeyPastingContent(app, ctx, key)) return;
     // The diff viewer is a self-contained full-screen mode: it owns every
     // key (including Esc) so it can manage its own sub-states.
     if (app.isDiffViewerMode()) {
@@ -795,7 +804,6 @@ fn routeKey(
         }
         return;
     }
-    if (try routeKeyPastingContent(app, ctx, key)) return;
     if (try routeKeyCompletionAccept(app, ctx, key)) return;
     if (try routeKeyCommandMenuEntry(app, root, ctx, key)) return;
     if (try routeKeySubmit(app, root, ctx, key)) return;
@@ -911,25 +919,34 @@ fn routeKeyViewChords(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, key
     return false;
 }
 
-/// While a bracketed paste is in flight, its bytes are CONTENT, not
-/// commands (#555). Newlines in the paste become prompt newlines (the same
-/// mechanism as Shift+Enter) instead of submitting, and a leading '/'
-/// must not open the command menu. Everything inside the paste window is
-/// reported handled; non-newline bytes stay unconsumed on purpose: vxfw
-/// only forwards a key to the focused input when the root capture did not
-/// consume it, which is how typed characters reach the buffer today.
+/// While a bracketed paste is in flight, its bytes are CONTENT, not commands
+/// (#555, #857). Called at the top of `routeKey`, before global chords, quit,
+/// escape, overlays and permission approval, so pasted `y`/`a` can never
+/// approve a tool call. Newlines become prompt newlines in normal mode or a
+/// space in single-line overlay inputs; a leading '/' never opens the command
+/// menu. Everything in the paste window is reported handled; non-newline bytes
+/// stay unconsumed on purpose: vxfw only forwards a key to the focused input
+/// when the root capture did not consume it.
 fn routeKeyPastingContent(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
-    if (app.pasting and app.isNormalMode()) {
-        if (key.matches('j', .{ .ctrl = true }) or
-            key.matches(vaxis.Key.enter, .{ .shift = true }) or
-            command_router.isEnterKey(key))
-        {
+    if (!app.pasting) return false;
+    if (key.matches('j', .{ .ctrl = true }) or
+        key.matches(vaxis.Key.enter, .{ .shift = true }) or
+        command_router.isEnterKey(key))
+    {
+        if (app.isNormalMode()) {
+            // The prompt is multiline: a pasted newline is content, not submit.
             try app.insertInputNewline();
-            ctx.consumeAndRedraw();
+        } else {
+            // Overlay inputs are single-line: a pasted newline must never
+            // submit. Fold it to a space through the same slot-aware paste
+            // path so pickers, URL fields and renames behave alike (#857.2).
+            try clipboard_helper.pasteToFocusedInput(app, " ");
         }
-        return true;
+        ctx.consumeAndRedraw();
     }
-    return false;
+    // All other pasted bytes stay unconsumed: vxfw forwards them to the
+    // focused input, which is the only handler allowed to act on them.
+    return true;
 }
 
 /// Slash and Ctrl+K open the command menu (#555). Keep the slash entry point
@@ -2257,4 +2274,33 @@ test "hover target equality ignores identical targets (no redraw loop)" {
     try std.testing.expect(!std.meta.eql(a, link_a));
     try std.testing.expect(!std.meta.eql(a, null));
     try std.testing.expect(std.meta.eql(@as(?app_state_mod.HoverTarget, null), @as(?app_state_mod.HoverTarget, null)));
+}
+
+test "bracketed paste in an overlay folds newlines and never submits (#857.2)" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+    app.mode = .model_picker;
+
+    var root: RootWidget = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    try captureEvent(&app, &root, &ctx, .paste_start);
+    try app.inputs.palette.insertSliceAtCursor("filter");
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+
+    // The newline was paste content, so the picker must stay open and the
+    // event must not reach Enter/submit routing.
+    try std.testing.expect(app.mode == .model_picker);
+    const val = try app.peekPaletteInput();
+    defer gpa.free(val);
+    try std.testing.expectEqualStrings("filter ", val);
+
+    try captureEvent(&app, &root, &ctx, .paste_end);
+    try std.testing.expect(!app.pasting);
 }

@@ -13,6 +13,7 @@ const tui = @import("../tui.zig");
 
 const App = tui.App;
 const agent_mod = @import("../agent.zig");
+const paste_stash_mod = @import("paste_stash.zig");
 
 const max_undo_entries: usize = 100;
 /// Edits within this window of the previous one coalesce into a single undo
@@ -22,7 +23,20 @@ const coalesce_window_ms: i64 = 250;
 const Snapshot = struct {
     text: []u8,
     cursor: usize,
+    /// Paste-stash state that belonged to this text. Undo/redo restore it so a
+    /// redone `[Pasted N lines]` placeholder still expands to its full text
+    /// (#858.2); without it a key between undo and redo evicts the stash.
+    stash: ?paste_stash_mod.PasteStash.Saved = null,
 };
+
+fn captureStash(app: *App) ?paste_stash_mod.PasteStash.Saved {
+    return app.inputs.paste_stash.capture(app.gpa) catch null;
+}
+
+fn freeSnapshot(gpa: std.mem.Allocator, snapshot: Snapshot) void {
+    paste_stash_mod.PasteStash.freeSaved(gpa, snapshot.stash);
+    gpa.free(snapshot.text);
+}
 
 pub const InputUndo = struct {
     stack: std.ArrayList(Snapshot) = .empty,
@@ -31,11 +45,11 @@ pub const InputUndo = struct {
     last_seen_ms: i64 = 0,
 
     pub fn deinit(self: *InputUndo, gpa: std.mem.Allocator) void {
-        for (self.stack.items) |entry| gpa.free(entry.text);
+        for (self.stack.items) |entry| freeSnapshot(gpa, entry);
         self.stack.deinit(gpa);
-        for (self.redoable()) |entry| gpa.free(entry.text);
+        for (self.redoable()) |entry| freeSnapshot(gpa, entry);
         self.redo.deinit(gpa);
-        if (self.last_seen) |seen| gpa.free(seen.text);
+        if (self.last_seen) |seen| freeSnapshot(gpa, seen);
         self.* = undefined;
     }
 
@@ -66,10 +80,10 @@ pub const InputUndo = struct {
                 self.stack.append(app.gpa, seen) catch return false;
                 if (self.stack.items.len > max_undo_entries) {
                     const oldest = self.stack.orderedRemove(0);
-                    app.gpa.free(oldest.text);
+                    freeSnapshot(app.gpa, oldest);
                 }
             } else {
-                app.gpa.free(seen.text);
+                freeSnapshot(app.gpa, seen);
                 // The previous entry on the stack (if any) is extended by
                 // dropping its separate record: the stack top still holds the
                 // pre-burst text, which is the state undo should restore.
@@ -78,16 +92,17 @@ pub const InputUndo = struct {
             // First observation: record the initial state so the FIRST edit
             // can undo back to the empty prompt.
             const initial_text = app.gpa.dupe(u8, current) catch return false;
-            self.last_seen = .{ .text = initial_text, .cursor = buf.cursor };
+            self.last_seen = .{ .text = initial_text, .cursor = buf.cursor, .stash = captureStash(app) };
             self.last_seen_ms = now_ms;
             return false;
         }
-        // Record the new state.
+        // Record the new state together with the stash that belongs to it, so
+        // a later undo/redo can restore both text and pasted content.
         const copy = app.gpa.dupe(u8, current) catch return false;
-        self.last_seen = .{ .text = copy, .cursor = buf.cursor };
+        self.last_seen = .{ .text = copy, .cursor = buf.cursor, .stash = captureStash(app) };
         self.last_seen_ms = now_ms;
         // A new edit invalidates the redo branch (standard editor semantics).
-        for (self.redo.items) |entry| app.gpa.free(entry.text);
+        for (self.redo.items) |entry| freeSnapshot(app.gpa, entry);
         self.redo.clearRetainingCapacity();
         return true;
     }
@@ -105,11 +120,9 @@ pub const InputUndo = struct {
         }
         self.last_seen = null;
         self.restore(app, entry);
-        if (app.inputs.paste_stash.entries.items.len > 0) {
-            app.inputs.paste_stash.syncWithText(app.gpa, entry.text);
-        }
-        // The popped snapshot's text was consumed by restore; its allocation
-        // ends here.
+        // `restore` copied the snapshot's stash into the live one, so the
+        // popped snapshot's own copies can be freed (#858.2).
+        paste_stash_mod.PasteStash.freeSaved(app.gpa, entry.stash);
         app.gpa.free(entry.text);
         return true;
     }
@@ -125,9 +138,7 @@ pub const InputUndo = struct {
         }
         self.last_seen = null;
         self.restore(app, entry);
-        if (app.inputs.paste_stash.entries.items.len > 0) {
-            app.inputs.paste_stash.syncWithText(app.gpa, entry.text);
-        }
+        paste_stash_mod.PasteStash.freeSaved(app.gpa, entry.stash);
         app.gpa.free(entry.text);
         return true;
     }
@@ -137,22 +148,28 @@ pub const InputUndo = struct {
     }
 
     fn restore(self: *InputUndo, app: *App, snapshot: Snapshot) void {
+        // Bring the paste stash back in step with the text being restored;
+        // otherwise a key between undo and redo evicts the stash and redo
+        // produces a literal placeholder (#858.2).
+        app.inputs.paste_stash.restore(app.gpa, snapshot.stash) catch {};
         app.clearInput();
         app.inputs.input.insertSliceAtCursor(snapshot.text) catch return;
-        // Cursor to the snapshot position: move the gap by the delta (the
-        // same pattern Ctrl+A/Home uses).
+        // Cursor to the snapshot position: `insertSliceAtCursor` leaves the
+        // cursor at the end, and GapBuffer.moveGapLeft decrements it while
+        // moveGapRight increments it (the inverse was an OOB panic on any
+        // mid-line undo, #858.1).
         const cursor_target = @min(snapshot.cursor, snapshot.text.len);
         const current_cursor = app.inputs.input.buf.cursor;
         if (cursor_target < current_cursor) {
-            app.inputs.input.buf.moveGapRight(current_cursor - cursor_target);
+            app.inputs.input.buf.moveGapLeft(current_cursor - cursor_target);
         } else if (cursor_target > current_cursor) {
-            app.inputs.input.buf.moveGapLeft(cursor_target - current_cursor);
+            app.inputs.input.buf.moveGapRight(cursor_target - current_cursor);
         }
         // The restored state becomes the observed state immediately, so the
         // next tick does not re-snapshot the restore itself.
         const copy = app.gpa.dupe(u8, snapshot.text) catch return;
-        if (self.last_seen) |seen| app.gpa.free(seen.text);
-        self.last_seen = .{ .text = copy, .cursor = cursor_target };
+        if (self.last_seen) |seen| freeSnapshot(app.gpa, seen);
+        self.last_seen = .{ .text = copy, .cursor = cursor_target, .stash = captureStash(app) };
         self.last_seen_ms = nowMs(app);
     }
 
@@ -214,4 +231,74 @@ test "observe snapshots the empty prompt once, then coalesces bursts" {
         defer app.gpa.free(text);
         try std.testing.expectEqualStrings("hello world", text);
     }
+}
+
+test "undo and redo restore a mid-line cursor without an OOB panic (#858.1)" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+
+    var undo_state: InputUndo = .{};
+    defer undo_state.deinit(gpa);
+
+    _ = undo_state.observe(&app, 0);
+    try app.inputs.input.insertSliceAtCursor("hello world");
+    app.inputs.input.buf.moveGapLeft(6); // cursor at 5, mid-buffer
+    _ = undo_state.observe(&app, 100);
+    try app.inputs.input.insertSliceAtCursor("X");
+    _ = undo_state.observe(&app, 1000);
+
+    // Before the fix, restoring a snapshot whose cursor is mid-line called
+    // moveGapRight at the end of the buffer and sliced past its length.
+    try std.testing.expect(undo_state.undo(&app));
+    {
+        const text = concatText(&app).?;
+        defer app.gpa.free(text);
+        try std.testing.expectEqualStrings("hello world", text);
+    }
+    try std.testing.expectEqual(@as(usize, 5), app.inputs.input.buf.cursor);
+
+    try std.testing.expect(undo_state.redoStep(&app));
+    {
+        const text = concatText(&app).?;
+        defer app.gpa.free(text);
+        try std.testing.expectEqualStrings("helloX world", text);
+    }
+    try std.testing.expectEqual(@as(usize, 6), app.inputs.input.buf.cursor);
+}
+
+test "paste stash survives undo/redo so redo does not emit a literal placeholder (#858.2)" {
+    const gpa = std.testing.allocator;
+    var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(std.testing.io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+
+    var undo_state: InputUndo = .{};
+    defer undo_state.deinit(gpa);
+
+    _ = undo_state.observe(&app, 0);
+    const placeholder = try app.inputs.paste_stash.stashAt(gpa, "line1\nline2\nline3", "", 0);
+    try app.inputs.input.insertSliceAtCursor(placeholder);
+    _ = undo_state.observe(&app, 100);
+    try app.inputs.input.insertSliceAtCursor(" suffix");
+    _ = undo_state.observe(&app, 1000);
+
+    try std.testing.expect(undo_state.undo(&app));
+    try std.testing.expectEqual(@as(usize, 1), app.inputs.paste_stash.entries.items.len);
+    try std.testing.expect(undo_state.redoStep(&app));
+    try std.testing.expectEqual(@as(usize, 1), app.inputs.paste_stash.entries.items.len);
+
+    // A second undo returns to the placeholder, which must still expand to
+    // the full pasted text even though a key press synced the stash in between.
+    try std.testing.expect(undo_state.undo(&app));
+    const raw = concatText(&app).?;
+    defer app.gpa.free(raw);
+    const expanded = try app.inputs.paste_stash.expand(gpa, raw);
+    defer app.gpa.free(expanded);
+    try std.testing.expectEqualStrings("line1\nline2\nline3", expanded);
 }

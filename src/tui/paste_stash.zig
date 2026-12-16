@@ -36,17 +36,18 @@ pub const PasteStash = struct {
     next_id: usize = 1,
     /// Identity of the last text `syncWithText` reconciled against, so a
     /// repeat sync over unchanged text is an O(1) hash compare instead of
-    /// an O(entries × text) `indexOfPos` scan on every key (#815.8). A
-    /// collision (wyhash + length + buffer address) would skip a needed
-    /// resync and leave a stale start/eviction until the text next changes
-    /// — the same accepted risk as the codebase's other wyhash handles
-    /// (`auth/store.zig`, `search.zig`). `valid` is false until the first
-    /// sync and after any `stashAt`/`clear`, which change the entry set a
-    /// cached verdict was computed against.
+    /// an O(entries × text) `indexOfPos` scan on every key (#815.8). The
+    /// address is deliberately NOT part of the key: callers dupe the prompt
+    /// into a fresh transient slice for each sync, so pinning the pointer
+    /// would miss on unchanged text and defeat the cache (#858.5). A
+    /// wyhash+length collision would skip a needed resync until the text
+    /// next changes — the same accepted risk as the codebase's other
+    /// wyhash handles (`auth/store.zig`, `search.zig`). `valid` is false
+    /// until the first sync and after any `stashAt`/`clear`, which change
+    /// the entry set a cached verdict was computed against.
     last_sync_valid: bool = false,
     last_sync_hash: u64 = 0,
     last_sync_len: usize = 0,
-    last_sync_ptr: usize = 0,
 
     pub fn deinit(self: *PasteStash, gpa: std.mem.Allocator) void {
         self.clear(gpa);
@@ -134,12 +135,10 @@ pub const PasteStash = struct {
     /// invoke this when entries exist; an empty stash records no verdict.
     pub fn syncWithText(self: *PasteStash, gpa: std.mem.Allocator, text: []const u8) void {
         if (self.entries.items.len == 0) return;
-        const text_ptr: usize = if (text.len > 0) @intFromPtr(text.ptr) else 0;
         const text_hash = std.hash.Wyhash.hash(0, text);
         if (self.last_sync_valid and
             self.last_sync_hash == text_hash and
-            self.last_sync_len == text.len and
-            self.last_sync_ptr == text_ptr)
+            self.last_sync_len == text.len)
         {
             return;
         }
@@ -147,7 +146,6 @@ pub const PasteStash = struct {
             self.last_sync_valid = true;
             self.last_sync_hash = text_hash;
             self.last_sync_len = text.len;
-            self.last_sync_ptr = text_ptr;
         }
         var i: usize = 0;
         while (i < self.entries.items.len) {
@@ -180,11 +178,12 @@ pub const PasteStash = struct {
     }
 
     /// Replace each stashed entry's bound placeholder in `raw` with its full
-    /// text, clear the stash, and return an owned expanded slice. Each entry
-    /// expands at most once so literal placeholder text typed elsewhere is not
-    /// substituted.
-    pub fn expandAndClear(self: *PasteStash, gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
-        defer self.clear(gpa);
+    /// text and return an owned expanded slice, leaving the stash intact.
+    /// Callers that may still fail after expanding (queue full, editor launch)
+    /// use this so the placeholder is never lost on a failed operation (#858).
+    /// Each entry expands at most once so literal placeholder text typed
+    /// elsewhere is not substituted.
+    pub fn expand(self: *const PasteStash, gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
         if (self.entries.items.len == 0) return gpa.dupe(u8, raw);
 
         const Span = struct {
@@ -259,6 +258,68 @@ pub const PasteStash = struct {
         }
         try out.appendSlice(gpa, raw[pos..]);
         return out.toOwnedSlice(gpa);
+    }
+
+    /// Expand and then clear the stash. Submit paths that have committed the
+    /// expanded prompt use this; every other caller uses `expand`.
+    pub fn expandAndClear(self: *PasteStash, gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+        defer self.clear(gpa);
+        return self.expand(gpa, raw);
+    }
+
+    /// An owned deep copy of the stash at one prompt state. Undo/redo keeps
+    /// one of these per snapshot so an undone paste can be restored with its
+    /// full text instead of a literal placeholder (#858.2).
+    pub const Saved = struct {
+        entries: []Entry,
+        next_id: usize,
+    };
+
+    pub fn capture(self: *const PasteStash, gpa: std.mem.Allocator) !?Saved {
+        if (self.entries.items.len == 0) return null;
+        const entries = try gpa.alloc(Entry, self.entries.items.len);
+        errdefer gpa.free(entries);
+        var copied: usize = 0;
+        errdefer for (entries[0..copied]) |entry| {
+            gpa.free(entry.placeholder);
+            gpa.free(entry.full_text);
+        };
+        for (self.entries.items, 0..) |entry, i| {
+            entries[i] = .{
+                .placeholder = try gpa.dupe(u8, entry.placeholder),
+                .full_text = try gpa.dupe(u8, entry.full_text),
+                .start = entry.start,
+            };
+            copied += 1;
+        }
+        return .{ .entries = entries, .next_id = self.next_id };
+    }
+
+    /// Replace the live stash with copies of `saved`, so the saved entries
+    /// stay owned by their snapshot and can be restored repeatedly.
+    pub fn restore(self: *PasteStash, gpa: std.mem.Allocator, saved: ?Saved) !void {
+        self.clear(gpa);
+        if (saved) |snap| {
+            errdefer self.clear(gpa);
+            for (snap.entries) |entry| {
+                try self.entries.append(gpa, .{
+                    .placeholder = try gpa.dupe(u8, entry.placeholder),
+                    .full_text = try gpa.dupe(u8, entry.full_text),
+                    .start = entry.start,
+                });
+            }
+            self.next_id = snap.next_id;
+        }
+    }
+
+    pub fn freeSaved(gpa: std.mem.Allocator, saved: ?Saved) void {
+        if (saved) |snap| {
+            for (snap.entries) |entry| {
+                gpa.free(entry.placeholder);
+                gpa.free(entry.full_text);
+            }
+            gpa.free(snap.entries);
+        }
     }
 
     /// If `cursor` lies inside or immediately at the right edge of a stashed
@@ -386,4 +447,66 @@ test "PasteStash syncWithText skips unchanged text and resyncs on change (#815.8
     try std.testing.expect(!stash.last_sync_valid);
     stash.syncWithText(gpa, "no placeholder here");
     try std.testing.expectEqual(@as(usize, 0), stash.entries.items.len);
+}
+
+test "PasteStash sync cache ignores the transient buffer address (#858.5)" {
+    const gpa = std.testing.allocator;
+    var stash: PasteStash = .{};
+    defer stash.deinit(gpa);
+
+    const placeholder = try stash.stashAt(gpa, "one\ntwo\nthree", "", 0);
+    try std.testing.expectEqualStrings("[Pasted 3 lines]", placeholder);
+
+    // Callers dupe a fresh slice on every sync. Same bytes at a different
+    // address must still hit the cache instead of rescanning.
+    const first = try gpa.dupe(u8, placeholder);
+    defer gpa.free(first);
+    stash.syncWithText(gpa, first);
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items[0].start);
+
+    const second = try gpa.dupe(u8, placeholder);
+    defer gpa.free(second);
+    try std.testing.expect(first.ptr != second.ptr);
+    stash.syncWithText(gpa, second);
+    try std.testing.expectEqual(@as(usize, 1), stash.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items[0].start);
+}
+
+test "PasteStash expand leaves the stash intact for a retry" {
+    const gpa = std.testing.allocator;
+    var stash: PasteStash = .{};
+    defer stash.deinit(gpa);
+
+    _ = try stash.stashAt(gpa, "full\nbody\nhere", "", 0);
+    const expanded = try stash.expand(gpa, "[Pasted 3 lines]");
+    defer gpa.free(expanded);
+    try std.testing.expectEqualStrings("full\nbody\nhere", expanded);
+    try std.testing.expectEqual(@as(usize, 1), stash.entries.items.len);
+
+    // A second expand still finds the placeholder — the failed-enqueue path
+    // can retry without losing the paste (#858.3).
+    const again = try stash.expand(gpa, "prefix [Pasted 3 lines] suffix");
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings("prefix full\nbody\nhere suffix", again);
+}
+
+test "PasteStash capture/restore round-trips entries across undo" {
+    const gpa = std.testing.allocator;
+    var stash: PasteStash = .{};
+    defer stash.deinit(gpa);
+
+    _ = try stash.stashAt(gpa, "alpha\nbeta\ngamma", "", 0);
+    const saved = (try stash.capture(gpa)).?;
+    defer PasteStash.freeSaved(gpa, saved);
+
+    // Simulate undo to a text with no placeholder: eviction clears the stash.
+    stash.syncWithText(gpa, "before paste");
+    try std.testing.expectEqual(@as(usize, 0), stash.entries.items.len);
+
+    // Redo restores the snapshot's entries with their full text.
+    try stash.restore(gpa, saved);
+    try std.testing.expectEqual(@as(usize, 1), stash.entries.items.len);
+    const expanded = try stash.expandAndClear(gpa, "x[Pasted 3 lines]y");
+    defer gpa.free(expanded);
+    try std.testing.expectEqualStrings("xalpha\nbeta\ngammay", expanded);
 }
