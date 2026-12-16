@@ -206,12 +206,34 @@ fn readFromOsClipboard(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
     };
 }
 
+/// Whether a clipboard write helper needs the daemon-safe exec path.
+///
+/// Linux/BSD helpers (`xclip`, `wl-copy`, `xsel`) fork a selection daemon that
+/// inherits stdout/stderr; the generic run path's bounded group teardown would
+/// kill that daemon and clear the selection, so they need `runClipboardWrite`,
+/// which discards those pipes and reaps only the direct child.
+///
+/// macOS `pbcopy` and Windows `Set-Clipboard` do NOT fork such a daemon — they
+/// exit promptly — so they take the bounded `runWithOptions` path instead. That
+/// path is also required for correctness on macOS: the daemon-safe path's
+/// child-exit probe is Linux-only (`childExitedBounded` returns true at once
+/// elsewhere), so routing macOS through it drops the write timeout entirely
+/// and blocks forever on a hung `pbcopy`.
+fn clipboardWriteNeedsDaemonPath(comptime tag: std.Target.Os.Tag) bool {
+    return switch (tag) {
+        .macos, .windows => false,
+        else => true,
+    };
+}
+
 fn execWithStdin(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, stdin_data: []const u8) bool {
     const timeout = clipboardTimeout();
-    if (builtin.os.tag == .windows) {
-        // PowerShell's Set-Clipboard does not fork a selection daemon, so the
-        // ordinary run path with a tight timeout is sufficient here.
-        var result = pwsh_exec.runWithOptions(gpa, io, .{
+    if (comptime !clipboardWriteNeedsDaemonPath(builtin.os.tag)) {
+        // macOS/Windows: no selection daemon to preserve, so the bounded run
+        // path keeps a hung helper under the clipboard timeout (see helper
+        // comment above). `clipboard_exec` is pwsh on Windows, bash on macOS;
+        // both share the same RunOptions shape.
+        var result = clipboard_exec.runWithOptions(gpa, io, .{
             .cwd = ".",
             .command = cmd,
             .stdin = stdin_data,
@@ -227,8 +249,8 @@ fn execWithStdin(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, stdin_data
         }
         return true;
     }
-    // POSIX: xclip/wl-copy fork a daemon that inherits stdout/stderr. Use the
-    // dedicated path that discards those pipes and leaves the daemon alive.
+    // Linux/BSD: xclip/wl-copy fork a daemon that inherits stdout/stderr. Use
+    // the dedicated path that discards those pipes and leaves the daemon alive.
     const code = bash.runClipboardWrite(io, ".", cmd, stdin_data, timeout) catch |err| {
         log.warn("clipboard: executor failed to spawn {s} ({s})", .{ cmd, @errorName(err) });
         return false;
@@ -328,6 +350,18 @@ test "clipboard timeout is tightly bounded below the shell default" {
     try std.testing.expect(clipboard_timeout_seconds > 0);
     try std.testing.expect(clipboard_timeout_seconds <= 2);
     try std.testing.expect(clipboard_timeout_seconds < bash.timeout_seconds_default);
+}
+
+test "macOS and Windows clipboard writes use the bounded exec path" {
+    // Regression: the daemon-safe path's child-exit probe is Linux-only, so
+    // routing macOS through it dropped the write timeout and hung on pbcopy.
+    try std.testing.expect(!clipboardWriteNeedsDaemonPath(.macos));
+    try std.testing.expect(!clipboardWriteNeedsDaemonPath(.windows));
+    try std.testing.expect(clipboardWriteNeedsDaemonPath(.linux));
+    try std.testing.expect(clipboardWriteNeedsDaemonPath(.freebsd));
+    try std.testing.expect(clipboardWriteNeedsDaemonPath(.netbsd));
+    try std.testing.expect(clipboardWriteNeedsDaemonPath(.openbsd));
+    try std.testing.expect(clipboardWriteNeedsDaemonPath(.dragonfly));
 }
 
 test "OSC 52 encoding caps the payload and keeps the BEL terminator" {
