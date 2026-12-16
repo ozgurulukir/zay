@@ -10,6 +10,7 @@ const State = @import("state.zig").State;
 const plugin_api = @import("plugin_api.zig");
 const platform = @import("platform");
 const execution = @import("execution.zig");
+const extraspace_slot = @import("extraspace_slot.zig");
 
 /// Permissions granted to a plugin.
 pub const Permissions = struct {
@@ -46,7 +47,7 @@ pub const Permissions = struct {
     timeout_ms: u32 = 5000,
 };
 
-/// Data stored in lua_getextraspace for the instruction hook.
+/// Data stored in the extraspace slot (see extraspace_slot.zig) for the instruction hook.
 const HookData = execution.Budget;
 
 /// Registry key under which the per-state budget userdata is stored. It
@@ -68,8 +69,7 @@ fn monotonicNowNs() i128 {
 fn instructionHook(L: ?*c.lua_State, ar: [*c]c.lua_Debug) callconv(.c) void {
     _ = ar;
     const L_ptr = L orelse return;
-    const slot = @as(*?*HookData, @ptrCast(@alignCast(c.lua_getextraspace(L_ptr))));
-    const data = slot.* orelse return;
+    const data = extraspace_slot.getBudget(L_ptr, HookData) orelse return;
     execution.check(L_ptr);
     if (data.stop_reason == .none) {
         data.instruction_count +|= 1;
@@ -101,8 +101,7 @@ pub fn isSandboxedState(L: *c.lua_State) bool {
 /// No-op for a Lua state not created by this sandbox builder.
 pub fn resetInstructionBudget(L: *c.lua_State) void {
     if (!isSandboxedState(L)) return;
-    const slot = @as(*?*HookData, @ptrCast(@alignCast(c.lua_getextraspace(L))));
-    const data = slot.* orelse return;
+    const data = extraspace_slot.getBudget(L, HookData) orelse return;
     data.instruction_count = 0;
     data.stop_reason = .none;
     data.deadline_ns = @intCast(if (data.timeout_ms > 0)
@@ -120,8 +119,7 @@ pub fn resetInstructionBudget(L: *c.lua_State) void {
 /// `resetInstructionBudget`.
 pub fn setWallClockTimeoutMs(L: *c.lua_State, timeout_ms: u32) void {
     if (!isSandboxedState(L)) return;
-    const slot = @as(*?*HookData, @ptrCast(@alignCast(c.lua_getextraspace(L))));
-    const data = slot.* orelse return;
+    const data = extraspace_slot.getBudget(L, HookData) orelse return;
     data.timeout_ms = timeout_ms;
 }
 
@@ -143,7 +141,7 @@ pub fn createSandboxedStateWithIo(permissions: Permissions, io: ?std.Io) error{ 
     errdefer c.lua_close(L);
 
     // Initialize extraspace to null (no hook data yet)
-    @as(*?*HookData, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = null;
+    extraspace_slot.clearBudget(L, HookData);
 
     // Open all standard libraries
     c.luaL_openlibs(L);
@@ -405,7 +403,7 @@ fn setupInstructionHook(L: *c.lua_State, permissions: Permissions) std.mem.Alloc
         .memory_limit = if (permissions.memory_limit_mb > 0) @as(usize, @intCast(permissions.memory_limit_mb)) * 1024 * 1024 else std.math.maxInt(usize),
         .timeout_ms = permissions.timeout_ms,
     };
-    @as(*?*HookData, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = data;
+    extraspace_slot.setBudget(L, HookData, data);
     c.lua_sethook(L, instructionHook, c.LUA_MASKCOUNT, 1000);
     resetInstructionBudget(L);
 }
@@ -778,7 +776,7 @@ test "sandbox: budget API no-ops on a manifest-shaped extraspace" {
     const L = c.luaL_newstate() orelse return error.LuaInitFailed;
     defer c.lua_close(L);
     var manifest_budget = ManifestShapedBudget{};
-    @as(*?*ManifestShapedBudget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &manifest_budget;
+    extraspace_slot.slotPtr(L, ManifestShapedBudget).* = &manifest_budget;
     const before = std.mem.toBytes(manifest_budget);
 
     resetInstructionBudget(L);

@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c");
 const platform = @import("platform");
+const extraspace_slot = @import("extraspace_slot.zig");
 
 pub const StopReason = enum {
     none,
@@ -57,7 +58,7 @@ pub fn setDispatchCtx(L: *c.lua_State, ctx: DispatchCtx) void {
 }
 
 pub fn budget(L: *c.lua_State) ?*Budget {
-    return @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).*;
+    return extraspace_slot.getBudget(L, Budget);
 }
 
 pub fn check(L: *c.lua_State) void {
@@ -193,7 +194,7 @@ test "execution: budget retrieval and stopped check" {
     defer L.deinit();
 
     // A fresh Lua state does not initialize the extraspace budget slot.
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = null;
+    extraspace_slot.clearBudget(L.handle, Budget);
     try testing.expect(budget(L.handle) == null);
     try testing.expect(!stopped(L.handle));
 
@@ -203,7 +204,7 @@ test "execution: budget retrieval and stopped check" {
         .memory_limit = 1024 * 1024,
         .timeout_ms = 1000,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     try testing.expectEqual(&b, budget(L.handle));
     try testing.expect(!stopped(L.handle));
@@ -231,7 +232,7 @@ test "execution: checkMemoryLimit honors the budget and treats 0 as unlimited" {
         .memory_limit = 0,
         .timeout_ms = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     // 0 means unlimited: a fresh state already sits above a 0-byte ceiling,
     // so the helper must skip the comparison entirely.
@@ -250,7 +251,7 @@ test "execution: checkMemoryLimit honors the budget and treats 0 as unlimited" {
     try testing.expectEqual(StopReason.timeout, b.stop_reason);
 
     // No budget attached is a no-op, never a crash.
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = null;
+    extraspace_slot.clearBudget(L.handle, Budget);
     checkMemoryLimit(L.handle);
     try testing.expect(budget(L.handle) == null);
 }
@@ -265,7 +266,7 @@ test "execution: check handles timeout and atomic cancellation" {
         .memory_limit = 0,
         .timeout_ms = 100,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     // Set deadline in past
     b.deadline_ns = @intCast(platform.monotonicNowNs() - 1000);
@@ -292,7 +293,7 @@ test "execution: noteError sets canceled stop_reason on error.Canceled" {
         .memory_limit = 0,
         .timeout_ms = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     noteError(L.handle, error.OutOfMemory);
     try testing.expectEqual(StopReason.none, b.stop_reason);
@@ -311,7 +312,7 @@ test "execution: capDeadline and ioTimeout calculation" {
         .memory_limit = 0,
         .timeout_ms = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     // ioTimeout with no deadline
     const t1 = ioTimeout(L.handle, 10);
@@ -345,7 +346,7 @@ test "execution: pushGuardedFunction executes when active and raises when stoppe
         .memory_limit = 0,
         .timeout_ms = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     const Dummy = struct {
         fn add(state: ?*c.lua_State) callconv(.c) c_int {
@@ -384,7 +385,7 @@ test "execution: installProtectedCallGuards makes cancellation sticky across pca
         .memory_limit = 0,
         .timeout_ms = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     installProtectedCallGuards(L.handle);
 
@@ -439,7 +440,7 @@ test "noteError_handlesNullBudget_whenExtraspaceIsNull" {
     const L = c.luaL_newstate() orelse return error.OutOfMemory;
     defer c.lua_close(L);
 
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = null;
+    extraspace_slot.clearBudget(L, Budget);
 
     try std.testing.expect(budget(L) == null);
 
@@ -496,7 +497,7 @@ test "budget_returnsNull_whenExtraSpaceIsEmpty" {
     const L = c.luaL_newstate() orelse return error.LuaInitFailed;
     defer c.lua_close(L);
 
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = null;
+    extraspace_slot.clearBudget(L, Budget);
     try std.testing.expectEqual(@as(?*Budget, null), budget(L));
 }
 
@@ -511,7 +512,7 @@ test "budget_returnsBudgetPointer_whenExtraSpaceIsSet" {
         .timeout_ms = 5000,
     };
 
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &test_budget;
+    extraspace_slot.setBudget(L, Budget, &test_budget);
 
     const b = budget(L);
     try std.testing.expect(b != null);
@@ -532,7 +533,7 @@ test "returnsUncappedTimeout_whenNoBudgetAttached" {
     defer L_state.deinit();
     const L = L_state.handle;
     // A fresh Lua state does not initialize the extraspace budget slot.
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = null;
+    extraspace_slot.clearBudget(L, Budget);
 
     // Act
     const timeout = ioTimeout(L, 5);
@@ -554,7 +555,7 @@ test "returnsUncappedTimeout_whenBudgetHasZeroDeadline" {
         .timeout_ms = 0,
         .deadline_ns = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &b;
+    extraspace_slot.setBudget(L, Budget, &b);
 
     // Act
     const timeout = ioTimeout(L, 10);
@@ -577,7 +578,7 @@ test "returnsRequestedTimeout_whenDeadlineIsFurtherThanRequested" {
         .timeout_ms = 0,
         .deadline_ns = @intCast(now + 10 * std.time.ns_per_s),
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &b;
+    extraspace_slot.setBudget(L, Budget, &b);
 
     // Act
     const timeout = ioTimeout(L, 2);
@@ -601,7 +602,7 @@ test "returnsCappedTimeout_whenDeadlineIsSoonerThanRequested" {
         .timeout_ms = 0,
         .deadline_ns = @intCast(now + deadline_delta),
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &b;
+    extraspace_slot.setBudget(L, Budget, &b);
 
     // Act
     const timeout = ioTimeout(L, 10);
@@ -626,7 +627,7 @@ test "returnsZeroTimeout_whenDeadlineIsExpired" {
         .timeout_ms = 0,
         .deadline_ns = @intCast(now - 1 * std.time.ns_per_s),
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L)))).* = &b;
+    extraspace_slot.setBudget(L, Budget, &b);
 
     // Act
     const timeout = ioTimeout(L, 5);
@@ -641,7 +642,7 @@ test "returnsSafely_whenBudgetIsNull" {
     var L = try State.init();
     defer L.deinit();
 
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = null;
+    extraspace_slot.clearBudget(L.handle, Budget);
 
     check(L.handle);
     try std.testing.expectEqual(@as(?*Budget, null), budget(L.handle));
@@ -658,7 +659,7 @@ test "preservesStopReason_whenAlreadyStopped" {
         .timeout_ms = 1000,
         .stop_reason = .memory_limit,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     check(L.handle);
     try std.testing.expectEqual(StopReason.memory_limit, b.stop_reason);
@@ -674,7 +675,7 @@ test "setsCanceled_whenDispatchCtxCancelIsTrue" {
         .memory_limit = 1024 * 1024,
         .timeout_ms = 1000,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     var cancel_flag = std.atomic.Value(bool).init(true);
     setDispatchCtx(L.handle, .{ .cancel = &cancel_flag });
@@ -693,7 +694,7 @@ test "preservesNone_whenDispatchCtxCancelIsFalse" {
         .memory_limit = 1024 * 1024,
         .timeout_ms = 1000,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     setDispatchCtx(L.handle, .{ .cancel = &cancel_flag });
@@ -725,7 +726,7 @@ test "setsCanceled_whenIoCheckCancelFails" {
         .timeout_ms = 1000,
         .io = mock_io,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     check(L.handle);
     try std.testing.expectEqual(StopReason.canceled, b.stop_reason);
@@ -742,7 +743,7 @@ test "setsTimeout_whenMonotonicDeadlineHasPassed" {
         .timeout_ms = 1000,
         .deadline_ns = @intCast(platform.monotonicNowNs() - 1),
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     check(L.handle);
     try std.testing.expectEqual(StopReason.timeout, b.stop_reason);
@@ -759,7 +760,7 @@ test "preservesNone_whenMonotonicDeadlineIsInFuture" {
         .timeout_ms = 1000,
         .deadline_ns = @intCast(platform.monotonicNowNs() + std.time.ns_per_s * 10),
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     check(L.handle);
     try std.testing.expectEqual(StopReason.none, b.stop_reason);
@@ -775,7 +776,7 @@ test "noteError_setsCanceled_onlyForCanceledError" {
         .memory_limit = 1024 * 1024,
         .timeout_ms = 1000,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     // Arrange & Act: non-canceled error
     noteError(L.handle, error.OutOfMemory);
@@ -798,7 +799,7 @@ test "stopped_returnsTrue_whenStopReasonIsNotNone" {
         .memory_limit = 1024 * 1024,
         .timeout_ms = 1000,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     try std.testing.expect(!stopped(L.handle));
 
@@ -817,7 +818,7 @@ test "capDeadline_restrictsDeadline_withoutExtendingIt" {
         .timeout_ms = 1000,
         .deadline_ns = 0,
     };
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(L.handle)))).* = &b;
+    extraspace_slot.setBudget(L.handle, Budget, &b);
 
     // Arrange & Act: initial cap
     capDeadline(L.handle, 5000);
@@ -835,7 +836,7 @@ test "execution: stopped returns false when no budget attached" {
     defer state.deinit();
 
     // Raw lua state has no budget pointer in extraspace
-    @as(*?*Budget, @ptrCast(@alignCast(c.lua_getextraspace(state.handle)))).* = null;
+    extraspace_slot.clearBudget(state.handle, Budget);
     try std.testing.expect(!stopped(state.handle));
 }
 

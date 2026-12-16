@@ -11,6 +11,7 @@ const State = @import("state.zig").State;
 const bridge = @import("bridge.zig");
 const sandbox = @import("sandbox.zig");
 const platform = @import("platform");
+const extraspace_slot = @import("extraspace_slot.zig");
 
 pub const max_manifest_bytes = 256 * 1024;
 
@@ -24,7 +25,7 @@ pub fn evaluate(gpa: std.mem.Allocator, bytes: []const u8) !Manifest {
     const handle = c.lua_newstate(ManifestBudget.allocate, &budget) orelse return error.OutOfMemory;
     var state: State = .{ .handle = handle };
     defer state.deinit();
-    @as(*?*ManifestBudget, @ptrCast(@alignCast(c.lua_getextraspace(handle)))).* = &budget;
+    extraspace_slot.setManifestBudget(handle, ManifestBudget, &budget);
     c.lua_sethook(handle, ManifestBudget.hook, c.LUA_MASKCOUNT, 1000);
     const source = if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) bytes[3..] else bytes;
     const load_status = c.luaL_loadbufferx(handle, source.ptr, source.len, "plugin.lua", "t");
@@ -61,7 +62,7 @@ const ManifestBudget = struct {
     fn hook(handle: ?*c.lua_State, debug: [*c]c.lua_Debug) callconv(.c) void {
         _ = debug;
         const state = handle.?;
-        const self = @as(*?*ManifestBudget, @ptrCast(@alignCast(c.lua_getextraspace(state)))).*.?;
+        const self = extraspace_slot.getManifestBudget(state, ManifestBudget).?;
         self.hook_count += 1;
         if (self.hook_count >= 1000 or platform.monotonicNowNs() >= self.deadline_ns) {
             self.exhausted = true;
