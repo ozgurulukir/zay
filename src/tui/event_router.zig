@@ -1991,6 +1991,52 @@ test "bracketed paste: stray paste_end clears the flag" {
     try std.testing.expect(!app.pasting);
 }
 
+test "bracketed paste during a permission gate never approves it (#857.1)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try App.init(io, gpa, &agent);
+    defer app.deinit();
+    app.bindInputCallbacks();
+
+    // A blocked tool approval makes the permission overlay the active modal.
+    app.thread.worker_context = .{ .gpa = gpa, .io = io };
+    app.thread.worker_context.?.approval.command = try gpa.dupe(u8, "echo test");
+    app.thread.worker_context.?.approval.tool_name = "bash";
+
+    var root: RootWidget = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = io, .alloc = arena.allocator(), .cmds = .empty };
+
+    try std.testing.expectEqual(root_layout.ModalLayer.permission, root_layout.activeModalLayer(&app));
+
+    try captureEvent(&app, &root, &ctx, .paste_start);
+    try std.testing.expect(app.pasting);
+
+    // Outside a paste, `y` and `a` resolve the gate as approve. Inside a
+    // bracketed paste they are inert content and must leave the gate pending.
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = 'y' } });
+    try std.testing.expect(app.thread.worker_context.?.approval.decision == null);
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = 'a' } });
+    try std.testing.expect(app.thread.worker_context.?.approval.decision == null);
+    try std.testing.expect(app.pasting);
+
+    // Once the paste ends the same key is a real approval again.
+    try captureEvent(&app, &root, &ctx, .paste_end);
+    try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = 'y' } });
+    try std.testing.expect(app.thread.worker_context.?.approval.decision != null);
+    try std.testing.expectEqual(
+        @import("agent_worker.zig").ApprovalDecision.approve,
+        app.thread.worker_context.?.approval.decision.?,
+    );
+
+    gpa.free(app.thread.worker_context.?.approval.command.?);
+    app.thread.worker_context.?.approval.command = null;
+    app.thread.worker_context = null;
+}
+
 test "MCP add-server form: Enter reaches the handler instead of the chat submit" {
     const gpa = std.testing.allocator;
     var agent = agent_mod.Agent.init(gpa, std.testing.io, ".", .none);
