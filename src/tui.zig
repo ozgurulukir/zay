@@ -619,6 +619,7 @@ pub const App = struct {
     // isPasting/setPasting (-> pasting), getTreeState (-> pickers.tree),
     // getProviderPicker (-> provider_state.picker), getProviderKeyInput
     // (-> provider_state.key_input), getModels (-> pickers.models),
+    // getResumeGroupBy (-> nav.resume_group_by),
     // get/setResumeSelection, get/setLanesSelection, getLanesPurpose,
     // get/setCommandSelection, get/setBlockNav (-> nav.*), setSplitMode
     // (-> split_mode), getLanesChipRect (-> frame_geometry.lanes_chip_rect),
@@ -632,9 +633,11 @@ pub const App = struct {
     // isNormalMode/isDiffViewerMode (named mode predicates), the at-search
     // family (union-tag guards + results derivation), isInputEmpty,
     // threadsCount, turnStateIsActive, queuedCount, transcriptHasSelection
-    // (named thread-state predicates), peekPaletteInput* (allocation +
+    // (named thread-state predicates), peekPaletteInput*/peekInput/
+    // peekCommentInput (allocation +
     // concatenation), closeBackgroundModal/toggleResumeGroupBy (multi-field
-    // transitions), setMode/setModeKeepInput (input-pairing transitions).
+    // transitions), setMode/setModeKeepInput (input-pairing transitions),
+    // jumpTranscriptToTop/pageTranscript (transcript_nav operations).
     // ----------
 
     pub fn inputWidget(self: *App) vxfw.Widget {
