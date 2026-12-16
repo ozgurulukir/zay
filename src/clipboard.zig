@@ -38,9 +38,36 @@ fn clipboardTimeout() std.Io.Timeout {
 }
 
 pub const CopyResult = struct {
+    /// Bytes actually delivered to at least one clipboard backend.
     copied_bytes: usize,
+    /// True when the original text exceeded the backend that received it.
     truncated: bool,
+    /// Cap of the backend that received the bytes, for an accurate notice.
+    limit_bytes: usize,
+
+    /// Notice suffix describing what was dropped. The OSC 52 cap only matters
+    /// when the native clipboard write failed (e.g. headless SSH): otherwise
+    /// the full text still reached the OS clipboard and OSC 52 is a bonus.
+    pub fn truncationNote(self: CopyResult) []const u8 {
+        if (!self.truncated) return "";
+        if (self.copied_bytes == 0) return " (clipboard unavailable)";
+        return if (self.limit_bytes == osc52_text_max)
+            " (truncated at 64 KB OSC 52 limit)"
+        else
+            " (truncated at 10 MB limit)";
+    }
 };
+
+/// Pure combination of the two backend outcomes. Kept separate so the
+/// reporting logic is testable without spawning OS clipboard helpers.
+fn makeCopyResult(text_len: usize, send_len: usize, osc_len: usize, native_ok: bool) CopyResult {
+    const copied: usize = if (native_ok) send_len else osc_len;
+    return .{
+        .copied_bytes = copied,
+        .truncated = text_len > copied,
+        .limit_bytes = if (native_ok) max_clipboard_bytes else osc52_text_max,
+    };
+}
 
 /// Copy `text` to the system clipboard.
 ///
@@ -48,20 +75,17 @@ pub const CopyResult = struct {
 /// OS clipboard tools (`wl-copy`, `xclip`, `pbcopy`, etc.) so external
 /// desktop applications also receive the text.
 pub fn copyToClipboard(gpa: std.mem.Allocator, io: std.Io, text: []const u8) CopyResult {
-    if (text.len == 0) return .{ .copied_bytes = 0, .truncated = false };
+    if (text.len == 0) return .{ .copied_bytes = 0, .truncated = false, .limit_bytes = max_clipboard_bytes };
     const send_len = @min(text.len, max_clipboard_bytes);
     const slice = text[0..send_len];
 
-    // 1. Terminal OSC 52 escape sequence.
-    sendOsc52(gpa, slice);
+    // 1. Terminal OSC 52 escape sequence (capped, returns source bytes sent).
+    const osc_len = sendOsc52(gpa, slice) orelse 0;
 
-    // 2. Native OS clipboard command.
-    copyToOsClipboard(gpa, io, slice);
+    // 2. Native OS clipboard command (full slice, reports success).
+    const native_ok = copyToOsClipboard(gpa, io, slice);
 
-    return .{
-        .copied_bytes = send_len,
-        .truncated = text.len > max_clipboard_bytes,
-    };
+    return makeCopyResult(text.len, send_len, osc_len, native_ok);
 }
 
 /// Read text from the system clipboard using OS clipboard tools.
@@ -94,10 +118,12 @@ fn buildOsc52(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
 }
 
 /// Send OSC 52 sequence to stdout (`\x1b]52;c;<base64>\x07`).
-fn sendOsc52(gpa: std.mem.Allocator, text: []const u8) void {
-    const buf = buildOsc52(gpa, text) catch return;
+/// Returns the number of source bytes actually encoded, or null on OOM.
+fn sendOsc52(gpa: std.mem.Allocator, text: []const u8) ?usize {
+    const buf = buildOsc52(gpa, text) catch return null;
     defer gpa.free(buf);
     platform.writeToFd(1, buf);
+    return @min(text.len, osc52_text_max);
 }
 
 // ---------------------------------------------------------------------------
@@ -151,19 +177,19 @@ fn isWayland() bool {
     return std.c.getenv("WAYLAND_DISPLAY") != null;
 }
 
-fn copyToOsClipboard(gpa: std.mem.Allocator, io: std.Io, text: []const u8) void {
-    switch (builtin.os.tag) {
-        .macos => _ = execWithStdin(gpa, io, "pbcopy", text),
-        .windows => _ = execWithStdin(gpa, io, windowsWriteCommand(), text),
-        else => {
+fn copyToOsClipboard(gpa: std.mem.Allocator, io: std.Io, text: []const u8) bool {
+    return switch (builtin.os.tag) {
+        .macos => execWithStdin(gpa, io, "pbcopy", text),
+        .windows => execWithStdin(gpa, io, windowsWriteCommand(), text),
+        else => blk: {
             // Linux / BSD / POSIX — check Wayland (wl-copy) then X11 (xclip / xsel).
             if (isWayland()) {
-                if (execWithStdin(gpa, io, "wl-copy", text)) return;
+                if (execWithStdin(gpa, io, "wl-copy", text)) break :blk true;
             }
-            if (execWithStdin(gpa, io, "xclip -selection clipboard", text)) return;
-            _ = execWithStdin(gpa, io, "xsel --clipboard --input", text);
+            if (execWithStdin(gpa, io, "xclip -selection clipboard", text)) break :blk true;
+            break :blk execWithStdin(gpa, io, "xsel --clipboard --input", text);
         },
-    }
+    };
 }
 
 fn readFromOsClipboard(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
@@ -337,4 +363,30 @@ test "clipboard read limit aligns with the 10 MB clipboard contract" {
     // Regression for #856 finding 4: a 512 KB drain limit rejected larger
     // clipboards as StreamTooLong, so paste silently appeared empty.
     try std.testing.expect(capture_sink.stdout_bytes_limit >= max_clipboard_bytes);
+}
+
+test "copy result reports the OSC 52 cap when the native clipboard is unavailable" {
+    // Regression for #856: capping OSC 52 at 64 KB while reporting the full
+    // 10 MB copy silently lost data on headless sessions (no xclip/wl-copy).
+    const two_mb = 2 * 1024 * 1024;
+
+    const capped = makeCopyResult(two_mb, two_mb, osc52_text_max, false);
+    try std.testing.expectEqual(osc52_text_max, capped.copied_bytes);
+    try std.testing.expect(capped.truncated);
+    try std.testing.expectEqualStrings(" (truncated at 64 KB OSC 52 limit)", capped.truncationNote());
+
+    // Native success: the full text is in the OS clipboard, so the OSC 52
+    // convenience copy being capped is not a truncation for the user.
+    const native = makeCopyResult(two_mb, two_mb, osc52_text_max, true);
+    try std.testing.expectEqual(two_mb, native.copied_bytes);
+    try std.testing.expect(!native.truncated);
+    try std.testing.expectEqualStrings("", native.truncationNote());
+
+    const none = makeCopyResult(1024, 1024, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), none.copied_bytes);
+    try std.testing.expectEqualStrings(" (clipboard unavailable)", none.truncationNote());
+
+    const huge = makeCopyResult(max_clipboard_bytes + 1, max_clipboard_bytes, osc52_text_max, true);
+    try std.testing.expect(huge.truncated);
+    try std.testing.expectEqualStrings(" (truncated at 10 MB limit)", huge.truncationNote());
 }
