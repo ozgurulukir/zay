@@ -13,8 +13,8 @@ Record all five fields for each invariant before concluding:
 
 1. **Protected state or boundary** — what corruption, race, leak, or layer violation it prevents.
 2. **Smallest owner** — the narrowest module or struct that can enforce it.
-3. **Structural encoding** — how a `union(enum)`, branded/validated type, narrow context struct, or runtime `assert` makes invalid states unrepresentable or immediately caught.
-4. **Failure and teardown behavior** — rollback, `errdefer`, cancellation, and cleanup guarantees.
+3. **Structural encoding** — how a `union(enum)`, branded/validated type, narrow context struct, or runtime `assert` makes invalid states unrepresentable or immediately caught. Avoid parallel boolean + optional pairs (derive state from one source) and derive shapes from authoritative schemas (`schema/`, `build.zig.zon`) instead of duplicating them.
+4. **Failure, boundary, and teardown behavior** — validate/parse untrusted input once at system boundaries (CLI, config, network, DB) and trust typed data internally; ensure lifecycle/recovery operations converge idempotently across crashes and retries, with explicit rollback, `errdefer`, cancellation, and cleanup guarantees.
 5. **Proving regression test** — the test name and location that exercises both valid and invalid transitions.
 
 ## Existing Zay contracts to preserve

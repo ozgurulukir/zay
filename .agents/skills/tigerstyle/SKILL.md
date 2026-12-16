@@ -21,7 +21,7 @@ Safety, clarity, and explicit ownership come first. Pair this skill with `docs/D
 ## Memory, concurrency, and types
 
 - Make post-startup allocations explicit, tightly scoped, and paired with `defer` or `errdefer`; use blank lines to group allocation and `defer` pairs. Never let an `errdefer` fire after manual `deinit` on an error path, and free buffers explicitly before `return null` inside `catch` blocks.
-- Shrink variable scope: declare variables as close to first use as possible to avoid place-of-check-to-place-of-use gaps and variable misuse.
+- Shrink variable scope: declare variables as close to first use as possible (preferring locals over fields and fields over module state) to avoid place-of-check-to-place-of-use gaps and variable misuse, and collapse one-caller wrappers that add indirection without owning an invariant.
 - Pass read-only arguments larger than 16 bytes as `*const T` to prevent accidental stack copies.
 - Initialize large or immovable structs in place via out-pointers (`fn init(target: *LargeStruct) !void`); in-place initialization is viral up the enclosing container.
 - Zero padding/buffers cleanly to avoid buffer bleeds or non-deterministic output.

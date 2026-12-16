@@ -32,13 +32,13 @@ Write two or three genuinely different shapes, not cosmetic variations. Derive e
 
 ## Choose
 
-Pick the smallest shape that makes invalid states unrepresentable and keeps the reader's path short. State each rejected alternative and why it loses (wrong owner, extra mutable state, cross-layer import, blocked render path, unsafe retry, or speculative compatibility code).
+Pick the smallest shape that makes invalid states unrepresentable, keeps the reader's path short, and integrates new requirements as if they were foundational rather than bolted on. Prefer subtracting dead weight before adding layers, avoid threading signals through extra hops when a direct owner exists, and eliminate shared mutable state before reaching for locks (serialize structurally only when a single writer is a real invariant). State each rejected alternative and why it loses (wrong owner, extra mutable state, cross-layer import, blocked render path, unsafe retry, or speculative compatibility code).
 
 Proceed without a human checkpoint by default. Pause only when the user asks to review the design first or when a choice causes an irreversible external change.
 
 ## Implement
 
-Treat the chosen sketch as a contract: if implementation needs a new parameter or escape hatch, update the sketch before stacking workarounds. Preserve Zay's core invariants:
+Treat the chosen sketch as a contract: if implementation needs a new parameter or escape hatch, update the sketch before stacking workarounds. Deliver the full user loop implied by the change (including loading, empty, and error states, not just happy paths). Preserve Zay's core invariants:
 
 - `lib/` leaves never import `src/` (`INV-LEAF-1`).
 - TUI leaf widgets take props/view models, not `*App` (`INV-WIDGET-1`).

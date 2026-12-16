@@ -29,8 +29,14 @@ Zay's terminal UI uses `libvaxis` and its `vxfw` widget layer (`build.zig.zon` p
 - Route lane worktree provisioning through `src/tui/lane_lifecycle.zig` and `src/tui/lanes/worktree_job.zig` (`LaneBridge`), keeping git worktree work off the render path.
 - Preserve lane teardown order (`cleanupLaneWorktreeAndBranch`): drop manifest row, terminate child processes, remove the worktree, then prune if removal failed.
 
+## UX and visual polish
+
+- **Keyboard & focus**: Keep tab/navigation order aligned with visual order, ensure overlays and sticky bars never obscure focused controls, and provide predictable `Esc`/cancel routes in modals and pickers.
+- **Token-driven states**: Use `*const Palette` semantic tokens (no ad-hoc colors), pair color with glyphs or labels so meaning never relies on color alone, and keep focused/disabled/active states distinct without shifting layout bounds.
+- **Layout stability & text resilience**: Reserve space for async content to avoid layout jumps, handle truncation/wrapping cleanly for badges and narrow terminals, and implement the loading, empty, and error states each flow implies.
+
 ## Verification
 
 1. Reproduce reported UI behavior with a focused test or scripted smoke check before editing.
 2. Wire new TUI test files into `src/tui/tests.zig` and `src/root.zig` (`_ = @import(...)` inside `test`), then run `zig build test -Dtest-filter=<substring>` followed by `zig build test`.
-3. After changes to mode transitions, focus routing, overlays, or input drawing, run `zig build && python3 tools/pty-smoke/pty_smoke.py` per `docs/BUILDING.md#verifying`. Verify Windows behavior when touching terminal, path, socket, shell, or worktree code.
+3. After changes to mode transitions, focus routing, overlays, or input drawing, run `zig build && python3 tools/pty-smoke/pty_smoke.py` per `docs/BUILDING.md#verifying`, checking rendered output for clipped text, alignment, and contrast. Verify Windows behavior when touching terminal, path, socket, shell, or worktree code.
