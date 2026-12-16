@@ -289,292 +289,362 @@ fn routeMouse(
     // again on the next frame if it didn't.
     if (lifecycle.decideShouldTick(root)) try root.ensureTick(ctx);
     const layer = root_layout.activeModalLayer(app);
-    if (mouse.button == .wheel_up or mouse.button == .wheel_down) {
-        if (app.getMode() == .help) {
-            if (mouse.button == .wheel_up) {
-                app.pickers.help.scrollUp(2);
-                ctx.consumeAndRedraw();
-                return;
-            }
-            if (mouse.button == .wheel_down) {
-                app.pickers.help.scrollDown(2, help_picker.bodyRows(app.drawnOverlayHeight()));
-                ctx.consumeAndRedraw();
-                return;
-            }
-        }
-        if (layer == .permission) {
-            if (mouse.button == .wheel_up) {
-                if (app.thread.permission_scroll > 0) app.thread.permission_scroll -= 1;
-            } else {
-                app.thread.permission_scroll += 1;
-            }
+    if (try routeMouseWheel(app, ctx, mouse, layer)) return;
+    if (try routeMousePress(app, root, ctx, mouse, layer)) return;
+    if (try routeMouseDrag(app, ctx, mouse, layer)) return;
+    if (routeMouseHover(app, ctx, mouse, layer)) return;
+    if (routeMouseRelease(app, ctx, mouse)) return;
+}
+
+/// Wheel routing, in priority order: help scroll, permission scroll, diff
+/// browsing, overlay selection, background-jobs modal, @-search popup, then
+/// the transcript's own auto-scroll follow. Returns true when the wheel
+/// event was handled (the first matching layer owns it).
+fn routeMouseWheel(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
+    if (mouse.button != .wheel_up and mouse.button != .wheel_down) return false;
+    if (app.getMode() == .help) {
+        if (mouse.button == .wheel_up) {
+            app.pickers.help.scrollUp(2);
             ctx.consumeAndRedraw();
-            return;
+            return true;
         }
-        if (app.isDiffViewerMode()) {
-            if (app.diff.sub == .browse) {
-                app.diff.moveCursor(if (mouse.button == .wheel_up) -3 else 3);
-                ctx.consumeAndRedraw();
-            } else {
-                ctx.consumeEvent();
-            }
-            return;
-        }
-        if (layer == .overlay) {
-            if (mouse.button == .wheel_up) {
-                _ = try command_router.handleCommandKey(app, .{ .codepoint = vaxis.Key.up });
-            } else {
-                _ = try command_router.handleCommandKey(app, .{ .codepoint = vaxis.Key.down });
-            }
+        if (mouse.button == .wheel_down) {
+            app.pickers.help.scrollDown(2, help_picker.bodyRows(app.drawnOverlayHeight()));
             ctx.consumeAndRedraw();
-            return;
+            return true;
         }
-        if (layer == .background) {
-            const key: vaxis.Key = .{ .codepoint = if (mouse.button == .wheel_up) vaxis.Key.up else vaxis.Key.down };
-            if (app.handleBackgroundModalKey(key)) ctx.consumeAndRedraw() else ctx.consumeEvent();
-            return;
+    }
+    if (layer == .permission) {
+        if (mouse.button == .wheel_up) {
+            if (app.thread.permission_scroll > 0) app.thread.permission_scroll -= 1;
+        } else {
+            app.thread.permission_scroll += 1;
         }
-        if (layer == .at_search) {
-            const key: vaxis.Key = .{ .codepoint = if (mouse.button == .wheel_up) vaxis.Key.up else vaxis.Key.down };
-            if (try command_router.MentionPopup.handle(app, key)) ctx.consumeAndRedraw() else ctx.consumeEvent();
-            return;
+        ctx.consumeAndRedraw();
+        return true;
+    }
+    if (app.isDiffViewerMode()) {
+        if (app.diff.sub == .browse) {
+            app.diff.moveCursor(if (mouse.button == .wheel_up) -3 else 3);
+            ctx.consumeAndRedraw();
+        } else {
+            ctx.consumeEvent();
         }
-        if (mouse.button == .wheel_up) app.setThreadAutoScroll(false);
-        if (mouse.button == .wheel_down) app.updateMouseAutoScroll();
+        return true;
+    }
+    if (layer == .overlay) {
+        if (mouse.button == .wheel_up) {
+            _ = try command_router.handleCommandKey(app, .{ .codepoint = vaxis.Key.up });
+        } else {
+            _ = try command_router.handleCommandKey(app, .{ .codepoint = vaxis.Key.down });
+        }
+        ctx.consumeAndRedraw();
+        return true;
+    }
+    if (layer == .background) {
+        const key: vaxis.Key = .{ .codepoint = if (mouse.button == .wheel_up) vaxis.Key.up else vaxis.Key.down };
+        if (app.handleBackgroundModalKey(key)) ctx.consumeAndRedraw() else ctx.consumeEvent();
+        return true;
+    }
+    if (layer == .at_search) {
+        const key: vaxis.Key = .{ .codepoint = if (mouse.button == .wheel_up) vaxis.Key.up else vaxis.Key.down };
+        if (try command_router.MentionPopup.handle(app, key)) ctx.consumeAndRedraw() else ctx.consumeEvent();
+        return true;
+    }
+    if (mouse.button == .wheel_up) app.setThreadAutoScroll(false);
+    if (mouse.button == .wheel_down) app.updateMouseAutoScroll();
+    return false;
+}
+
+/// Left-press routing in layer order: permission modal, overlay dismiss /
+/// activation, background/@-search swallow, the diff viewer's early exit,
+/// then the unconsumed chrome hits and transcript selection. Any press
+/// clears the hover highlight first. Returns true when the press was
+/// handled (consumed, activated, or deliberately swallowed).
+fn routeMousePress(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
+    if (mouse.type != .press or mouse.button != .left) return false;
+    app.nav.hover_target = null;
+    if (try routeMousePressPermission(app, ctx, mouse, layer)) return true;
+    if (try routeMousePressOverlay(app, root, ctx, mouse, layer)) return true;
+    if (routeMousePressModalBlock(ctx, layer)) return true;
+    if (app.isDiffViewerMode()) return true;
+    if (try routeMousePressChrome(app, root, ctx, mouse)) return true;
+    if (try routeMousePressSelection(app, ctx, mouse)) return true;
+    return false;
+}
+
+/// Left-press step 1: the permission modal owns all clicks while active —
+/// button hit-testing resolves the choice, anything else is consumed so the
+/// click never leaks behind the modal. Returns true when handled.
+fn routeMousePressPermission(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
+    // 1. Permission modal owns all clicks while active.
+    if (layer == .permission) {
+        if (app.frame_geometry.permission_buttons) |buttons| {
+            for (buttons) |btn| {
+                if (btn.contains(mouse.row, mouse.col)) {
+                    switch (btn.choice) {
+                        .approve => try app.resolvePermission(.approve),
+                        .approve_session => try app.resolvePermission(.approve_session),
+                        .reject => try app.resolvePermission(.reject),
+                        .reject_with_reason => try app.resolvePermission(.{ .reject_with_reason = "Rejected by user: command refused" }),
+                    }
+                    ctx.consumeAndRedraw();
+                    return true;
+                }
+            }
+        }
+        ctx.consumeEvent();
+        return true;
+    }
+    return false;
+}
+
+/// Left-press step 2: a click outside the modal overlay cancels back to
+/// normal mode; a click on a row activates it; clicks on the panel chrome
+/// are consumed so they never leak to panes behind. Returns true when
+/// handled.
+fn routeMousePressOverlay(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
+    // 2. Modal overlay dismiss (click outside) or row activation; clicks
+    // inside non-row chrome are consumed so they never leak to panes behind.
+    if (layer == .overlay) {
+        if (app.frame_geometry.overlay_panel_rect) |rect| {
+            if (!rect.contains(mouse.row, mouse.col)) {
+                // Cancel repeatedly until returning to .normal (some pickers
+                // step back to .command on a single cancel) and sync focus (#292).
+                var guard: u8 = 0;
+                while (app.getMode() != .normal and guard < 4) : (guard += 1) {
+                    if (!try lifecycle.transitionMode(root, ctx, .cancel)) break;
+                }
+                if (app.getMode() != .normal) {
+                    app.setMode(.normal);
+                    try root.syncFocus(ctx);
+                }
+                ctx.consumeAndRedraw();
+                return true;
+            } else if (selectOverlayRowAt(app, rect, mouse.row)) {
+                try root.submit(ctx);
+                return true;
+            }
+        }
+        ctx.consumeEvent();
+        return true;
+    }
+    return false;
+}
+
+/// Left-press step 3: the background jobs modal and @-search popup block
+/// clicks from leaking into the transcript or split panes beneath them.
+fn routeMousePressModalBlock(ctx: *vxfw.EventContext, layer: root_layout.ModalLayer) bool {
+    // 3. Background jobs modal and @-search popup block clicks from leaking
+    // into the transcript or split panes beneath them.
+    if (layer == .background or layer == .at_search) {
+        ctx.consumeEvent();
+        return true;
+    }
+    return false;
+}
+
+/// Left-press "chrome" hits in draw order: the "↓ new output" pill, the
+/// lanes chip, click-to-focus for split panes, status-bar segments, and the
+/// code-block copy chip. Each consumes only on an actual hit; a miss falls
+/// through to transcript selection.
+fn routeMousePressChrome(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
+    // 4. "↓ new output" pill click
+    if (app.frame_geometry.new_output_rect) |rect| {
+        if (rect.contains(mouse.row, mouse.col)) {
+            app.jumpTranscriptToBottom();
+            ctx.consumeAndRedraw();
+            return true;
+        }
     }
 
-    if (mouse.type == .press and mouse.button == .left) {
-        app.nav.hover_target = null;
-        // 1. Permission modal owns all clicks while active.
-        if (layer == .permission) {
-            if (app.frame_geometry.permission_buttons) |buttons| {
-                for (buttons) |btn| {
-                    if (btn.contains(mouse.row, mouse.col)) {
-                        switch (btn.choice) {
-                            .approve => try app.resolvePermission(.approve),
-                            .approve_session => try app.resolvePermission(.approve_session),
-                            .reject => try app.resolvePermission(.reject),
-                            .reject_with_reason => try app.resolvePermission(.{ .reject_with_reason = "Rejected by user: command refused" }),
-                        }
-                        ctx.consumeAndRedraw();
-                        return;
-                    }
-                }
-            }
-            ctx.consumeEvent();
-            return;
+    // 5. Lanes chip click
+    if (app.getLanesChipRect()) |rect| {
+        if (rect.contains(mouse.row, mouse.col)) {
+            // Leave the fullscreen (`tab`) view. `.grid` opens the 2x2
+            // tile; `.dual` (and the configured-`tab` fallback) enter dual
+            // through `enterDual`, which re-roots `app.thread` to the
+            // driver so the click always produces a coherent split.
+            const configured = app.cached_config.tui.split_mode;
+            if (configured == .grid) app.setSplitMode(.grid) else app.enterDual();
+            ctx.consumeAndRedraw();
+            return true;
         }
-
-        // 2. Modal overlay dismiss (click outside) or row activation; clicks
-        // inside non-row chrome are consumed so they never leak to panes behind.
-        if (layer == .overlay) {
-            if (app.frame_geometry.overlay_panel_rect) |rect| {
-                if (!rect.contains(mouse.row, mouse.col)) {
-                    // Cancel repeatedly until returning to .normal (some pickers
-                    // step back to .command on a single cancel) and sync focus (#292).
-                    var guard: u8 = 0;
-                    while (app.getMode() != .normal and guard < 4) : (guard += 1) {
-                        if (!try lifecycle.transitionMode(root, ctx, .cancel)) break;
-                    }
-                    if (app.getMode() != .normal) {
-                        app.setMode(.normal);
-                        try root.syncFocus(ctx);
-                    }
+    }
+    // Click-to-focus a split pane by mapping (row, col) through the same
+    // geometry the render path used this frame (`app.split_rects`, stored
+    // by drawRoot). Only `.dual` worker columns can change focus, so a
+    // click elsewhere (the driver pane, or any `.grid` column) is left
+    // unconsumed rather than swallowing it.
+    if (mouse.row >= 0 and mouse.col >= 0) {
+        const r: u16 = @intCast(mouse.row);
+        const c: u16 = @intCast(mouse.col);
+        const cols = app.frame_geometry.split_rects[0..app.frame_geometry.split_rect_count];
+        for (cols) |col| {
+            if (r >= col.row and r < col.row + col.height and c >= col.col and c < col.col + col.width) {
+                if (app.split_mode == .dual and col.lane_index >= 1) {
+                    app.focused_worker_index = col.lane_index;
                     ctx.consumeAndRedraw();
-                    return;
-                } else if (selectOverlayRowAt(app, rect, mouse.row)) {
-                    try root.submit(ctx);
-                    return;
-                }
-            }
-            ctx.consumeEvent();
-            return;
-        }
-
-        // 3. Background jobs modal and @-search popup block clicks from leaking
-        // into the transcript or split panes beneath them.
-        if (layer == .background or layer == .at_search) {
-            ctx.consumeEvent();
-            return;
-        }
-
-        if (app.isDiffViewerMode()) return;
-
-        // 4. "↓ new output" pill click
-        if (app.frame_geometry.new_output_rect) |rect| {
-            if (rect.contains(mouse.row, mouse.col)) {
-                app.jumpTranscriptToBottom();
-                ctx.consumeAndRedraw();
-                return;
-            }
-        }
-
-        // 5. Lanes chip click
-        if (app.getLanesChipRect()) |rect| {
-            if (rect.contains(mouse.row, mouse.col)) {
-                // Leave the fullscreen (`tab`) view. `.grid` opens the 2x2
-                // tile; `.dual` (and the configured-`tab` fallback) enter dual
-                // through `enterDual`, which re-roots `app.thread` to the
-                // driver so the click always produces a coherent split.
-                const configured = app.cached_config.tui.split_mode;
-                if (configured == .grid) app.setSplitMode(.grid) else app.enterDual();
-                ctx.consumeAndRedraw();
-                return;
-            }
-        }
-        // Click-to-focus a split pane by mapping (row, col) through the same
-        // geometry the render path used this frame (`app.split_rects`, stored
-        // by drawRoot). Only `.dual` worker columns can change focus, so a
-        // click elsewhere (the driver pane, or any `.grid` column) is left
-        // unconsumed rather than swallowing it.
-        if (mouse.row >= 0 and mouse.col >= 0) {
-            const r: u16 = @intCast(mouse.row);
-            const c: u16 = @intCast(mouse.col);
-            const cols = app.frame_geometry.split_rects[0..app.frame_geometry.split_rect_count];
-            for (cols) |col| {
-                if (r >= col.row and r < col.row + col.height and c >= col.col and c < col.col + col.width) {
-                    if (app.split_mode == .dual and col.lane_index >= 1) {
-                        app.focused_worker_index = col.lane_index;
-                        ctx.consumeAndRedraw();
-                        return;
-                    }
+                    return true;
                 }
             }
         }
-        // 5b. Status bar segment clicks (issue #746): the bar recorded its
-        // clickable rects at draw time; a hit opens the segment's picker.
-        if (mouse.row >= 0 and mouse.col >= 0) {
-            if (app.frame_geometry.status_bar_hits.targetAt(@intCast(mouse.row), mouse.col)) |target| {
-                switch (target) {
-                    .model => {
-                        try provider_model.openModelPicker(app);
-                        try root.syncFocus(ctx);
-                        ctx.consumeAndRedraw();
-                        return;
-                    },
-                    .lanes => {
-                        try merge_flow.openLanesPicker(app);
-                        try root.syncFocus(ctx);
-                        ctx.consumeAndRedraw();
-                        return;
-                    },
-                    .none => {},
-                }
-            }
-        }
-        // 5c. Code-block copy chip click (issue #737): copies the hovered
-        // fenced block with a toast. The chip only covers the rule's tail, so
-        // other header-row clicks fall through to transcript selection.
-        if (mouse.row >= 0 and mouse.col >= 0) {
-            const mouse_sel = @import("mouse_selection.zig");
-            if (mouse_sel.codeBlockChipAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
-                if (try clipboard_helper.copyCodeBlockFromMessage(app, cb.message_index, cb.block_index)) {
+    }
+    // 5b. Status bar segment clicks (issue #746): the bar recorded its
+    // clickable rects at draw time; a hit opens the segment's picker.
+    if (mouse.row >= 0 and mouse.col >= 0) {
+        if (app.frame_geometry.status_bar_hits.targetAt(@intCast(mouse.row), mouse.col)) |target| {
+            switch (target) {
+                .model => {
+                    try provider_model.openModelPicker(app);
+                    try root.syncFocus(ctx);
                     ctx.consumeAndRedraw();
-                    return;
-                }
+                    return true;
+                },
+                .lanes => {
+                    try merge_flow.openLanesPicker(app);
+                    try root.syncFocus(ctx);
+                    ctx.consumeAndRedraw();
+                    return true;
+                },
+                .none => {},
             }
         }
-        // 6. Transcript mouse selection (single-click anchor, double-click word, triple-click line).
-        if (app.getMode() == .normal and mouse.row >= 0 and mouse.col >= 0) {
-            const mouse_sel = @import("mouse_selection.zig");
-            const r: u16 = @intCast(mouse.row);
-            const c: u16 = @intCast(mouse.col);
-            const now_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
-            const same_spot = @abs(@as(i32, r) - @as(i32, app.nav.mouse_last_click_row)) <= 1 and
-                @abs(@as(i32, c) - @as(i32, app.nav.mouse_last_click_col)) <= 1;
-            if (same_spot and (now_ms - app.nav.mouse_last_click_ms) <= 400) {
-                app.nav.mouse_click_count = if (app.nav.mouse_click_count >= 3) 1 else app.nav.mouse_click_count + 1;
-            } else {
-                app.nav.mouse_click_count = 1;
-            }
-            app.nav.mouse_last_click_ms = now_ms;
-            app.nav.mouse_last_click_row = r;
-            app.nav.mouse_last_click_col = c;
-
-            if (mouse_sel.hitTestTranscript(app, r, c)) |hit| {
-                const body = app.thread.transcript.messages.items[hit.message_index].mirror().body;
-                app.thread.transcript.selected = hit.message_index;
-                // Sync the ListView cursor so `TranscriptWidget.syncCursor` does not
-                // trigger `ensureScroll()` and jump the viewport mid-click/drag.
-                app.thread.transcript_list.cursor = hit.message_index;
-                const hit_absolute = app.thread.transcript.absoluteIndex(hit.message_index);
-                if (app.nav.mouse_click_count == 2) {
-                    const wr = mouse_sel.wordRange(body, hit.byte_offset);
-                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = wr[0], .focus = wr[1] };
-                    app.nav.mouse_drag_active = false;
-                } else if (app.nav.mouse_click_count == 3) {
-                    const lr = mouse_sel.lineRange(body, hit.byte_offset);
-                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = lr[0], .focus = lr[1] };
-                    app.nav.mouse_drag_active = false;
-                } else {
-                    app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = hit.byte_offset, .focus = hit.byte_offset };
-                    app.nav.mouse_drag_active = true;
-                }
+    }
+    // 5c. Code-block copy chip click (issue #737): copies the hovered
+    // fenced block with a toast. The chip only covers the rule's tail, so
+    // other header-row clicks fall through to transcript selection.
+    if (mouse.row >= 0 and mouse.col >= 0) {
+        const mouse_sel = @import("mouse_selection.zig");
+        if (mouse_sel.codeBlockChipAt(app, @intCast(mouse.row), @intCast(mouse.col))) |cb| {
+            if (try clipboard_helper.copyCodeBlockFromMessage(app, cb.message_index, cb.block_index)) {
                 ctx.consumeAndRedraw();
-                return;
-            } else {
-                app.thread.transcript.body_selection = null;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Left-press step 6: transcript mouse selection (single-click anchor,
+/// double-click word, triple-click line). A hit consumes the press; a miss
+/// clears the selection and lets later steps see the event.
+fn routeMousePressSelection(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
+    // 6. Transcript mouse selection (single-click anchor, double-click word, triple-click line).
+    if (app.getMode() == .normal and mouse.row >= 0 and mouse.col >= 0) {
+        const mouse_sel = @import("mouse_selection.zig");
+        const r: u16 = @intCast(mouse.row);
+        const c: u16 = @intCast(mouse.col);
+        const now_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+        const same_spot = @abs(@as(i32, r) - @as(i32, app.nav.mouse_last_click_row)) <= 1 and
+            @abs(@as(i32, c) - @as(i32, app.nav.mouse_last_click_col)) <= 1;
+        if (same_spot and (now_ms - app.nav.mouse_last_click_ms) <= 400) {
+            app.nav.mouse_click_count = if (app.nav.mouse_click_count >= 3) 1 else app.nav.mouse_click_count + 1;
+        } else {
+            app.nav.mouse_click_count = 1;
+        }
+        app.nav.mouse_last_click_ms = now_ms;
+        app.nav.mouse_last_click_row = r;
+        app.nav.mouse_last_click_col = c;
+
+        if (mouse_sel.hitTestTranscript(app, r, c)) |hit| {
+            const body = app.thread.transcript.messages.items[hit.message_index].mirror().body;
+            app.thread.transcript.selected = hit.message_index;
+            // Sync the ListView cursor so `TranscriptWidget.syncCursor` does not
+            // trigger `ensureScroll()` and jump the viewport mid-click/drag.
+            app.thread.transcript_list.cursor = hit.message_index;
+            const hit_absolute = app.thread.transcript.absoluteIndex(hit.message_index);
+            if (app.nav.mouse_click_count == 2) {
+                const wr = mouse_sel.wordRange(body, hit.byte_offset);
+                app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = wr[0], .focus = wr[1] };
                 app.nav.mouse_drag_active = false;
+            } else if (app.nav.mouse_click_count == 3) {
+                const lr = mouse_sel.lineRange(body, hit.byte_offset);
+                app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = lr[0], .focus = lr[1] };
+                app.nav.mouse_drag_active = false;
+            } else {
+                app.thread.transcript.body_selection = .{ .message_index = hit_absolute, .anchor = hit.byte_offset, .focus = hit.byte_offset };
+                app.nav.mouse_drag_active = true;
             }
-        }
-    }
-
-    if ((mouse.type == .drag or mouse.type == .motion) and app.nav.mouse_drag_active) {
-        if (app.getMode() != .normal or layer != .none) {
+            ctx.consumeAndRedraw();
+            return true;
+        } else {
+            app.thread.transcript.body_selection = null;
             app.nav.mouse_drag_active = false;
-            return;
         }
-        if (app.thread.transcript.body_selection) |*sel| {
-            const sel_slice = app.thread.transcript.sliceIndex(sel.message_index) orelse {
-                app.thread.transcript.body_selection = null;
-                app.nav.mouse_drag_active = false;
-                return;
-            };
-            const mouse_sel = @import("mouse_selection.zig");
-            if (mouse.row >= 0 and mouse.col >= 0) {
-                if (mouse_sel.hitTestTranscript(app, @intCast(mouse.row), @intCast(mouse.col))) |hit| {
-                    if (hit.message_index == sel_slice) {
-                        sel.focus = hit.byte_offset;
-                    } else if (hit.message_index > sel_slice) {
-                        sel.focus = app.thread.transcript.messages.items[sel_slice].mirror().body.len;
-                    } else {
-                        sel.focus = 0;
-                    }
-                    ctx.consumeAndRedraw();
-                    return;
-                }
-            }
-            // Clamp selection to the message start/end when dragging above or below
-            // the transcript viewport so the selection does not freeze at the edge.
-            if (mouse_sel.transcriptViewport(app)) |vp| {
-                const top_screen_row: i32 = @as(i32, vp.view_row) + @as(i32, vp.list_top_pad);
-                const bottom_screen_row: i32 = @as(i32, vp.view_row) + @as(i32, vp.list_bottom);
-                if (mouse.row < top_screen_row) {
-                    sel.focus = 0;
-                    ctx.consumeAndRedraw();
-                    return;
-                }
-                if (mouse.row >= bottom_screen_row) {
+    }
+    return false;
+}
+
+/// Drag/motion selection extension: while a selection drag is active, the
+/// focus end follows the pointer — pinned to the message bounds when the
+/// pointer leaves the message, and clamped to the viewport edges while
+/// dragging outside the transcript so the selection does not freeze there.
+/// Returns true when the drag owned this motion event.
+fn routeMouseDrag(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
+    if (!((mouse.type == .drag or mouse.type == .motion) and app.nav.mouse_drag_active)) return false;
+    if (app.getMode() != .normal or layer != .none) {
+        app.nav.mouse_drag_active = false;
+        return true;
+    }
+    if (app.thread.transcript.body_selection) |*sel| {
+        const sel_slice = app.thread.transcript.sliceIndex(sel.message_index) orelse {
+            app.thread.transcript.body_selection = null;
+            app.nav.mouse_drag_active = false;
+            return true;
+        };
+        const mouse_sel = @import("mouse_selection.zig");
+        if (mouse.row >= 0 and mouse.col >= 0) {
+            if (mouse_sel.hitTestTranscript(app, @intCast(mouse.row), @intCast(mouse.col))) |hit| {
+                if (hit.message_index == sel_slice) {
+                    sel.focus = hit.byte_offset;
+                } else if (hit.message_index > sel_slice) {
                     sel.focus = app.thread.transcript.messages.items[sel_slice].mirror().body.len;
-                    ctx.consumeAndRedraw();
-                    return;
+                } else {
+                    sel.focus = 0;
                 }
+                ctx.consumeAndRedraw();
+                return true;
+            }
+        }
+        // Clamp selection to the message start/end when dragging above or below
+        // the transcript viewport so the selection does not freeze at the edge.
+        if (mouse_sel.transcriptViewport(app)) |vp| {
+            const top_screen_row: i32 = @as(i32, vp.view_row) + @as(i32, vp.list_top_pad);
+            const bottom_screen_row: i32 = @as(i32, vp.view_row) + @as(i32, vp.list_bottom);
+            if (mouse.row < top_screen_row) {
+                sel.focus = 0;
+                ctx.consumeAndRedraw();
+                return true;
+            }
+            if (mouse.row >= bottom_screen_row) {
+                sel.focus = app.thread.transcript.messages.items[sel_slice].mirror().body.len;
+                ctx.consumeAndRedraw();
+                return true;
             }
         }
     }
+    return false;
+}
 
-    // Passive motion with no buttons held: highlight the hovered target
-    // (issue #739). Only a CHANGED target costs a redraw; a drag never
-    // reaches here (handled above) so hover never fights the selection.
+/// Passive motion with no buttons held: highlight the hovered target
+/// (issue #739). Only a CHANGED target costs a redraw; a drag never reaches
+/// here (handled by `routeMouseDrag`) so hover never fights the selection.
+fn routeMouseHover(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) bool {
     if (mouse.type == .motion and !app.nav.mouse_drag_active) {
         const next = computeHoverTarget(app, mouse, layer);
         if (!std.meta.eql(app.nav.hover_target, next)) {
             app.nav.hover_target = next;
             ctx.consumeAndRedraw();
         }
-        return;
+        return true;
     }
+    return false;
+}
 
+/// Button release ending a selection drag: a zero-length selection
+/// (anchor == focus, i.e. a plain click) collapses to no selection.
+fn routeMouseRelease(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) bool {
     if (mouse.type == .release and app.nav.mouse_drag_active) {
         app.nav.mouse_drag_active = false;
         if (app.thread.transcript.body_selection) |sel| {
@@ -583,8 +653,9 @@ fn routeMouse(
             }
         }
         ctx.consumeAndRedraw();
-        return;
+        return true;
     }
+    return false;
 }
 
 fn normalizeControlKey(raw: vaxis.Key) vaxis.Key {
