@@ -220,7 +220,7 @@ pub fn handleTick(root: *RootWidget, ctx: *vxfw.EventContext) !void {
     }
     // An armed prompt older than the double-press window is stale: clear it
     // so the hint stops promising an exit that a late press will not perform.
-    var visible_change = root.app.quit_gate.expire(std.Io.Timestamp.now(root.app.getIo(), .awake));
+    var visible_change = root.app.quit_gate.expire(std.Io.Timestamp.now(root.app.io, .awake));
 
     // UI-thread heartbeat (~1.5s cadence at the 30ms tick): proves the event
     // loop is alive when reported alongside input breadcrumbs — see AGENTS.md
@@ -256,7 +256,7 @@ pub fn handleTick(root: *RootWidget, ctx: *vxfw.EventContext) !void {
     // chars/4 token estimate. `.awake` is CLOCK_MONOTONIC (`.monotonic` does
     // not exist in Zig 0.16).
     {
-        const now_ns = std.Io.Timestamp.now(root.app.getIo(), .awake).nanoseconds;
+        const now_ns = std.Io.Timestamp.now(root.app.io, .awake).nanoseconds;
         const alpha = root.app.cached_config.tui.velocity_smoothing_alpha;
         root.app.metrics.telemetry.updateVelocity(now_ns, root.app.metrics.streamed_bytes / 4, alpha);
         if (root.app.liveRuntime()) |rt| {

@@ -152,7 +152,7 @@ pub fn restoreModelCache(self: *App) !bool {
         record.model = .{ .id = &.{}, .label = &.{} };
         record.source = .openai_codex;
     }
-    if (self.isCodexSignedIn()) try provider_model.loadCodexStaticCatalog(self);
+    if (self.codex_signed_in) try provider_model.loadCodexStaticCatalog(self);
     if (self.pickers.models.len() == 0) return false;
 
     try provider_model.finishModelCatalogReload(self);

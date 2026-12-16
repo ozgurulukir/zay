@@ -44,7 +44,7 @@ pub fn acceptSearchSelection(app: *App) !void {
     }
     if (app.thread.transcript.sliceIndex(match.message_index)) |slice| {
         app.thread.transcript.select(@intCast(slice));
-        app.setThreadAutoScroll(false);
+        app.thread.auto_scroll = false;
         scrollMatchIntoView(app, match);
     }
     // Keep the query and hit list alive so the transcript keeps highlighting
@@ -59,7 +59,7 @@ pub fn cycleSearchMatch(app: *App, forward: bool) bool {
     const hit = app.pickers.search.cycleHit(forward) orelse return false;
     if (app.thread.transcript.sliceIndex(hit.message_index)) |slice| {
         app.thread.transcript.select(@intCast(slice));
-        app.setThreadAutoScroll(false);
+        app.thread.auto_scroll = false;
         scrollMatchIntoView(app, .{
             .message_index = hit.message_index,
             .role = "",

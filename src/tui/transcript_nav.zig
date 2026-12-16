@@ -33,7 +33,7 @@ pub fn jumpTranscriptToBottom(app: *App) void {
 }
 
 pub fn jumpTranscriptToTop(app: *App) void {
-    app.setBlockNav(true);
+    app.nav.block_nav = true;
     if (app.thread.transcript.messages.items.len > 0) {
         app.thread.transcript.selectFirst();
         app.thread.auto_scroll = false;
@@ -57,7 +57,7 @@ fn viewportSize(app: *const App) struct { width: u16, height: u16 } {
 }
 
 pub fn pageTranscript(app: *App, direction: TranscriptNavigation) bool {
-    app.setBlockNav(true);
+    app.nav.block_nav = true;
     app.thread.auto_scroll = false;
     const vp = viewportSize(app);
     const height = vp.height;

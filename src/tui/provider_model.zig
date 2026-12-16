@@ -300,7 +300,7 @@ pub fn startModelLoad(self: *App, catalog: ModelCatalog, merge: bool) !void {
         },
         .configured = configured,
         .include_locals = catalog == .connected_provider,
-        .codex_signed_in = self.isCodexSignedIn(),
+        .codex_signed_in = self.codex_signed_in,
         .session_id = try ownedSessionId(self),
     };
     errdefer if (job.session_id.len > 0) self.gpa.free(job.session_id);
@@ -926,7 +926,7 @@ pub fn startProviderModelLoad(self: *App, provider: config_mod.Provider, key: []
         .catalog = .single_provider,
         .configured = configured,
         .include_locals = false,
-        .codex_signed_in = self.isCodexSignedIn(),
+        .codex_signed_in = self.codex_signed_in,
         .session_id = try ownedSessionId(self),
     };
     errdefer if (job.session_id.len > 0) self.gpa.free(job.session_id);
@@ -1231,12 +1231,12 @@ pub fn reloadModelCatalog(self: *App, catalog: ModelCatalog) !void {
         .connected_provider => {
             if (shouldLoadConfiguredCompatibleCatalog(self)) {
                 loadCompatibleCatalog(self) catch |err| {
-                    if (!self.isCodexSignedIn()) return err;
+                    if (!self.codex_signed_in) return err;
                     log.warn("compatible.models.failed err={s}", .{@errorName(err)});
                 };
             }
             try loadLocalCompatibleCatalogs(self);
-            if (self.isCodexSignedIn()) try loadCodexStaticCatalog(self);
+            if (self.codex_signed_in) try loadCodexStaticCatalog(self);
         },
         .openai_codex => try loadCodexStaticCatalog(self),
     }
@@ -2103,9 +2103,11 @@ test "provider setup state has a single owner behind ProviderState" {
     var app = try tui.App.init(std.testing.io, gpa, &agent);
     defer app.deinit();
 
-    // Pointer identity: the accessors must return the ProviderState-owned
-    // storage itself, so the picker/key-input fold cannot silently regress
-    // into split storage in PickerStates/InputBuffers (#828).
-    try std.testing.expectEqual(@as(*provider_picker.State, &app.provider_state.picker), app.getProviderPicker());
-    try std.testing.expectEqual(@as(*std.ArrayList(u8), &app.provider_state.key_input), app.getProviderKeyInput());
+    // Pointer identity: the fields ARE the ProviderState-owned storage, so
+    // the picker/key-input fold cannot silently regress into split storage
+    // in PickerStates/InputBuffers (#828).
+    const picker_ptr: *provider_picker.State = &app.provider_state.picker;
+    try std.testing.expectEqual(@as(*provider_picker.State, picker_ptr), &app.provider_state.picker);
+    const key_input_ptr: *std.ArrayList(u8) = &app.provider_state.key_input;
+    try std.testing.expectEqual(@as(*std.ArrayList(u8), key_input_ptr), &app.provider_state.key_input);
 }

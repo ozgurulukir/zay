@@ -587,7 +587,7 @@ test "scripted smoke: background modal opens, follows the live log, swaps it on 
     // Ctrl+O open path: the modal opens and the cache fills BEFORE the
     // first frame — no empty first paint.
     app.toggleBackgroundModal();
-    try std.testing.expect(app.getBackgroundModal());
+    try std.testing.expect(app.background_modal_state.modal);
     try std.testing.expectEqual(@as(usize, 2), app.background_modal_state.cache.?.views.len);
 
     // Frame with both job rows.
@@ -640,7 +640,7 @@ test "scripted smoke: background modal opens, follows the live log, swaps it on 
 
     // Esc closes the modal and drops the cached display data.
     try RootWidget.captureEvent(&root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(!app.getBackgroundModal());
+    try std.testing.expect(!app.background_modal_state.modal);
     try std.testing.expect(app.background_modal_state.cache == null);
     const closed = try renderRootFrame(&app, &arena, 80, 24);
     try std.testing.expect(std.mem.indexOf(u8, closed, "Background Jobs") == null);
@@ -1995,7 +1995,7 @@ test "codex sign-in survives selecting local compatible provider" {
 
     try provider_model.applySelectedModel(&app);
 
-    try std.testing.expect(app.isCodexSignedIn());
+    try std.testing.expect(app.codex_signed_in);
     try std.testing.expectEqual(config_mod.Provider.ollama, app.cached_config.model_selection.?.provider());
 }
 
@@ -2544,7 +2544,7 @@ fn pumpUntilTurnConverged(app: *App) !void {
     var spins: u32 = 0;
     while (app.thread.cancel_job != null) : (spins += 1) {
         try std.testing.expect(spins < 10_000); // no-op worker: never unbounded
-        app.getIo().sleep(.fromMilliseconds(1), .awake) catch {};
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
         _ = try turn_lifecycle.drainTurnCancels(app);
     }
 }
@@ -2577,7 +2577,7 @@ test "interrupt with an in-flight worker converges asynchronously" {
     // A real (already-finished) worker future so the interrupt takes the
     // async path: the UI thread must not block on the join, the machine
     // stays `.interrupting` until the drain converges.
-    app.thread.turn_future = try app.getIo().concurrent(noopTurnTask, .{});
+    app.thread.turn_future = try app.io.concurrent(noopTurnTask, .{});
 
     try app.handleInterrupt();
     try std.testing.expectEqual(Turn.State.interrupting, app.thread.turn.state);
@@ -2640,7 +2640,7 @@ test "submit during the interrupt teardown queues and restarts after convergence
     // Join the fold's real worker first so the noop-future overwrite below
     // replaces a null, not a live future.
     app.awaitTurnFor(app.thread);
-    app.thread.turn_future = try app.getIo().concurrent(noopTurnTask, .{});
+    app.thread.turn_future = try app.io.concurrent(noopTurnTask, .{});
     try app.handleInterrupt();
 
     // The worker is not joined yet: a submit must queue, not start a second
@@ -2658,7 +2658,7 @@ test "submit during the interrupt teardown queues and restarts after convergence
     // (connection refused fails the run right after). The UI mirror clears
     // when `drainAgentEvents` applies the flushed event, which this test
     // does not pump — the mirror entry is freed by `app.deinit`.
-    if (app.thread.turn_future) |*future| future.await(app.getIo());
+    if (app.thread.turn_future) |*future| future.await(app.io);
     app.thread.turn_future = null;
     try std.testing.expectEqual(@as(u32, 0), app.thread.agent.?.message_queue.len());
 }
@@ -2696,7 +2696,7 @@ test "scripted turn runs the real worker end to end and converges to idle" {
         try std.testing.expect(spins < 10_000); // scripted reply: near-instant
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try lifecycle.drainAgentEvents(&root, &ctx);
-        app.getIo().sleep(.fromMilliseconds(1), .awake) catch {};
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expectEqual(Turn.State.idle, app.thread.turn.state);
 
@@ -2739,7 +2739,7 @@ test "interrupted turn converges into a scripted queued restart" {
     // a null, not a live future.
     app.awaitTurnFor(app.thread);
     // A finished no-op future so the interrupt takes the async path.
-    app.thread.turn_future = try app.getIo().concurrent(noopTurnTask, .{});
+    app.thread.turn_future = try app.io.concurrent(noopTurnTask, .{});
     try app.handleInterrupt();
     try std.testing.expectEqual(Turn.State.interrupting, app.thread.turn.state);
 
@@ -2759,7 +2759,7 @@ test "interrupted turn converges into a scripted queued restart" {
         try std.testing.expect(spins < 10_000);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try lifecycle.drainAgentEvents(&root, &ctx);
-        app.getIo().sleep(.fromMilliseconds(1), .awake) catch {};
+        app.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expectEqual(Turn.State.idle, app.thread.turn.state);
     try std.testing.expect(app.thread.transcript.containsText("second"));
@@ -4406,7 +4406,7 @@ test "pageTranscript and jumpTranscript keys navigate transcript and preserve in
 
     // Jump to top
     app.jumpTranscriptToTop();
-    try std.testing.expect(app.getBlockNav());
+    try std.testing.expect(app.nav.block_nav);
     try std.testing.expectEqual(@as(?u32, 0), app.thread.transcript.selected);
     try std.testing.expect(!app.thread.auto_scroll);
 
@@ -4416,7 +4416,7 @@ test "pageTranscript and jumpTranscript keys navigate transcript and preserve in
 
     // Jump to bottom
     app.jumpTranscriptToBottom();
-    try std.testing.expect(!app.getBlockNav());
+    try std.testing.expect(!app.nav.block_nav);
     try std.testing.expect(app.thread.auto_scroll);
 
     // Input editing content remained completely undisturbed
@@ -4452,7 +4452,7 @@ test "mouse click on new output pill jumps transcript to bottom" {
 
     try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = mouse_click });
     try std.testing.expect(app.thread.auto_scroll);
-    try std.testing.expect(!app.getBlockNav());
+    try std.testing.expect(!app.nav.block_nav);
 }
 
 test "mouse click on a status bar segment opens its picker" {
@@ -4486,7 +4486,7 @@ test "mouse click on a status bar segment opens its picker" {
         .mods = .{},
     };
     try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = mouse_click });
-    try std.testing.expectEqual(App.Mode.model_picker, app.getMode());
+    try std.testing.expectEqual(App.Mode.model_picker, app.mode);
 }
 
 test "mouse click outside modal overlay dismisses overlay" {
@@ -4515,7 +4515,7 @@ test "mouse click outside modal overlay dismisses overlay" {
     };
 
     try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = outside_click });
-    try std.testing.expectEqual(app_state_mod.Mode.normal, app.getMode());
+    try std.testing.expectEqual(app_state_mod.Mode.normal, app.mode);
 }
 
 test "activeModalLayer and Escape routing prioritize permission over background modal (#562)" {
@@ -4606,10 +4606,10 @@ test "overlay mouse click selects clicked row before submitting (#564)" {
     // Clicking the bottom border (row 19) or separator (row 7) must not submit.
     const bottom_border_click: vaxis.Mouse = .{ .row = 19, .col = 15, .type = .press, .button = .left, .mods = .{} };
     try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = bottom_border_click });
-    try std.testing.expectEqual(app_state_mod.Mode.command, app.getMode());
+    try std.testing.expectEqual(app_state_mod.Mode.command, app.mode);
     const separator_click: vaxis.Mouse = .{ .row = 7, .col = 15, .type = .press, .button = .left, .mods = .{} };
     try event_router.captureEvent(&app, &root, &ctx, .{ .mouse = separator_click });
-    try std.testing.expectEqual(app_state_mod.Mode.command, app.getMode());
+    try std.testing.expectEqual(app_state_mod.Mode.command, app.mode);
 
     app.setMode(.theme_picker);
     app.pickers.theme.selection = 0;

@@ -28,7 +28,7 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
     // is single-line — trim line endings so a multiline clipboard can't leak
     // newlines into a filter field.
     var normalized: ?[]u8 = null;
-    const clean_text: []const u8 = if (app.getMode() == .normal) blk: {
+    const clean_text: []const u8 = if (app.mode == .normal) blk: {
         const buf = try tools_common.normalizeDisplayText(app.gpa, text);
         normalized = buf;
         break :blk buf;
@@ -80,7 +80,7 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
         .session_rename => try app.input_buffers.session_rename_text.appendSlice(app.gpa, clean_text),
         .session_project_root => try app.input_buffers.project_root_text.appendSlice(app.gpa, clean_text),
         .provider_key => {
-            try app.getProviderKeyInput().appendSlice(app.gpa, clean_text);
+            try app.provider_state.key_input.appendSlice(app.gpa, clean_text);
             // Paste bypasses ProviderPicker.handle, so mark the key dirty
             // here too — otherwise a pasted key over a pre-filled one stays
             // masked and the user can't verify the paste.
@@ -96,7 +96,7 @@ pub fn pasteToFocusedInput(app: *App, text: []const u8) !void {
 
 /// Paste system clipboard content into the focused input field.
 pub fn pasteFromSystemClipboard(app: *App) !bool {
-    if (clipboard_mod.readFromClipboard(app.gpa, app.getIo())) |text| {
+    if (clipboard_mod.readFromClipboard(app.gpa, app.io)) |text| {
         defer app.gpa.free(text);
         try pasteToFocusedInput(app, text);
         return true;
@@ -111,7 +111,7 @@ fn formatTruncSuffix(res: clipboard_mod.CopyResult) []const u8 {
 /// Copy arbitrary `text` to the system clipboard and append an info notice.
 pub fn copyTextWithNotice(app: *App, text: []const u8, notice: []const u8) !void {
     if (text.len == 0) return;
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), text);
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text);
     if (res.truncated) {
         const msg = try std.fmt.allocPrint(app.gpa, "{s} (copied {d} bytes, truncated at 10 MB limit)", .{ notice, res.copied_bytes });
         defer app.gpa.free(msg);
@@ -147,7 +147,7 @@ pub fn copySelectedTranscriptBlock(app: *App) !bool {
         if (selection.message_index == app.thread.transcript.absoluteIndex(selected_idx)) {
             const range = selection.range();
             if (range[1] > range[0] and range[1] <= text.len) {
-                const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), text[range[0]..range[1]]);
+                const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text[range[0]..range[1]]);
                 var notice_buf: [160]u8 = undefined;
                 const notice = std.fmt.bufPrint(&notice_buf, "Copied {d} selected bytes{s}", .{ res.copied_bytes, formatTruncSuffix(res) }) catch "Copied selection";
                 _ = try app.thread.transcript.append(app.gpa, .info, "clipboard", notice);
@@ -156,7 +156,7 @@ pub fn copySelectedTranscriptBlock(app: *App) !bool {
         }
     }
 
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), text);
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text);
 
     var notice_buf: [256]u8 = undefined;
     const kind_name = @tagName(mirror.kind);
@@ -173,7 +173,7 @@ pub fn copySelectedTranscriptBlockAsMarkdown(app: *App) !bool {
     const mirror = app.thread.transcript.messages.items[selected_idx].mirror();
     if (mirror.body.len == 0) return false;
 
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), mirror.body);
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, mirror.body);
     var notice_buf: [256]u8 = undefined;
     const notice_text = try std.fmt.bufPrint(&notice_buf, "Copied {s} message as Markdown ({d} bytes{s}).", .{ @tagName(mirror.kind), res.copied_bytes, formatTruncSuffix(res) });
     _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
@@ -198,7 +198,7 @@ pub fn copyFirstPathToken(app: *App) !bool {
                 if (sel_tokens.len > 0) {
                     defer app.gpa.free(sel_tokens);
                     const tok = body[range[0] + sel_tokens[0].start .. range[0] + sel_tokens[0].end];
-                    _ = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), tok);
+                    _ = clipboard_mod.copyToClipboard(app.gpa, app.io, tok);
                     var notice_buf: [256]u8 = undefined;
                     const notice_text = std.fmt.bufPrint(&notice_buf, "Copied path token: {s}", .{tok}) catch "Copied path token";
                     _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
@@ -217,7 +217,7 @@ pub fn copyFirstPathToken(app: *App) !bool {
         return true;
     }
     const tok = scan_slice[tokens[0].start..tokens[0].end];
-    _ = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), tok);
+    _ = clipboard_mod.copyToClipboard(app.gpa, app.io, tok);
     var notice_buf: [256]u8 = undefined;
     const notice_text = std.fmt.bufPrint(&notice_buf, "Copied path token: {s}", .{tok}) catch "Copied path token";
     _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
@@ -267,7 +267,7 @@ pub fn copyCodeBlockFromMessage(app: *App, message_index: u64, block_index: u32)
     };
     const code = extractNthCodeBlock(text, block_index) orelse return false;
     if (code.len == 0) return false;
-    const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), code);
+    const res = clipboard_mod.copyToClipboard(app.gpa, app.io, code);
     var toast_buf: [96]u8 = undefined;
     const toast_text = std.fmt.bufPrint(&toast_buf, "Code block copied ({d} bytes{s})", .{ res.copied_bytes, formatTruncSuffix(res) }) catch "Code block copied";
     toast.global.push(.success, toast_text);
@@ -317,7 +317,7 @@ pub fn copySelectedCodeBlock(app: *App) !bool {
 
     if (extractFirstCodeBlock(text)) |code| {
         if (code.len > 0) {
-            const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), code);
+            const res = clipboard_mod.copyToClipboard(app.gpa, app.io, code);
             var notice_buf: [256]u8 = undefined;
             const notice_text = try std.fmt.bufPrint(&notice_buf, "Copied code block to clipboard ({d} bytes{s}).", .{ res.copied_bytes, formatTruncSuffix(res) });
             _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);
@@ -334,7 +334,7 @@ pub fn copyDiffToClipboard(app: *App) !bool {
     const composed = try app.diff.composeMessage(app.gpa);
     if (composed) |msg| {
         defer app.gpa.free(msg);
-        const res = clipboard_mod.copyToClipboard(app.gpa, app.getIo(), msg);
+        const res = clipboard_mod.copyToClipboard(app.gpa, app.io, msg);
         var notice_buf: [128]u8 = undefined;
         const notice_text = std.fmt.bufPrint(&notice_buf, "Copied diff review comments to clipboard{s}.", .{formatTruncSuffix(res)}) catch "Copied diff review comments to clipboard.";
         _ = try app.thread.transcript.append(app.gpa, .notice, "clipboard", notice_text);

@@ -66,7 +66,7 @@ const OverlayTarget = union(enum) {
 fn overlayTargetAt(app: *App, rect: app_state_mod.ChipRect, mouse_row: i16) ?OverlayTarget {
     if (mouse_row < 0) return null;
     const m_row: u16 = @intCast(mouse_row);
-    const mode = app.getMode();
+    const mode = app.mode;
     const full_panel = (mode == .provider_picker and app.provider_state.picker.stage == .form) or
         mode == .settings or mode == .help or mode == .mcp or
         mode == .plugins or mode == .lanes or mode == .link_picker;
@@ -197,14 +197,14 @@ pub fn captureEvent(
             // Bracketed paste window opens (ESC [200~). The pasted bytes arrive
             // as ordinary key presses; routeKey must treat their newlines as
             // content, not submit triggers, until paste_end.
-            app.setPasting(true);
+            app.pasting = true;
             ctx.consumeEvent();
         },
         .paste_end => {
             // Always clear: paste_end is the terminal state, and swallowing it
             // also recovers a stray window (e.g. the terminal dropped the end
             // marker mid-paste).
-            app.setPasting(false);
+            app.pasting = false;
             ctx.consumeEvent();
         },
         .color_scheme => |scheme| {
@@ -267,7 +267,7 @@ fn computeHoverTarget(app: *App, mouse: vaxis.Mouse, layer: root_layout.ModalLay
         return null;
     }
     if (layer != .none) return null;
-    if (app.getMode() != .normal) return null;
+    if (app.mode != .normal) return null;
     const mouse_sel = @import("mouse_selection.zig");
     if (mouse_sel.hoveredLinkHash(app, @intCast(mouse.row), @intCast(mouse.col))) |hash| {
         return .{ .link = hash };
@@ -302,7 +302,7 @@ fn routeMouse(
 /// event was handled (the first matching layer owns it).
 fn routeMouseWheel(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
     if (mouse.button != .wheel_up and mouse.button != .wheel_down) return false;
-    if (app.getMode() == .help) {
+    if (app.mode == .help) {
         if (mouse.button == .wheel_up) {
             app.pickers.help.scrollUp(2);
             ctx.consumeAndRedraw();
@@ -351,7 +351,7 @@ fn routeMouseWheel(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer
         if (try command_router.MentionPopup.handle(app, key)) ctx.consumeAndRedraw() else ctx.consumeEvent();
         return true;
     }
-    if (mouse.button == .wheel_up) app.setThreadAutoScroll(false);
+    if (mouse.button == .wheel_up) app.thread.auto_scroll = false;
     if (mouse.button == .wheel_down) app.updateMouseAutoScroll();
     return false;
 }
@@ -412,10 +412,10 @@ fn routeMousePressOverlay(app: *App, root: *RootWidget, ctx: *vxfw.EventContext,
                 // Cancel repeatedly until returning to .normal (some pickers
                 // step back to .command on a single cancel) and sync focus (#292).
                 var guard: u8 = 0;
-                while (app.getMode() != .normal and guard < 4) : (guard += 1) {
+                while (app.mode != .normal and guard < 4) : (guard += 1) {
                     if (!try lifecycle.transitionMode(root, ctx, .cancel)) break;
                 }
-                if (app.getMode() != .normal) {
+                if (app.mode != .normal) {
                     app.setMode(.normal);
                     try root.syncFocus(ctx);
                 }
@@ -459,14 +459,14 @@ fn routeMousePressChrome(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, 
     }
 
     // 5. Lanes chip click
-    if (app.getLanesChipRect()) |rect| {
+    if (app.frame_geometry.lanes_chip_rect) |rect| {
         if (rect.contains(mouse.row, mouse.col)) {
             // Leave the fullscreen (`tab`) view. `.grid` opens the 2x2
             // tile; `.dual` (and the configured-`tab` fallback) enter dual
             // through `enterDual`, which re-roots `app.thread` to the
             // driver so the click always produces a coherent split.
             const configured = app.cached_config.tui.split_mode;
-            if (configured == .grid) app.setSplitMode(.grid) else app.enterDual();
+            if (configured == .grid) app.split_mode = .grid else app.enterDual();
             ctx.consumeAndRedraw();
             return true;
         }
@@ -531,11 +531,11 @@ fn routeMousePressChrome(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, 
 /// clears the selection and lets later steps see the event.
 fn routeMousePressSelection(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
     // 6. Transcript mouse selection (single-click anchor, double-click word, triple-click line).
-    if (app.getMode() == .normal and mouse.row >= 0 and mouse.col >= 0) {
+    if (app.mode == .normal and mouse.row >= 0 and mouse.col >= 0) {
         const mouse_sel = @import("mouse_selection.zig");
         const r: u16 = @intCast(mouse.row);
         const c: u16 = @intCast(mouse.col);
-        const now_ms = std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+        const now_ms = std.Io.Clock.now(.awake, app.io).toMilliseconds();
         const same_spot = @abs(@as(i32, r) - @as(i32, app.nav.mouse_last_click_row)) <= 1 and
             @abs(@as(i32, c) - @as(i32, app.nav.mouse_last_click_col)) <= 1;
         if (same_spot and (now_ms - app.nav.mouse_last_click_ms) <= 400) {
@@ -583,7 +583,7 @@ fn routeMousePressSelection(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mou
 /// Returns true when the drag owned this motion event.
 fn routeMouseDrag(app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, layer: root_layout.ModalLayer) !bool {
     if (!((mouse.type == .drag or mouse.type == .motion) and app.nav.mouse_drag_active)) return false;
-    if (app.getMode() != .normal or layer != .none) {
+    if (app.mode != .normal or layer != .none) {
         app.nav.mouse_drag_active = false;
         return true;
     }
@@ -825,7 +825,7 @@ fn routeKeySyncPasteStash(app: *App) void {
 fn routeKeyPromptEditing(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
     // Prompt undo/redo (issue #486): only when the prompt is focused, i.e.
     // normal mode — overlays have their own text fields with no undo history.
-    if (app.getMode() == .normal and app.nav.pending_ctrl_x) {
+    if (app.mode == .normal and app.nav.pending_ctrl_x) {
         app.nav.pending_ctrl_x = false;
         if (key.matches('e', .{ .ctrl = true }) or key.matches('e', .{})) {
             try @import("external_editor.zig").editPromptInExternalEditor(app);
@@ -833,17 +833,17 @@ fn routeKeyPromptEditing(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bo
             return true;
         }
     }
-    if (app.getMode() == .normal and !app.nav.block_nav and key.matches('x', .{ .ctrl = true })) {
+    if (app.mode == .normal and !app.nav.block_nav and key.matches('x', .{ .ctrl = true })) {
         app.nav.pending_ctrl_x = true;
         ctx.consumeEvent();
         return true;
     }
     if (try routeKeyPastePlaceholderBackspace(app, ctx, key)) return true;
-    if (app.getMode() == .normal and key.matches('z', .{ .ctrl = true })) {
+    if (app.mode == .normal and key.matches('z', .{ .ctrl = true })) {
         if (app.input_undo.undo(app)) ctx.consumeAndRedraw();
         return true;
     }
-    if (app.getMode() == .normal and key.matches('y', .{ .ctrl = true })) {
+    if (app.mode == .normal and key.matches('y', .{ .ctrl = true })) {
         if (app.input_undo.redoStep(app)) ctx.consumeAndRedraw();
         return true;
     }
@@ -854,7 +854,7 @@ fn routeKeyPromptEditing(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bo
 /// placeholder out of the buffer and re-syncs the stash with the shortened
 /// text.
 fn routeKeyPastePlaceholderBackspace(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
-    if (app.getMode() == .normal and !app.nav.block_nav and app.inputs.paste_stash.entries.items.len > 0 and key.matches(vaxis.Key.backspace, .{})) {
+    if (app.mode == .normal and !app.nav.block_nav and app.inputs.paste_stash.entries.items.len > 0 and key.matches(vaxis.Key.backspace, .{})) {
         const text = app.inputs.input.buf.dupe() catch null;
         if (text) |owned| {
             defer app.gpa.free(owned);
@@ -919,7 +919,7 @@ fn routeKeyViewChords(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, key
 /// only forwards a key to the focused input when the root capture did not
 /// consume it, which is how typed characters reach the buffer today.
 fn routeKeyPastingContent(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
-    if (app.isPasting() and app.isNormalMode()) {
+    if (app.pasting and app.isNormalMode()) {
         if (key.matches('j', .{ .ctrl = true }) or
             key.matches(vaxis.Key.enter, .{ .shift = true }) or
             command_router.isEnterKey(key))
@@ -988,7 +988,7 @@ fn routeKeyCompletionAccept(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) 
         ctx.consumeAndRedraw();
         return true;
     }
-    if (app.getMode() == .command and try mode_lifecycle.acceptCommandCompletion(app)) {
+    if (app.mode == .command and try mode_lifecycle.acceptCommandCompletion(app)) {
         ctx.consumeAndRedraw();
         return true;
     }
@@ -1049,16 +1049,16 @@ fn routeKeyWorkerShift(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool
 fn routeKeyPromptCursorNav(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
     if (app.isNormalMode() and !app.isAtSearchActive()) {
         if (key.matches(vaxis.Key.up, .{})) {
-            if (!app.getBlockNav()) {
+            if (!app.nav.block_nav) {
                 if (try app.moveInputCursorVertical(.up)) {
                     ctx.consumeAndRedraw();
                     return true;
                 }
                 // Top line: leave the input and start walking blocks.
-                app.setBlockNav(true);
+                app.nav.block_nav = true;
             }
         } else if (key.matches(vaxis.Key.down, .{})) {
-            if (app.getBlockNav()) {
+            if (app.nav.block_nav) {
                 if (!app.transcriptHasSelection()) {
                     if (try app.moveInputCursorVertical(.down)) {
                         app.clearBlockNav();
@@ -1083,9 +1083,9 @@ fn routeKeyPromptCursorNav(app: *App, ctx: *vxfw.EventContext, key: vaxis.Key) !
 /// mode's widget and typed input dead until another key re-syncs (#313
 /// class; the ConPTY smoke's help scenario pins it end to end).
 fn handlePerModeKey(app: *App, root: *RootWidget, ctx: *vxfw.EventContext, key: vaxis.Key) !bool {
-    const mode_before = app.getMode();
+    const mode_before = app.mode;
     if (!try app.handleCommandKey(key)) return false;
-    if (app.getMode() != mode_before) try root.syncFocus(ctx);
+    if (app.mode != mode_before) try root.syncFocus(ctx);
     return true;
 }
 
@@ -1118,10 +1118,10 @@ fn handleEscapeSequence(
         ctx.consumeAndRedraw();
         return;
     }
-    if (app.getBlockNav() or app.thread.transcript.selected != null) {
+    if (app.nav.block_nav or app.thread.transcript.selected != null) {
         app.clearBlockNav();
         app.thread.transcript.selected = null;
-        app.setThreadAutoScroll(true);
+        app.thread.auto_scroll = true;
         try root.syncFocus(ctx);
         ctx.consumeAndRedraw();
         return;
@@ -1172,7 +1172,7 @@ fn handleQuitSequence(
         ctx.consumeAndRedraw();
         return true;
     }
-    const now = std.Io.Timestamp.now(app.getIo(), .awake);
+    const now = std.Io.Timestamp.now(app.io, .awake);
     switch (app.quit_gate.onPress(now)) {
         .swallowed => {
             ctx.consumeEvent();
@@ -1264,7 +1264,7 @@ test "captureEvent delivers settings edit Enter to the editor, not the row re-en
     // submitSettings' edit-aware guard, not by handleTextEditKey (whose
     // direct-call tests cannot see the routing).
     tui.openSettings(&app);
-    try std.testing.expectEqual(App.Mode.settings, app.getMode());
+    try std.testing.expectEqual(App.Mode.settings, app.mode);
     app.pickers.settings.tab = .prompt;
     app.pickers.settings.edit_target = .system_prompt;
     try app.input_buffers.settings_text.appendSlice(gpa, "draft");
@@ -1367,7 +1367,7 @@ test "Enter disposition sweep: every overlay consumes Enter per its submitMode a
                 try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = '\r' } });
                 try std.testing.expect(!app.pickers.mcp.adding);
                 try std.testing.expectEqual(@as(usize, 0), app.input_buffers.mcp_url.items.len);
-                try std.testing.expectEqual(App.Mode.mcp, app.getMode());
+                try std.testing.expectEqual(App.Mode.mcp, app.mode);
             },
             .plugins => {
                 // Add form: Enter submits the form, overlay stays open.
@@ -1376,7 +1376,7 @@ test "Enter disposition sweep: every overlay consumes Enter per its submitMode a
                 try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = '\r' } });
                 try std.testing.expect(!app.pickers.plugins.adding);
                 try std.testing.expectEqual(@as(usize, 0), app.input_buffers.plugin_store_url.items.len);
-                try std.testing.expectEqual(App.Mode.plugins, app.getMode());
+                try std.testing.expectEqual(App.Mode.plugins, app.mode);
             },
             .session_picker => {
                 // Rename sub-state: the idle-lane refusal leaves the
@@ -1600,7 +1600,7 @@ test "Windows Ctrl-C confirms quit without a key_release event" {
     // A deliberate second press with a real time gap (simulating a genuine
     // double-press rather than a held-key auto-repeat) must confirm exit even
     // though Windows Terminal delivers no key_release event for the chord.
-    app.getIo().sleep(std.Io.Duration.fromMilliseconds(App.ctrl_c_auto_repeat_gap_ms + 50), .awake) catch {};
+    app.io.sleep(std.Io.Duration.fromMilliseconds(App.ctrl_c_auto_repeat_gap_ms + 50), .awake) catch {};
     try captureEvent(&app, &root, &ctx, ctrl_c);
     try std.testing.expect(ctx.quit);
 }
@@ -1705,7 +1705,7 @@ test "expired pending quit is cleared on the next tick" {
     // The 1500ms double-press window has elapsed: the prompt must disappear
     // instead of lingering with a stale "press again to exit" hint, trigger a
     // redraw, and stop ticking once idle again.
-    app.getIo().sleep(std.Io.Duration.fromMilliseconds(App.ctrl_c_double_press_ms + 100), .awake) catch {};
+    app.io.sleep(std.Io.Duration.fromMilliseconds(App.ctrl_c_double_press_ms + 100), .awake) catch {};
     ctx.redraw = false;
     try lifecycle.handleTick(&root, &ctx);
     try std.testing.expect(!app.quit_gate.isActive());
@@ -1761,7 +1761,7 @@ test "Escape closing an overlay cancels an armed pending quit" {
     try std.testing.expect(app.quit_gate.isPending());
 
     try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(app.getMode() == .normal);
+    try std.testing.expect(app.mode == .normal);
     try std.testing.expect(!app.quit_gate.isActive());
 }
 
@@ -1898,23 +1898,23 @@ test "bracketed paste: multiline paste inserts newlines and does not submit" {
     // root so vxfw forwards them to the focused input — emulate that by
     // inserting them where the input would.
     try captureEvent(&app, &root, &ctx, .paste_start);
-    try std.testing.expect(app.isPasting());
+    try std.testing.expect(app.pasting);
     try app.inputs.input.insertSliceAtCursor("line1");
 
     // CR (a CRLF paste's newline) must become a prompt newline, not a
     // submit: the input keeps its contents and gains a second line.
     try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-    try std.testing.expect(app.isPasting());
+    try std.testing.expect(app.pasting);
 
     // LF pastes (bare-newline clipboards) arrive as a Ctrl+J key without
     // .text — that must also be a newline, not a submit.
     try app.inputs.input.insertSliceAtCursor("line2");
     try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = 'j', .mods = .{ .ctrl = true } } });
-    try std.testing.expect(app.isPasting());
+    try std.testing.expect(app.pasting);
 
     try app.inputs.input.insertSliceAtCursor("line3");
     try captureEvent(&app, &root, &ctx, .paste_end);
-    try std.testing.expect(!app.isPasting());
+    try std.testing.expect(!app.pasting);
 
     try std.testing.expectEqualStrings(
         "line1\nline2\nline3",
@@ -1937,7 +1937,7 @@ test "bracketed paste: paste_start with a leading slash does not open the comman
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
     try captureEvent(&app, &root, &ctx, .paste_start);
-    try std.testing.expect(app.isPasting());
+    try std.testing.expect(app.pasting);
 
     // Outside a paste this exact key (input empty) switches to the command
     // menu; during a paste it must stay in normal mode even when forwarded
@@ -1946,12 +1946,12 @@ test "bracketed paste: paste_start with a leading slash does not open the comman
     try captureEvent(&app, &root, &ctx, .{ .key_press = slash_key });
     try app.inputs.input.handleEvent(&ctx, .{ .key_press = slash_key });
 
-    try std.testing.expect(app.getMode() == .normal);
-    try std.testing.expect(app.isPasting());
+    try std.testing.expect(app.mode == .normal);
+    try std.testing.expect(app.pasting);
     try std.testing.expectEqualStrings("/", app.inputs.input.buf.firstHalf());
 
     try captureEvent(&app, &root, &ctx, .paste_end);
-    try std.testing.expect(!app.isPasting());
+    try std.testing.expect(!app.pasting);
 }
 
 test "bracketed paste: stray paste_end clears the flag" {
@@ -1967,11 +1967,11 @@ test "bracketed paste: stray paste_end clears the flag" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    try std.testing.expect(!app.isPasting());
+    try std.testing.expect(!app.pasting);
     // Simulates a terminal dropping the end marker of an earlier paste: the
     // flag must never stay armed.
     try captureEvent(&app, &root, &ctx, .paste_end);
-    try std.testing.expect(!app.isPasting());
+    try std.testing.expect(!app.pasting);
 }
 
 test "MCP add-server form: Enter reaches the handler instead of the chat submit" {
@@ -1988,7 +1988,7 @@ test "MCP add-server form: Enter reaches the handler instead of the chat submit"
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
     tui.openMcp(&app);
-    try std.testing.expectEqual(App.Mode.mcp, app.getMode());
+    try std.testing.expectEqual(App.Mode.mcp, app.mode);
 
     // 'a' opens the add-server form.
     try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = 'a' } });
@@ -2007,7 +2007,7 @@ test "MCP add-server form: Enter reaches the handler instead of the chat submit"
     try std.testing.expect(!app.pickers.mcp.adding);
     try std.testing.expectEqual(@as(usize, 0), app.input_buffers.mcp_url.items.len);
     // The overlay stays open — only the form closed.
-    try std.testing.expectEqual(App.Mode.mcp, app.getMode());
+    try std.testing.expectEqual(App.Mode.mcp, app.mode);
 }
 
 test "isClipboardPasteChord recognizes all three paste chords and rejects lookalikes" {
@@ -2044,7 +2044,7 @@ test "help overlay Enter closes help without submitting prompt input" {
     app.mode = .help;
 
     try captureEvent(&app, &root, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-    try std.testing.expectEqual(App.Mode.normal, app.getMode());
+    try std.testing.expectEqual(App.Mode.normal, app.mode);
     try std.testing.expectEqual(@as(usize, 0), app.thread.transcript.messages.items.len);
 }
 
@@ -2209,7 +2209,7 @@ test "Tab in command mode completes the command name without executing" {
     // The palette holds the full command name and the menu stays open —
     // execution remains Enter's job (nothing ran: no transcript notice, no
     // mode flip).
-    try std.testing.expectEqual(App.Mode.command, app.getMode());
+    try std.testing.expectEqual(App.Mode.command, app.mode);
     try std.testing.expectEqualStrings("Connect", app.inputs.palette.buf.firstHalf());
     try std.testing.expectEqual(notices_before, app.thread.transcript.messages.items.len);
 

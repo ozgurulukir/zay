@@ -157,7 +157,7 @@ pub const InputUndo = struct {
     }
 
     fn nowMs(app: *App) i64 {
-        return std.Io.Clock.now(.awake, app.getIo()).toMilliseconds();
+        return std.Io.Clock.now(.awake, app.io).toMilliseconds();
     }
 };
 

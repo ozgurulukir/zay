@@ -15,7 +15,7 @@ const App = tui.App;
 pub fn inputChanged(userdata: ?*anyopaque, ctx: *vxfw.EventContext, value: []const u8) anyerror!void {
     const app: *App = @ptrCast(@alignCast(userdata.?));
     app.clearBlockNav();
-    if (!app.isPasting()) {
+    if (!app.pasting) {
         const was_command = app.mode == .command;
         try app.syncModeWithInput(value);
         if (!was_command and app.mode == .command) {
@@ -26,7 +26,7 @@ pub fn inputChanged(userdata: ?*anyopaque, ctx: *vxfw.EventContext, value: []con
     }
     if (app.mode == .normal) {
         try app.updateAtSearch();
-        _ = app.input_undo.observe(app, std.Io.Clock.now(.awake, app.getIo()).toMilliseconds());
+        _ = app.input_undo.observe(app, std.Io.Clock.now(.awake, app.io).toMilliseconds());
     } else {
         app.closeAtSearch();
     }

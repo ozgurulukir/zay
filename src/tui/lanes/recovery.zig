@@ -454,8 +454,8 @@ pub fn resolveStartupResumeId(gpa: std.mem.Allocator, manager: *session_mod.Sess
 /// entries first, then open idle working lanes — the SAME order
 /// `merge_flow.buildLaneEntries` renders (both walk the identical filter).
 pub fn openSelectedLane(app: *App) !void {
-    if (app.getLanesPurpose() != .manage) return;
-    const selection = app.getLanesSelection();
+    if (app.nav.lanes_purpose != .manage) return;
+    const selection = app.nav.lanes_selection;
     if (selection < app.parked_lanes.len) {
         try openParkedAt(app, selection);
     } else {
@@ -803,7 +803,7 @@ test "openSelectedLane wakes an idle lane with a fresh session and lands on it" 
     app.thread = app.threads.slice()[0]; // focus back on the driver
     app.nav.lanes_purpose = .manage;
     app.parked_lanes = &.{};
-    app.setLanesSelection(0);
+    app.nav.lanes_selection = 0;
 
     try openSelectedLane(&app);
 

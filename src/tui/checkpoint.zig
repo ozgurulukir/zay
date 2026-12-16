@@ -26,9 +26,9 @@ pub fn sealCheckpoint(app: *App, lane: *Thread) SealOutcome {
     // lane may be a different one entirely.
     const rt = lane.liveRuntime() orelse return .unavailable;
     if (!ensureCheckpointReady(app)) return .unavailable;
-    const index = vcs.indexPath(app.gpa, app.getIo(), rt.cwd) catch return .failed;
+    const index = vcs.indexPath(app.gpa, app.io, rt.cwd) catch return .failed;
     defer app.gpa.free(index);
-    const sha = vcs.snapshot(app.gpa, app.getIo(), rt.cwd, index) catch return .failed;
+    const sha = vcs.snapshot(app.gpa, app.io, rt.cwd, index) catch return .failed;
     rt.session_writer.setLeafSnapshot(sha.slice()) catch return .failed;
     // Bind only makes sense if there is a leaf entry to bind to; otherwise the
     // snapshot is an orphan (gc'd later) — report nothing happened.
@@ -37,7 +37,7 @@ pub fn sealCheckpoint(app: *App, lane: *Thread) SealOutcome {
     // binds so it can be pruned with that entry. The seal itself already
     // succeeded, so this stays non-fatal — but the only loss is GC
     // durability, so log it rather than dropping the ref silently (#554).
-    vcs.keepRef(app.gpa, app.getIo(), rt.cwd, leaf_id.slice(), sha) catch |err| {
+    vcs.keepRef(app.gpa, app.io, rt.cwd, leaf_id.slice(), sha) catch |err| {
         log.warn("checkpoint keep-ref failed for leaf {s}: {s} — snapshot may be collected by git gc", .{ leaf_id.slice(), @errorName(err) });
     };
     return .sealed;
@@ -80,7 +80,7 @@ pub fn beginSave(app: *App) !void {
     if (app.thread.turn.isActive()) return error.InFlightTurn;
     const rt = app.liveRuntime() orelse return error.NoActiveRuntime;
 
-    if (!(vcs.workingTreeDirty(app.gpa, app.getIo(), rt.cwd) catch true)) {
+    if (!(vcs.workingTreeDirty(app.gpa, app.io, rt.cwd) catch true)) {
         _ = try app.thread.transcript.append(app.gpa, .notice, "notice", "Nothing to save — the working tree matches the last commit.");
         return;
     }
@@ -99,7 +99,7 @@ pub fn beginSave(app: *App) !void {
 pub fn saveActiveLane(app: *App, message: []const u8) !void {
     if (app.thread.turn.isActive()) return error.InFlightTurn;
     const rt = app.liveRuntime() orelse return error.NoActiveRuntime;
-    try vcs.commitAll(app.gpa, app.getIo(), rt.cwd, message);
+    try vcs.commitAll(app.gpa, app.io, rt.cwd, message);
     _ = try app.thread.transcript.append(app.gpa, .success, "notice", "Saved — committed the working tree to the current branch.");
 }
 
@@ -115,7 +115,7 @@ pub fn ensureCheckpointReady(app: *App) bool {
         app.checkpoint_state = .unavailable;
         return false;
     };
-    const ok = vcs.isAvailable(app.gpa, app.getIo()) and vcs.isRepo(app.gpa, app.getIo(), repo);
+    const ok = vcs.isAvailable(app.gpa, app.io) and vcs.isRepo(app.gpa, app.io, repo);
     app.checkpoint_state = if (ok) .ready else .unavailable;
     return ok;
 }

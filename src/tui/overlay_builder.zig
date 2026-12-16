@@ -347,7 +347,7 @@ fn buildProviderContent(app: *App, arena: std.mem.Allocator) std.mem.Allocator.E
         .state = app.provider_state.picker,
         .scroll_top = app.provider_state.picker.scroll.scroll_top,
         .hover_row = hoverRowIndex(app),
-        .codex_signed_in = app.isCodexSignedIn(),
+        .codex_signed_in = app.codex_signed_in,
         .statuses = &app.provider_state.conn_status,
         .key_input = app.provider_state.key_input.items,
         .api_keys = &app.provider_state.api_keys,

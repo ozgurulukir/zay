@@ -260,7 +260,7 @@ pub fn editPromptInExternalEditor(app: *App) !void {
     suspendTerminal(app);
     defer resumeTerminal(app);
 
-    const res = editTextInEditor(app.gpa, app.getIo(), editor_cmd, initial, app.environ_map) catch |err| {
+    const res = editTextInEditor(app.gpa, app.io, editor_cmd, initial, app.environ_map) catch |err| {
         var msg_buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "Failed to launch external editor: {s}", .{@errorName(err)}) catch "Failed to launch external editor";
         _ = try app.thread.transcript.append(app.gpa, .notice, "Editor", msg);

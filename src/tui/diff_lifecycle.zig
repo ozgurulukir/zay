@@ -194,7 +194,7 @@ pub fn drainDiffRefresh(app: *App) !bool {
     // erases it. A cold `/diff` has no cache/parsed state yet, so the viewer is
     // waiting to be populated; a refresh already has a populated viewer (#763).
     const was_cold_load = app.metrics.diff == .loading;
-    const viewer_waiting = was_cold_load and app.getMode() == .diff_viewer;
+    const viewer_waiting = was_cold_load and app.mode == .diff_viewer;
 
     var visible_change = false;
     switch (outcome) {
@@ -767,7 +767,7 @@ test "a cold diff load drains into the open viewer and populates app.diff" {
     try std.testing.expect(!app.diff.isEmpty());
     try std.testing.expectEqualStrings(cold_load_diff, app.diff.raw);
     try std.testing.expectEqualStrings("cold.zig", app.diff.files.items[0].path);
-    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.mode);
     // The same fetch feeds the status-bar counts.
     try std.testing.expectEqual(@as(u32, 1), app.metrics.diff_counts.additions);
     try std.testing.expectEqual(@as(u32, 0), app.metrics.diff_counts.deletions);
@@ -808,7 +808,7 @@ test "a cold diff load does not populate a viewer that is not open" {
 
     // A refresh can finish while the user is elsewhere (`/diff` then Esc).
     // The cache must install, but no rows may appear behind the user's back.
-    try std.testing.expect(app.getMode() == .normal);
+    try std.testing.expect(app.mode == .normal);
     try awaitColdDiffLoad(&app, cold_load_diff);
 
     try std.testing.expect(try drainDiffRefresh(&app));
@@ -892,7 +892,7 @@ test "a warm refresh that lands keeps the populated viewer and swaps the cache" 
     try std.testing.expect(app.metrics.diff == .ready);
     try std.testing.expectEqualStrings(warm_load_diff, app.metrics.diff.ready.cache);
     try std.testing.expectEqualStrings("cold.zig", app.diff.files.items[0].path);
-    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.mode);
     // The fresh fetch feeds the status-bar counts (2 additions vs 1).
     try std.testing.expectEqual(@as(u32, 2), app.metrics.diff_counts.additions);
 }
@@ -923,7 +923,7 @@ test "a failed warm refresh keeps the old cache and the viewer" {
     // `.ready`, so the next open still renders what the user last had.
     try std.testing.expect(app.metrics.diff == .ready);
     try std.testing.expectEqualStrings(cold_load_diff, app.metrics.diff.ready.cache);
-    try std.testing.expectEqual(App.Mode.diff_viewer, app.getMode());
+    try std.testing.expectEqual(App.Mode.diff_viewer, app.mode);
     try std.testing.expect(!app.thread.transcript.containsText("Couldn't load diff."));
 }
 
