@@ -105,7 +105,7 @@ pub fn pasteFromSystemClipboard(app: *App) !bool {
 }
 
 fn formatTruncSuffix(res: clipboard_mod.CopyResult) []const u8 {
-    return if (res.truncated) " (truncated at 10 MB limit)" else "";
+    return res.truncationNote();
 }
 
 /// Copy arbitrary `text` to the system clipboard and append an info notice.
@@ -113,7 +113,7 @@ pub fn copyTextWithNotice(app: *App, text: []const u8, notice: []const u8) !void
     if (text.len == 0) return;
     const res = clipboard_mod.copyToClipboard(app.gpa, app.io, text);
     if (res.truncated) {
-        const msg = try std.fmt.allocPrint(app.gpa, "{s} (copied {d} bytes, truncated at 10 MB limit)", .{ notice, res.copied_bytes });
+        const msg = try std.fmt.allocPrint(app.gpa, "{s}{s}", .{ notice, res.truncationNote() });
         defer app.gpa.free(msg);
         _ = try app.thread.transcript.append(app.gpa, .info, "clipboard", msg);
     } else {
