@@ -254,7 +254,13 @@ pub fn editPromptInExternalEditor(app: *App) !void {
         return;
     };
 
-    const initial = try app.inputs.input.buf.dupe();
+    // Let the user edit the real pasted text, not a literal placeholder.
+    // `expand` is non-destructive so a failed launch or a non-zero exit keeps
+    // the stash intact; only `.ok` below replaces the prompt and clears it
+    // (#858.4).
+    const raw_initial = try app.inputs.input.buf.dupe();
+    defer app.gpa.free(raw_initial);
+    const initial = try app.inputs.paste_stash.expand(app.gpa, raw_initial);
     defer app.gpa.free(initial);
 
     suspendTerminal(app);
