@@ -142,6 +142,10 @@ pub fn readStream(
     observer: anytype,
     env: stream_part.StreamEnv,
 ) !ai.Turn {
+    // Root of the observer seam: the concrete observer type is fixed
+    // here, so `applyChunkCallbacks` stays `anytype` without re-validating
+    // (see ai.validateStreamObserver).
+    comptime ai.validateStreamObserver(@TypeOf(observer));
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(gpa);
     var reasoning: std.ArrayList(u8) = .empty;

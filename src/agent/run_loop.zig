@@ -110,7 +110,51 @@ fn runTurnFinalizationOutcome(
     return .end_turn;
 }
 
+/// Whether `T` (or `*T`) is structurally an `Agent.Listener(Ctx)` for the
+/// `Ctx` its `ctx` field points at: `ctx` is a pointer, `on_event` has the
+/// exact fn-pointer type, and `emit` is `Listener(Ctx).emit`. The pure
+/// predicate behind `validateListener` and its negative test.
+fn conformsListener(comptime T0: type) bool {
+    const T = if (@typeInfo(T0) == .pointer) @typeInfo(T0).pointer.child else T0;
+    if (@typeInfo(T) != .@"struct") return false;
+    comptime var ctx_type: ?type = null;
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        comptime if (std.mem.eql(u8, field.name, "ctx")) {
+            ctx_type = field.type;
+        };
+    }
+    const ct = ctx_type orelse return false;
+    if (@typeInfo(ct) != .pointer) return false;
+    const Ctx = @typeInfo(ct).pointer.child;
+    const Expected = Agent.Listener(Ctx);
+    inline for (@typeInfo(Expected).@"struct".fields) |expected_field| {
+        var slot_ok = false;
+        inline for (@typeInfo(T).@"struct".fields) |field| {
+            if (std.mem.eql(u8, field.name, expected_field.name) and field.type == expected_field.type) {
+                slot_ok = true;
+            }
+        }
+        if (!slot_ok) return false;
+    }
+    if (!@hasDecl(T, "emit")) return false;
+    if (@TypeOf(T.emit) != @TypeOf(Expected.emit)) return false;
+    return true;
+}
+
+/// Named compile-time contract for the listener seam, mirroring
+/// `shell.validateBackend`: `run` already rebuilds a typed
+/// `Agent.Listener(Ctx)` from the extracted `ctx`, so this names the
+/// failure at the seam instead of failing deep inside the turn loop. The
+/// signature stays `anytype` for caller stability — every production
+/// caller already passes the typed `Agent.Listener(Ctx)`.
+fn validateListener(comptime T: type) void {
+    if (!conformsListener(T)) {
+        @compileError("agent listener must be an Agent.Listener(Ctx): declare `ctx: *Ctx` and `on_event: *const fn (*Ctx, Agent.Event) anyerror!void` (Agent.Listener provides `emit`)");
+    }
+}
+
 pub fn run(self: *Agent, listener: anytype) !void {
+    comptime validateListener(@TypeOf(listener));
     // Keep the loaded plugin generation alive through the entire turn,
     // including model waits and gaps between tool batches.
     if (self.plugin_manager) |manager| try manager.beginUse();
@@ -501,4 +545,31 @@ test "runTurnFinalizationOutcome decision order (#340, #815.7)" {
     try std.testing.expectEqual(TurnFinalizationOutcome.length_cut_pending, runTurnFinalizationOutcome(.length, false, false, 0, false));
     try std.testing.expectEqual(TurnFinalizationOutcome.end_turn, runTurnFinalizationOutcome(.stop, false, false, 0, false));
     try std.testing.expectEqual(TurnFinalizationOutcome.end_turn, runTurnFinalizationOutcome(null, false, false, 0, true));
+}
+
+test "conformsListener accepts Agent.Listener and rejects malformed shapes" {
+    const SeenCtx = struct {
+        fn onEvent(_: *@This(), event: Agent.Event) anyerror!void {
+            _ = event;
+        }
+    };
+    const WrongOnEvent = struct {
+        ctx: *SeenCtx,
+        on_event: *const fn (ctx: *SeenCtx, event: u32) anyerror!void,
+        pub fn emit(self: @This(), event: Agent.Event) anyerror!void {
+            _ = self;
+            _ = event;
+        }
+    };
+    const MissingEmit = struct {
+        ctx: *SeenCtx,
+        on_event: *const fn (ctx: *SeenCtx, event: Agent.Event) anyerror!void,
+    };
+    try std.testing.expect(conformsListener(Agent.Listener(SeenCtx)));
+    try std.testing.expect(conformsListener(*Agent.Listener(SeenCtx)));
+    try std.testing.expect(!conformsListener(WrongOnEvent));
+    try std.testing.expect(!conformsListener(MissingEmit));
+    try std.testing.expect(!conformsListener(u32));
+    try std.testing.expect(!conformsListener(struct { ctx: *SeenCtx }));
+    comptime validateListener(Agent.Listener(SeenCtx));
 }

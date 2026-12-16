@@ -748,6 +748,48 @@ pub fn noopObserver(comptime Ctx: type, ctx: *Ctx) StreamObserver(Ctx) {
 pub fn streamNoop() StreamObserver(NoopCtx) {
     return noopObserver(NoopCtx, &noop_ctx);
 }
+
+/// Whether `T` (or `*T`) is structurally a `StreamObserver(Ctx)` for the
+/// `Ctx` its `ctx` field points at: `ctx` is a pointer and every callback
+/// slot has the exact fn-pointer type that `Ctx` implies. The pure
+/// predicate behind `validateStreamObserver`; also the runnable negative
+/// test's subject, since a `@compileError` path cannot be asserted from a
+/// test in-process.
+pub fn conformsStreamObserver(comptime T0: type) bool {
+    const T = if (@typeInfo(T0) == .pointer) @typeInfo(T0).pointer.child else T0;
+    if (@typeInfo(T) != .@"struct") return false;
+    comptime var ctx_type: ?type = null;
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        comptime if (std.mem.eql(u8, field.name, "ctx")) {
+            ctx_type = field.type;
+        };
+    }
+    const ct = ctx_type orelse return false;
+    if (@typeInfo(ct) != .pointer) return false;
+    const Ctx = @typeInfo(ct).pointer.child;
+    inline for (@typeInfo(StreamObserver(Ctx)).@"struct".fields) |expected_field| {
+        var slot_ok = false;
+        inline for (@typeInfo(T).@"struct".fields) |field| {
+            if (std.mem.eql(u8, field.name, expected_field.name) and field.type == expected_field.type) {
+                slot_ok = true;
+            }
+        }
+        if (!slot_ok) return false;
+    }
+    return true;
+}
+
+/// Named compile-time contract for the stream-observer seam, mirroring
+/// `shell.validateBackend`: a mistyped or incomplete observer fails at the
+/// stream-adapter root (`responses_events.processJson`,
+/// `stream_parser.readStream`) with this message instead of a deep
+/// template error inside a delta handler. Internal helpers stay `anytype`
+/// because the concrete observer type is fixed once at the root.
+pub fn validateStreamObserver(comptime T: type) void {
+    if (!conformsStreamObserver(T)) {
+        @compileError("stream observer must be a StreamObserver(Ctx): declare `ctx: *Ctx` plus `on_content`, `on_reasoning`, `on_tool_delta`, and `on_delta_end` fn-pointer slots matching StreamObserver(Ctx)'s field types");
+    }
+}
 pub const LanguageModel = union(enum) {
     none,
     codex_responses: *codex_responses.Client,
@@ -926,4 +968,38 @@ test "ContentBlock.fromJson frees partial allocations on corrupt optional fields
         defer parsed.deinit();
         try std.testing.expectError(error.CorruptPayload, ContentBlock.fromJson(gpa, parsed.value));
     }
+}
+
+test "conformsStreamObserver accepts StreamObserver and rejects malformed shapes" {
+    const SeenCtx = struct { count: u32 = 0 };
+    const MissingDeltaEnd = struct {
+        ctx: *SeenCtx,
+        on_content: *const fn (*SeenCtx, []const u8) anyerror!void,
+        on_reasoning: *const fn (*SeenCtx, []const u8) anyerror!void,
+        on_tool_delta: *const fn (*SeenCtx, ToolDelta) anyerror!void,
+    };
+    const NonPointerCtx = struct {
+        ctx: SeenCtx,
+        on_content: *const fn (*SeenCtx, []const u8) anyerror!void,
+        on_reasoning: *const fn (*SeenCtx, []const u8) anyerror!void,
+        on_tool_delta: *const fn (*SeenCtx, ToolDelta) anyerror!void,
+        on_delta_end: *const fn (*SeenCtx) anyerror!void,
+    };
+    const MistypedSlot = struct {
+        ctx: *SeenCtx,
+        on_content: *const fn (*SeenCtx, []const u8) void,
+        on_reasoning: *const fn (*SeenCtx, []const u8) anyerror!void,
+        on_tool_delta: *const fn (*SeenCtx, ToolDelta) anyerror!void,
+        on_delta_end: *const fn (*SeenCtx) anyerror!void,
+    };
+    try std.testing.expect(conformsStreamObserver(StreamObserver(SeenCtx)));
+    try std.testing.expect(conformsStreamObserver(*StreamObserver(SeenCtx)));
+    try std.testing.expect(conformsStreamObserver(@TypeOf(streamNoop())));
+    try std.testing.expect(conformsStreamObserver(@TypeOf(noopObserver(SeenCtx, undefined))));
+    try std.testing.expect(!conformsStreamObserver(MissingDeltaEnd));
+    try std.testing.expect(!conformsStreamObserver(NonPointerCtx));
+    try std.testing.expect(!conformsStreamObserver(MistypedSlot));
+    try std.testing.expect(!conformsStreamObserver(u32));
+    try std.testing.expect(!conformsStreamObserver(struct {}));
+    comptime validateStreamObserver(StreamObserver(SeenCtx));
 }

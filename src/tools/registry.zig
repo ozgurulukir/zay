@@ -187,6 +187,58 @@ pub const shell_impl = if (os.is_windows) pwsh_tool else bash_tool;
 /// dispatch, the TUI display policy) reads the selected name from here.
 pub const shell_tool: Tool = shell_impl.tool;
 
+/// Whether `T` (or `*T`) carries every required `common.Tool` field with
+/// the exact type: `name`/`description` (`[]const u8`), `schema`
+/// (`common.Schema`), and the `run`/`display` fn pointers. Optional slots
+/// (`raw_input_schema`, `userdata`, `userdata_free`) are not required, so a
+/// minimal record shape still conforms. The pure predicate behind
+/// `validateToolRecord` and its negative test.
+fn conformsToolRecord(comptime T0: type) bool {
+    const T = if (@typeInfo(T0) == .pointer) @typeInfo(T0).pointer.child else T0;
+    if (@typeInfo(T) != .@"struct") return false;
+    // Expected types are read straight off `Tool`'s fields — re-scanning
+    // `Tool` per decl inside an inline loop blew the comptime eval-branch
+    // quota (1000) on the database record.
+    inline for (.{ "name", "description", "schema", "run", "display" }, .{
+        @TypeOf(@as(Tool, undefined).name),
+        @TypeOf(@as(Tool, undefined).description),
+        @TypeOf(@as(Tool, undefined).schema),
+        @TypeOf(@as(Tool, undefined).run),
+        @TypeOf(@as(Tool, undefined).display),
+    }) |decl, expected_type| {
+        comptime var field_type: ?type = null;
+        inline for (@typeInfo(T).@"struct".fields) |field| {
+            comptime if (std.mem.eql(u8, field.name, decl)) {
+                field_type = field.type;
+            };
+        }
+        const ft = field_type orelse return false;
+        if (ft != expected_type) return false;
+    }
+    return true;
+}
+
+/// Named compile-time contract for tool records, mirroring
+/// `shell.validateBackend`: a builtin record missing `display` (or any
+/// other required slot) fails here with this message instead of surfacing
+/// when the record is built. Applied to every builtin below; a future
+/// builtin module gets the same named failure from the comptime block.
+fn validateToolRecord(comptime T: type) void {
+    if (!conformsToolRecord(T)) {
+        @compileError("tool record must declare `name: []const u8`, `description: []const u8`, `schema: common.Schema`, `run`, and `display` with common.Tool's fn-pointer types");
+    }
+}
+
+comptime {
+    // Every builtin record must satisfy the Tool contract before
+    // `builtin()` can hand the slice to the registry.
+    validateToolRecord(@TypeOf(shell_tool));
+    validateToolRecord(@TypeOf(lane_tool.tool));
+    validateToolRecord(@TypeOf(background_tool.tool));
+    validateToolRecord(@TypeOf(skill_tool.tool));
+    validateToolRecord(@TypeOf(database_tool.tool));
+}
+
 /// Canonical builtin tool list. Consumed by `ToolRegistry.init` and by
 /// `src/tools.zig`'s re-export (all single-registry call sites).
 pub fn builtin() []const Tool {
@@ -656,4 +708,32 @@ test "ToolRegistry: benchmark lookup performance" {
             });
         }
     }
+}
+
+test "conformsToolRecord accepts Tool and rejects malformed records" {
+    const MissingDisplay = struct {
+        name: []const u8,
+        description: []const u8,
+        schema: @TypeOf(@as(Tool, undefined).schema),
+        run: @TypeOf(@as(Tool, undefined).run),
+    };
+    const MistypedName = struct {
+        name: u32,
+        description: []const u8,
+        schema: @TypeOf(@as(Tool, undefined).schema),
+        run: @TypeOf(@as(Tool, undefined).run),
+        display: @TypeOf(@as(Tool, undefined).display),
+    };
+    try std.testing.expect(conformsToolRecord(Tool));
+    try std.testing.expect(conformsToolRecord(*Tool));
+    try std.testing.expect(conformsToolRecord(@TypeOf(shell_tool)));
+    try std.testing.expect(conformsToolRecord(@TypeOf(lane_tool.tool)));
+    try std.testing.expect(conformsToolRecord(@TypeOf(background_tool.tool)));
+    try std.testing.expect(conformsToolRecord(@TypeOf(skill_tool.tool)));
+    try std.testing.expect(conformsToolRecord(@TypeOf(database_tool.tool)));
+    try std.testing.expect(!conformsToolRecord(MissingDisplay));
+    try std.testing.expect(!conformsToolRecord(MistypedName));
+    try std.testing.expect(!conformsToolRecord(u32));
+    try std.testing.expect(!conformsToolRecord(struct {}));
+    comptime validateToolRecord(Tool);
 }
