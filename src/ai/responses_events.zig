@@ -132,6 +132,10 @@ pub const StreamState = struct {
     }
 
     pub fn processJson(self: *StreamState, gpa: std.mem.Allocator, data: []const u8, observer: anytype, call_seq: *u64) !void {
+        // Root of the observer seam: the concrete observer type is fixed
+        // here, so every internal `anytype` delta helper below is safe
+        // without re-validating (see ai.validateStreamObserver).
+        comptime ai.validateStreamObserver(@TypeOf(observer));
         try processEventRouted(gpa, data, &self.blocks, &self.tools, observer, call_seq, &self.terminal, self.limits, &self.dropped, &self.routes);
     }
 
