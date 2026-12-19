@@ -30,9 +30,7 @@ pub fn enqueueSubmit(app: *App) !bool {
     }
     const seq = queue_ops.enqueueUser(app.thread.agent.?, prompt) catch |err| switch (err) {
         error.QueueFull => {
-            // Notify first: if the append fails, the `errdefer` above owns
-            // `prompt` and frees it exactly once. Freeing before the fallible
-            // call would leave the `errdefer` armed over freed memory (#862).
+            // Notify first: if the append fails, the `errdefer` above frees `prompt` (#862).
             try appendMessageQueueFullNotice(app);
             app.gpa.free(prompt);
             return false;
@@ -114,7 +112,8 @@ test "QueueFull notice append failure frees the prompt exactly once (#862)" {
 
     // Fill the agent queue so the next enqueue takes the QueueFull branch.
     for (0..@as(usize, agent_queue.capacity)) |_| _ = try queue_ops.enqueueUser(&agent, "queued");
-    try app.inputs.input.insertSliceAtCursor("hello");
+    const draft = "hello";
+    try app.inputs.input.insertSliceAtCursor(draft);
 
     // Fail the notice append's first allocation. Before the fix the branch
     // freed `prompt` before that fallible call, so the armed `errdefer` freed
@@ -124,9 +123,14 @@ test "QueueFull notice append failure frees the prompt exactly once (#862)" {
     const result = enqueueSubmit(&app);
     app.gpa = gpa;
     try std.testing.expectError(error.OutOfMemory, result);
+    // `fail_index = 0`: the notice append's FIRST allocation failed and no
+    // earlier allocation succeeded through the failing allocator.
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 
     // The prompt was freed once (via the errdefer), and the draft survives a
     // failed submit so the user can retry.
     try std.testing.expectEqual(@as(usize, 1), failing.deallocations);
-    try std.testing.expectEqual(@as(usize, 5), app.inputs.input.buf.realLength());
+    const remaining = try app.peekInput();
+    defer gpa.free(remaining);
+    try std.testing.expectEqualStrings(draft, remaining);
 }
