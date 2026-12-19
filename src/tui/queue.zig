@@ -30,8 +30,9 @@ pub fn enqueueSubmit(app: *App) !bool {
     }
     const seq = queue_ops.enqueueUser(app.thread.agent.?, prompt) catch |err| switch (err) {
         error.QueueFull => {
-            app.gpa.free(prompt);
+            // Notify first: if the append fails, the `errdefer` above frees `prompt` (#862).
             try appendMessageQueueFullNotice(app);
+            app.gpa.free(prompt);
             return false;
         },
         else => return err,
@@ -67,6 +68,7 @@ pub fn steerSelectedQueued(app: *App) void {
 // ── Tests ──
 
 const agent_mod = @import("../agent.zig");
+const agent_queue = @import("../agent/queue.zig");
 
 // The raw/steer mirror tests for `lane_inbox` live with that module
 // (`src/tui/lane_inbox.zig`, wired in via `src/root.zig`); the
@@ -98,4 +100,37 @@ test "M2: steer marks the selected entry despite interleaved raw messages" {
     try std.testing.expect(!agent.message_queue.at(&agent.message_queue_storage, 0).?.steer);
     try std.testing.expect(!agent.message_queue.at(&agent.message_queue_storage, 1).?.steer);
     try std.testing.expect(agent.message_queue.at(&agent.message_queue_storage, 2).?.steer);
+}
+
+test "QueueFull notice append failure frees the prompt exactly once (#862)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var agent = agent_mod.Agent.init(gpa, io, ".", .none);
+    defer agent.deinit();
+    var app = try tui.App.init(io, gpa, &agent);
+    defer app.deinit();
+
+    // Fill the agent queue so the next enqueue takes the QueueFull branch.
+    for (0..@as(usize, agent_queue.capacity)) |_| _ = try queue_ops.enqueueUser(&agent, "queued");
+    const draft = "hello";
+    try app.inputs.input.insertSliceAtCursor(draft);
+
+    // Fail the notice append's first allocation. Before the fix the branch
+    // freed `prompt` before that fallible call, so the armed `errdefer` freed
+    // it a second time (two deallocations of the same slice).
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    app.gpa = failing.allocator();
+    const result = enqueueSubmit(&app);
+    app.gpa = gpa;
+    try std.testing.expectError(error.OutOfMemory, result);
+    // `fail_index = 0`: the notice append's FIRST allocation failed and no
+    // earlier allocation succeeded through the failing allocator.
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+
+    // The prompt was freed once (via the errdefer), and the draft survives a
+    // failed submit so the user can retry.
+    try std.testing.expectEqual(@as(usize, 1), failing.deallocations);
+    const remaining = try app.peekInput();
+    defer gpa.free(remaining);
+    try std.testing.expectEqualStrings(draft, remaining);
 }
